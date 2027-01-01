@@ -52,7 +52,7 @@ python3 selfhost/parity.py
 ```
 
 Scope, precisely: the Stage 1 frontend passes 168/168 comparisons
-against Stage 0 across this documented test corpus (47 files). A
+against Stage 0 across this documented test corpus (56 files). A
 finite comparison corpus does not establish complete compiler
 equivalence. The checker remains a documented subset (see "Checker
 coverage" below, including its exclusions) and is not yet a

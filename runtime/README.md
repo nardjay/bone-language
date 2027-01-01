@@ -14,7 +14,7 @@ physical Windows/ARM64 hardware not verified; GitHub CI implemented
 locally only, not committed to GitHub, never executed there. See the
 verification matrix in `../README.md`.
 
-`test_main.c` is a smoke test (201 checks) that exercises most of the ABI.
+`test_main.c` is a smoke test (203 checks at v0.3.0-alpha; this is a separate count from the 234 `cargo test` compiler tests) that exercises most of the ABI.
 
 ## Building
 
@@ -22,12 +22,12 @@ verification matrix in `../README.md`.
 # Linux x86_64
 clang --target=x86_64-unknown-linux-gnu -ffreestanding -nostdlib \
       -fno-stack-protector -O2 -c bone_runtime.c -o bone_runtime.o
-ld.lld -static bone_runtime.o your_program.o -o program
+ld.lld -pie --no-dynamic-linker bone_runtime.o your_program.o -o program
 
 # Linux ARM64
 clang --target=aarch64-unknown-linux-gnu -ffreestanding -nostdlib \
       -fno-stack-protector -O2 -c bone_runtime.c -o bone_runtime.o
-ld.lld -static bone_runtime.o your_program.o -o program
+ld.lld -pie --no-dynamic-linker bone_runtime.o your_program.o -o program
 
 # Windows x86_64 (needs a kernel32 import library)
 clang --target=x86_64-pc-windows-msvc -ffreestanding -nostdlib \
@@ -414,16 +414,16 @@ clang --target=x86_64-unknown-linux-gnu -ffreestanding -nostdlib \
       -fno-stack-protector -O2 -c bone_runtime.c -o bone_runtime.o
 clang --target=x86_64-unknown-linux-gnu -ffreestanding -nostdlib \
       -fno-stack-protector -O2 -c test_main.c -o test_main.o
-ld.lld -static bone_runtime.o test_main.o -o bone_rt_test
+ld.lld -pie --no-dynamic-linker bone_runtime.o test_main.o -o bone_rt_test
 printf 'hello line\nrest\n' | BONE_RT_TEST_ENV=hello \
     BONE_RT_TEST_STDIN=1 ./bone_rt_test arg1 "arg 2"
-# checks: 201, failures: 0 / ALL PASS, exit 0
+# checks: 203, failures: 0 / ALL PASS, exit 0
 # (includes an RSS-drop check proving a freed 64 MiB block returns
 # to the OS; that one check is skipped where /proc is unavailable)
 ```
 
 `test_main.c` defines only `bone_main_args` (no `bone_main`), which
-also proves the weak-default linking. The 201 checks include
+also proves the weak-default linking. The 203 checks include
 word-at-a-time memory functions at every size 0..200 and overlapping
 `memmove` shifts, sort patterns (random/duplicates/sorted/reverse/
 all-equal/organ-pipe/sawtooth) × sizes 0..50000 verified sorted and
@@ -438,5 +438,8 @@ subnormal, halfway values), sort fuzzed against a reference sort
 int + string keys) with zero failures, and panic paths print the
 documented format with exit code 101. Under Wine the RSS-drop check
 fails on both old and new runtimes (Wine does not return the pages
-the way `/proc` reports them); the other 200 checks pass there, and
-all 201 pass natively and under QEMU aarch64.
+the way `/proc` reports them); the other checks passed there at the
+time of that run, and the full set passed natively and under QEMU
+aarch64. (Counts have since grown to 203; the native Linux x86_64
+203/203 run was re-verified for `docs/AUDIT-v0.3.0.md`, the Wine/QEMU
+smoke runs were not rerun in that audit.)

@@ -383,3 +383,22 @@ fn init_new_and_add_commands() {
     assert_eq!(std::fs::read_to_string(proj.join("bone.toml")).unwrap(), before);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn git_dep_rejects_option_like_url_and_ref() {
+    let root = temp_dir();
+    let cache = root.join("cache");
+    let app = root.join("app");
+    make_app(&app, "evil = { git = \"--upload-pack=touch /tmp/pwned\" }\n",
+             "fn main():\n    println(1)\n");
+    let out = run_bone(&app, &cache, &["check"]);
+    assert_ne!(out.code, 0, "option-like git url must error");
+    assert!(out.stderr.contains("invalid git url") || out.stdout.contains("invalid git url"),
+        "stdout={} stderr={}", out.stdout, out.stderr);
+    make_app(&app, "evil = { git = \"https://example.invalid/x.git\", rev = \"--help\" }\n",
+             "fn main():\n    println(1)\n");
+    let out = run_bone(&app, &cache, &["check"]);
+    assert_ne!(out.code, 0, "option-like rev must error");
+    assert!(out.stderr.contains("invalid rev") || out.stdout.contains("invalid rev"),
+        "stdout={} stderr={}", out.stdout, out.stderr);
+}

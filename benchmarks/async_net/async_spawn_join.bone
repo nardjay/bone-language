@@ -1,0 +1,19 @@
+import std.async
+
+// 1000 async tasks spawned and joined, in batches of 100 live tasks
+// (Bone tasks are thread-per-task with at most 511 live at once, so
+// 1000 simultaneously-live tasks is not the model being measured).
+// Each task returns n + 1; the verified sum is 10 * (1 + ... + 100).
+
+async fn work(n: Int) -> Int:
+    return n + 1
+
+fn main():
+    let mut total = 0
+    for _ in 0..10:
+        let mut futures: Vec<Future<Int>> = []
+        for n in 0..100:
+            futures.push(work(n))
+        for f in futures:
+            total += async.block_on(f)
+    println(total)

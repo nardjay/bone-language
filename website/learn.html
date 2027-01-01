@@ -4,7 +4,7 @@
 <title>Learn — Bone</title>
 <meta name="description" content="Learn Bone step by step: hello, variables, functions, structs, match, Option/Result, modules, unsafe, packages, networking, threads, async, and build targets.">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/assets/style.css?v=7"></head>
+<link rel="stylesheet" href="/assets/style.css?v=8"></head>
 <body><a class="skip-link" href="#main">Skip to content</a>
 <header class="site-header"><div class="header-inner">
 <a class="brand" href="/" aria-label="Bone — home"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone <span class="brand-version">v0.3.0 alpha</span></a>
@@ -16,7 +16,7 @@
 <p class="eyebrow">Tutorial</p><h1>Learn Bone</h1>
 <p>Seventeen short steps, every snippet verified by actually running it. First <a href="/download">build the compiler</a>, then run any snippet with <code>bone run file.bone</code>.</p>
 <div class="callout callout-warning"><p class="callout-title">Early alpha — honest warning</p>
-<p>Bone v0.3.0-alpha is experimental and <strong>not production-ready</strong>. Syntax, standard library, and behavior may still change, and some headline features are documented subsets. Build things, break things, report what you find — don’t ship critical software on it yet.</p></div>
+<p>Bone v0.3.1-alpha is experimental and <strong>not production-ready</strong>. Syntax, standard library, and behavior may still change, and some headline features are documented subsets. Build things, break things, report what you find — don’t ship critical software on it yet.</p></div>
 <section class="doc-section" id="hello"><h2>1. Hello, Bone</h2><p>Every program starts at <code>fn main():</code>. A colon opens a block, 4-space indent is the block, dedent closes it. No braces, no semicolons. <code>"{hp}"</code> inside a string interpolates a variable.</p><div class="code-block"><div class="code-header"><span class="code-title">hello.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">fn main():
     let mut hp = 100
     hp = hp - 35
@@ -288,6 +288,7 @@ fn main():
     println(async.block_on(a) + async.block_on(b))
     let joined = async.join_all([square(5), square(6)])
     println(&quot;{joined[0]} {joined[1]}&quot;)</code></pre></div>
+<p><strong>Data-race warning:</strong> async tasks run on real threads and there is no borrow checker yet. Mutating a shared Vec/Map/String from multiple tasks is a data race — share through channels, mutexes, or atomics.</p>
 <div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">25
 25 36</code></pre></div></section><section class="doc-section" id="targets"><h2>17. Build targets</h2>
 <p>One command cross-compiles a standalone native executable. No VM, no runtime to install next to it. Builds are optimized by default since v0.2.1-alpha (<code>bone build</code>/<code>run</code>/<code>test</code>); pass <code>--debug</code> for unoptimized codegen.</p>
@@ -307,10 +308,10 @@ $ bone lsp   # language server (stdio) for editors</code></pre></div>
 <tr><td><code>--target arm64</code> (Linux ARM64)</td><td>ELF, static PIE, stripped</td><td><strong>Locally under QEMU only</strong></td><td><strong>Not verified</strong> on real ARM64 hardware</td><td>Not run</td></tr>
 </tbody></table></div>
 <p class="text-muted">Linux x86_64 is the only natively verified target. Wine is a compatibility layer, not Windows; QEMU is an emulator, not ARM64 hardware. GitHub CI is not operational yet: the workflow is implemented locally only, not committed to GitHub, and has never been executed there. The compiler itself is only verified on Linux x86_64.</p>
-<p>That’s the tour. Next: <a href="/examples">real examples from the repo</a> and <a href="/docs">the reference</a>. Snippets on this page are compiled and run with Bone; outputs are exact captures (the async step was verified with Bone v0.3.0-alpha).</p></section>
+<p>That’s the tour. Next: <a href="/examples">real examples from the repo</a> and <a href="/docs">the reference</a>. Snippets on this page are compiled and run with Bone; outputs are exact captures (the async step was verified with Bone v0.3.1-alpha).</p></section>
 </div></div></section></main><footer class="site-footer"><div class="footer-inner">
 <div><p class="footer-brand"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone</p>
 <p class="footer-note">A statically typed language that compiles straight to native machine code. Currently v0.3.0 alpha — experimental, not production-ready.</p></div>
 <nav aria-label="Footer"><ul class="footer-links"><li><a href="/">Home</a></li><li><a href="/download">Download</a></li><li><a href="/learn">Learn</a></li><li><a href="/docs">Docs</a></li><li><a href="/examples">Examples</a></li><li><a href="https://github.com/nardjay/bone-language">GitHub</a></li></ul></nav></div>
 <div class="container"><p class="footer-legal">Bone is an independent open-source project. MIT, as declared in Cargo.toml. Note: an older “Bone Lisp” exists, so publishing or selling as just “Bone” may conflict; personal use is fine.</p></div></footer>
-<script src="/assets/app.js?v=7" defer></script></body></html>
+<script src="/assets/app.js?v=8" defer></script></body></html>

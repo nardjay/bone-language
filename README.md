@@ -28,7 +28,7 @@ Bone's goals keep their Filipino names, with the precise English meaning
 next to each:
 
 - **Mabilis (fast)** — AOT native code, small static executables
-  (hello-world measured at 116,792 bytes on Linux x86_64; see
+  (hello-world measured at 131,880 bytes on Linux x86_64; see
   [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)), no
   garbage-collector pauses. Published benchmarks there show Bone fastest
   at startup and ahead of Rust/Go/Python on the hashmap task, roughly
@@ -203,6 +203,14 @@ checker yet).
 Async/await: `async fn` returns `Future<T>` and starts immediately; `await` inside an `async fn`, plus `std.async` spawn/sleep_ms/block_on/try_await/timeout/join_all/select. Thread-per-task (max 511 live tasks, no cancellation, a task panic exits the process, blocking IO blocks only that task's thread).
 See `examples/async.bone` and `examples/async_server.bone`.
 
+> **Concurrency warning (threads and async tasks alike):** Bone has
+> **no borrow checker yet**, so the compiler cannot stop data races.
+> Mutating a shared `Vec`/`Map`/`String` from two threads or two
+> async tasks is a **data race (undefined behavior)**. The safe ways
+> to share data are channels, mutexes, and atomics (`std.thread`);
+> give each task its own copy, or guard shared state with a mutex.
+> See the borrow-checker plan in `docs/production-roadmap.md`.
+
 Editor support: `bone lsp` (stdio) provides diagnostics, hover, completion, go-to-definition, and document symbols; the VS Code extension in `editors/vscode/` is not on the Marketplace (`npm install` needed), package dependencies are not resolved in the editor, and diagnostics show one error at a time.
 
 ```bone
@@ -230,16 +238,16 @@ shared VM (lower is better; process startup included):
 
 | Task | Bone | Rust | C | Go | Python |
 |---|---:|---:|---:|---:|---:|
-| fib | 142.9 | 45.7 | 42.8 | 79.8 | 1603.2 |
-| loopsum | 62.2 | 1.4 | 1.2 | 59.1 | 9723.1 |
-| sort | 171.1 | 34.2 | 227.5 | 173.2 | 789.9 |
-| string | 5.0 | 5.0 | 1.2 | 8.2 | 31.3 |
-| hashmap | 319.6 | 460.7 | 201.1 | 447.8 | 527.0 |
-| matmul | 68.9 | 15.6 | 13.6 | 24.6 | 3137.9 |
-| hello | 0.3 | 1.2 | 0.9 | 1.7 | 25.6 |
+| fib | 141.8 | 44.6 | 42.1 | 79.0 | 1593.2 |
+| loopsum | 62.3 | 1.4 | 0.9 | 60.0 | 10362.1 |
+| sort | 168.0 | 34.6 | 226.5 | 171.2 | 785.9 |
+| string | 5.7 | 4.7 | 0.9 | 7.5 | 30.9 |
+| hashmap | 315.9 | 453.6 | 196.5 | 447.9 | 518.9 |
+| matmul | 69.2 | 14.1 | 14.1 | 24.5 | 3261.6 |
+| hello | 0.3 | 1.2 | 0.9 | 1.7 | 25.8 |
 
 Honest reading: fastest startup, hashmap ahead of Rust/Go/Python, sort
-ahead of C and tied with Go, string tied with Rust — and fib/matmul/sort
+ahead of C and tied with Go, string close behind Rust, ahead of Go — and fib/matmul/sort
 still well behind Rust/C (Cranelift has no LLVM-style vectorizer or
 closed-form loop optimization, and Bone keeps overflow/bounds/depth
 checks). loopsum Rust/C is a closed-form result, not like-for-like work.
@@ -291,6 +299,21 @@ Precisely:
   GitHub web UI (`docs/github-setup.md`) and a run passes there, no CI
   verification exists. Do not describe CI as added, running, or passing.
 
+Test counts, kept separate because they measure different layers
+(v0.3.1-alpha snapshot; see `docs/AUDIT-v0.3.0.md` for how each was
+checked):
+
+| Layer | Command | Count |
+|---|---|---:|
+| Compiler test suite | `cargo test --release` | 281 tests |
+| C runtime smoke test | `runtime/test_main.c` (see `runtime/README.md`) | 203 checks |
+| Stage 0 / Stage 1 parity | `python3 selfhost/parity.py` | 168/168 comparisons across 56 files |
+
+For history: v0.2.1-alpha had **201** `cargo test` tests (the "234"
+that briefly appeared in its changelog entry belongs to v0.3.0; v0.3.0 itself had 234); the
+runtime smoke count and the parity comparison count are separate
+numbers and were never part of either cargo total.
+
 ## Examples
 
 In `examples/`: `hello`, `player` (struct/enum/match), `calculator`
@@ -317,6 +340,9 @@ with `bone run examples/player.bone`.
 - [`docs/SPEC.md`](docs/SPEC.md) / [`docs/SYNTAX.md`](docs/SYNTAX.md) —
   the original design spec and Style B indent syntax law (the superseded
   braces draft is archived at `docs/archive/SYNTAX-braces-v1.md`).
+- [`docs/AUDIT-v0.3.0.md`](docs/AUDIT-v0.3.0.md) — our own audit of
+  v0.3.0-alpha: what was run, what was only read, findings with
+  evidence (not an independent security audit).
 - [`docs/AUDIT-v0.1.0.md`](docs/AUDIT-v0.1.0.md) — pre-release audit
   with evidence (historical snapshot; see its update note).
 - [`docs/github-setup.md`](docs/github-setup.md) — owner steps for repo
@@ -370,7 +396,7 @@ Stage 0 (this release): compiler written in Rust. Stage 1 (done,
 frontend): lexer, parser, AST, diagnostics, module loader, and a core
 type checker written in Bone under `selfhost/`. The Stage 1 frontend
 passes **168/168 comparisons against Stage 0 across the documented test
-corpus (47 files)** — a finite corpus, so this does not establish
+corpus (56 files)** — a finite corpus, so this does not establish
 complete compiler equivalence; the checker remains a documented subset
 and is **not yet a replacement for the complete Stage 0 compiler**
 (details and exclusions in `selfhost/README.md`). Codegen is still Rust
@@ -390,5 +416,8 @@ conflict. Personal use is fine.
 
 ## License
 
-MIT, as declared in `Cargo.toml`. (A standalone `LICENSE` file is not
-yet in the repository.)
+MIT. The root `LICENSE` file in the GitHub repository contains the
+MIT license text, and `Cargo.toml` declares `license = "MIT"`. (Some
+older local checkouts/snapshots may not have the `LICENSE` file yet —
+sync from the repository if yours is missing it; the license itself
+is MIT either way.)

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const RUNTIME_C: &str = include_str!("../runtime/bone_runtime.c");
-const VERSION: &str = "bone 0.3.0-alpha";
+const VERSION: &str = "bone 0.3.1-alpha";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

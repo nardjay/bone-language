@@ -61,6 +61,13 @@ issue.
   revocation support, and Windows https returns an `Err` (no TLS
   backend yet) rather than falling back to plain HTTP. Treat the
   system `openssl` binary and CA store as part of your trust base.
+- **Concurrency:** there is no borrow checker yet, so safe-looking
+  Bone code can still race: mutating a shared `Vec`/`Map`/`String`
+  from two `std.thread` threads or two async tasks is a data race
+  (undefined behavior) the compiler cannot catch. Channels,
+  mutexes, and atomics are the safe sharing paths. This is the
+  largest known gap in the memory-safety story; see the
+  borrow-checker plan in `docs/production-roadmap.md`.
 - `std.random` is a fast deterministic PRNG and is **not**
   cryptographically secure; do not use it for keys, tokens, or secrets.
 - Platform verification is limited (Windows under Wine locally only,

@@ -9,7 +9,7 @@ otherwise ../bone relative to this directory (the repository root, where
 Also requires rustc, clang, go, and python3 on PATH.
 Writes results.json next to this file; see RESULTS.md for methodology.
 """
-import json, os, platform, statistics, subprocess, sys, time
+import datetime, json, os, platform, statistics, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).parent
@@ -65,7 +65,9 @@ def version(cmd):
         return "unavailable"
 
 results = {"machine": {}, "tasks": {}}
+results["date_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 results["machine"] = {
+    "loadavg_before": [round(x, 2) for x in os.getloadavg()],
     "cpu": subprocess.run(["grep", "-m1", "model name", "/proc/cpuinfo"],
                           capture_output=True, text=True).stdout.split(":")[-1].strip(),
     "cores_visible": os.cpu_count(), "os": platform.platform(),
@@ -89,5 +91,6 @@ for task in TASKS:
     assert len(set(outputs.values())) == 1, f"OUTPUT MISMATCH {task}: {outputs}"
     print(f"  outputs identical: {outputs['bone']!r}")
 
+results["machine"]["loadavg_after"] = [round(x, 2) for x in os.getloadavg()]
 (ROOT / "results.json").write_text(json.dumps(results, indent=2))
 print("wrote results.json")

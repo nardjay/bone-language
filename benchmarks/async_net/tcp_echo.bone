@@ -1,0 +1,44 @@
+import std.async
+import std.net
+
+// TCP loopback echo: one connection, 1000 ping-pong round trips of a
+// 4096-byte payload. The server is an async task on the same process;
+// the client writes the payload, then reads until the full echo is
+// back before sending the next one (so this measures round-trip
+// latency, and throughput = 1000 * 4096 bytes each way / elapsed).
+// Verified output is the total echoed bytes, 4096000.
+
+async fn serve(listener: TcpListener, count: Int, payload_len: Int) -> Int:
+    let conn = net.tcp_accept(listener).unwrap()
+    let mut echoed = 0
+    for _ in 0..count:
+        let mut received = ""
+        while received.len() < payload_len:
+            let chunk = net.tcp_read(conn, 8192).unwrap()
+            assert(chunk.len() > 0)
+            received = received + chunk
+        net.tcp_write(conn, received).unwrap()
+        echoed += received.len()
+    net.tcp_close(conn)
+    return echoed
+
+fn main():
+    let payload = "x".repeat(4096)
+    let listener = net.tcp_listen(0).unwrap()
+    let port = net.listener_port(listener)
+    let server = serve(listener, 1000, 4096)
+    let conn = net.tcp_connect("127.0.0.1", port).unwrap()
+    let mut total = 0
+    for _ in 0..1000:
+        net.tcp_write(conn, payload).unwrap()
+        let mut received = ""
+        while received.len() < 4096:
+            let chunk = net.tcp_read(conn, 8192).unwrap()
+            assert(chunk.len() > 0)
+            received = received + chunk
+        assert(received == payload)
+        total += received.len()
+    net.tcp_close(conn)
+    assert(async.block_on(server) == total)
+    net.listener_close(listener)
+    println(total)

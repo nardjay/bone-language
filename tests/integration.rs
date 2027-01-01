@@ -895,3 +895,15 @@ fn main_signature_validated() {
     let out = check_src("fn main(args: Vec<String>) -> Int:\n    return args.len()\n");
     assert_eq!(out.code, 0, "{}", out.stderr);
 }
+
+#[test]
+fn const_annotation_must_match_value_type() {
+    let bad = check_src("const X: Int = \"s\"\nfn main():\n    println(X)\n");
+    assert_ne!(bad.code, 0, "const type mismatch must error: {}", bad.stdout);
+    assert!(bad.stderr.contains("E3001") || bad.stdout.contains("E3001"),
+        "expected E3001, got stdout={} stderr={}", bad.stdout, bad.stderr);
+    let good = check_src("const X: Int = 42\nconst S: String = \"hi\"\nconst V: Vec<Int> = [1, 2]\nfn main():\n    println(X)\n");
+    assert_eq!(good.code, 0, "matching const annotations must pass: {}", good.stderr);
+    let bad_vec = check_src("const V: Vec<Int> = [\"a\"]\nfn main():\n    println(1)\n");
+    assert_ne!(bad_vec.code, 0, "vec elem mismatch must error");
+}

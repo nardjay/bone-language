@@ -173,6 +173,9 @@ def respond(s, path, body, tls_port):
     elif path == '/chunked':
         s.sendall(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n'
                   b'5\r\nhello\r\n6\r\n chunk\r\n0\r\n\r\n')
+    elif path == '/error':
+        payload = b'boom'
+        s.sendall(b'HTTP/1.1 500 Internal Server Error\r\nContent-Length: %d\r\nConnection: close\r\n\r\n' % len(payload) + payload)
     elif path == '/to-https':
         loc = ('https://localhost:%d/hello' % tls_port).encode()
         s.sendall(b'HTTP/1.1 302 Found\r\nLocation: ' + loc + b'\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
@@ -406,4 +409,208 @@ fn https_example_com_system_ca_if_network_allows() {
         );
         eprintln!("skipping example.com assertion, network result: {out}");
     }
+}
+
+#[test]
+fn https_non_2xx_status_is_err_with_status() {
+    let srv = start_server();
+    let ca = srv.ca_bundle.to_str().unwrap().to_string();
+    // 404 and 500 over verified https: Err carrying the status,
+    // never Ok(body) and never a TLS-flavoured error.
+    let out = run_ok(
+        r#"
+import std.net
+
+fn show(label: String, r: Result<String, String>):
+    match r:
+        Ok(body):
+            println("{label}: ok {body}")
+        Err(e):
+            println("{label}: err {e}")
+
+fn main(args: Vec<String>):
+    show("missing", net.http_get(args[0] + "/missing"))
+    show("error", net.http_get(args[0] + "/error"))
+"#,
+        &[&srv.tls_base],
+        &[("BONE_CA_BUNDLE", &ca)],
+    );
+    assert_eq!(
+        out,
+        "missing: err HTTP 404 Not Found\nerror: err HTTP 500 Internal Server Error"
+    );
+}
+
+/// Build a standalone executable from `src`; returns (dir, exe).
+/// The caller removes `dir` when done. Building first (with a
+/// normal PATH, so the compiler finds clang/lld) lets the tests
+/// below run the program itself under a hostile PATH / mount
+/// namespace, which is where the runtime looks for openssl.
+fn build_exe(src: &str) -> (PathBuf, PathBuf) {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "bone_tls_exe_test_{}_{}",
+        std::process::id(),
+        n
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("main.bone");
+    std::fs::write(&file, src).unwrap();
+    let exe = dir.join("prog");
+    let out = Command::new(bone())
+        .arg("build")
+        .arg(&file)
+        .arg("-o")
+        .arg(&exe)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "bone build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (dir, exe)
+}
+
+const TWO_PROGRAM: &str = r#"
+import std.net
+
+fn show(label: String, r: Result<String, String>):
+    match r:
+        Ok(body):
+            println("{label}: ok {body}")
+        Err(e):
+            println("{label}: err {e}")
+
+fn main(args: Vec<String>):
+    show("https", net.http_get(args[0]))
+    show("http", net.http_get(args[1]))
+"#;
+
+fn run_exe(exe: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    cmd.env_remove("BONE_CA_BUNDLE");
+    cmd.env_remove("SSL_CERT_FILE");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    Output {
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        code: out.status.code().unwrap_or(-1),
+    }
+}
+
+// The runtime finds openssl at fixed absolute paths, never via
+// PATH: a fake `openssl` first on PATH must not be executed, and
+// an empty PATH must not break https. (This is also why "remove
+// openssl from PATH" cannot simulate a missing openssl; the next
+// test hides the real binary in a mount namespace instead.)
+#[test]
+fn https_ignores_path_for_openssl() {
+    let srv = start_server();
+    let ca = srv.ca_bundle.to_str().unwrap().to_string();
+    let (dir, exe) = build_exe(TWO_PROGRAM);
+    let https_url = format!("{}/hello", srv.tls_base);
+    let http_url = format!("{}/hello", srv.plain_base);
+
+    // Fake openssl that records its execution and fails loudly.
+    let fake_dir = dir.join("fakebin");
+    std::fs::create_dir_all(&fake_dir).unwrap();
+    let marker = dir.join("fake-openssl-ran");
+    std::fs::write(
+        fake_dir.join("openssl"),
+        format!("#!/bin/sh\ntouch {}\necho fake >&2\nexit 42\n", marker.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            fake_dir.join("openssl"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let fake_path = fake_dir.to_str().unwrap().to_string();
+    let out = run_exe(
+        &exe,
+        &[&https_url, &http_url],
+        &[("BONE_CA_BUNDLE", &ca), ("PATH", &fake_path)],
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(
+        out.stdout.trim(),
+        "https: ok hello tls\nhttp: ok hello tls",
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(!marker.exists(), "fake openssl on PATH was executed");
+
+    // Empty PATH: https still works via the absolute path.
+    let out = run_exe(
+        &exe,
+        &[&https_url, &http_url],
+        &[("BONE_CA_BUNDLE", &ca), ("PATH", "")],
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.trim(), "https: ok hello tls\nhttp: ok hello tls");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Missing openssl (hidden behind /dev/null in a private mount
+// namespace): https is a clear Err naming OpenSSL, never a silent
+// downgrade to plain http (the https line must not come back ok,
+// and the error must be the unavailable-backend error, not a
+// plaintext-to-TLS-port failure). Plain http keeps working.
+// Skipped where unprivileged user+mount namespaces are unavailable.
+#[test]
+fn https_missing_openssl_is_clear_err_no_downgrade() {
+    let probe = Command::new("unshare").args(["-rm", "true"]).output();
+    match probe {
+        Ok(out) if out.status.success() => {}
+        _ => {
+            eprintln!("skipping missing-openssl test: unshare -rm unavailable");
+            return;
+        }
+    }
+    let srv = start_server();
+    let ca = srv.ca_bundle.to_str().unwrap().to_string();
+    let (dir, exe) = build_exe(TWO_PROGRAM);
+    let https_url = format!("{}/hello", srv.tls_base);
+    let http_url = format!("{}/hello", srv.plain_base);
+
+    // Hide every absolute candidate the runtime probes.
+    let script = "for p in /usr/bin/openssl /usr/local/bin/openssl \
+                  /bin/openssl /opt/openssl/bin/openssl; do \
+                    if [ -e \"$p\" ]; then mount --bind /dev/null \"$p\" || exit 99; fi; \
+                  done; exec \"$@\"";
+    let out = Command::new("unshare")
+        .args(["-rm", "sh", "-c", script, "sh"])
+        .arg(&exe)
+        .arg(&https_url)
+        .arg(&http_url)
+        .env_remove("SSL_CERT_FILE")
+        .env("BONE_CA_BUNDLE", &ca)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(0), "stdout: {stdout} stderr: {stderr}");
+    let lines: Vec<&str> = stdout.trim().lines().collect();
+    assert_eq!(lines.len(), 2, "stdout: {stdout}");
+    assert!(
+        lines[0].starts_with("https: err ")
+            && lines[0].contains("https unavailable")
+            && lines[0].contains("OpenSSL"),
+        "missing-openssl https line: {}",
+        lines[0]
+    );
+    assert_eq!(lines[1], "http: ok hello tls");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

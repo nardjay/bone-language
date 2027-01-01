@@ -218,7 +218,13 @@ pub fn parse_manifest(text: &str, dir: &Path) -> BResult<Manifest> {
                     return Err(err_at(&file, line_no, "E7001", format!("unexpected text after value: `{}`", rest.trim())));
                 }
                 let slot = match key.as_str() {
-                    "name" => { name = Some((v, line_no)); continue; }
+                    "name" => {
+                        if name.is_some() {
+                            return Err(err_at(&file, line_no, "E7001", "duplicate [package] key `name`"));
+                        }
+                        name = Some((v, line_no));
+                        continue;
+                    }
                     "version" => &mut version,
                     "edition" => &mut edition,
                     "entry" => &mut entry,
@@ -442,6 +448,18 @@ fn run_git(args: &[&str], cwd: Option<&Path>) -> BResult<String> {
 fn fetch_git(name: &str, url: &str, rev: &Option<String>, tag: &Option<String>, branch: &Option<String>)
     -> BResult<(PathBuf, String)>
 {
+    // Reject option-like values so a manifest cannot smuggle git flags
+    // (e.g. --upload-pack=...) through the URL or ref fields.
+    for (what, v) in [("git url", Some(url)), ("rev", rev.as_deref()),
+                      ("tag", tag.as_deref()), ("branch", branch.as_deref())] {
+        if let Some(v) = v {
+            if v.starts_with('-') || v.contains(char::is_whitespace) {
+                return Err(err("E7007", format!(
+                    "invalid {} `{}` for dependency `{}`: must not start with '-' or contain whitespace",
+                    what, v, name)));
+            }
+        }
+    }
     let hash = &sha256_hex(url.as_bytes())[..16];
     let dir = cache_dir().join("git").join(format!("{}-{}", name, hash));
     if dir.join(".git").exists() {

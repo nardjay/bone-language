@@ -22,6 +22,13 @@ cargo test                   # full compiler test suite
 python3 selfhost/parity.py   # Stage 0 vs Stage 1 frontend parity harness
 ```
 
+Counts at v0.3.0-alpha, by layer (keep them separate in PRs and
+release notes — never add them together): 281 compiler tests
+(`cargo test --release -- --list | grep -c ': test$'`), 203 C
+runtime smoke checks (`runtime/test_main.c`, see `runtime/README.md`),
+168/168 Stage 0/Stage 1 parity comparisons across 56 files.
+(v0.2.1-alpha had 201 cargo tests.)
+
 Note on verification scope: Linux x86_64 is the only natively verified
 target; Windows x86_64 has been executed locally under Wine only and
 Linux ARM64 locally under QEMU only, neither on physical hardware, and

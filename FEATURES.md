@@ -144,7 +144,10 @@ implemented and tested, a real documented subset, or listed as not-yet.
 - Async subset: `async fn` returns `Future<T>` and starts immediately; `await` inside an `async fn`, plus `std.async` spawn/sleep_ms/block_on/try_await/timeout/join_all/select. Thread-per-task (max 511 live tasks, no cancellation, a task panic exits the process, blocking IO blocks only that task's thread).
   There is no event loop; `fn main`, `#[test]`, trait, and `extern`
   functions cannot be `async`. `timeout`/`select` do not stop the
-  losing task.
+  losing task. **No borrow checker:** mutating a shared
+  Vec/Map/String from two async tasks is a data race (undefined
+  behavior), exactly as with `std.thread` — channels, mutexes, and
+  atomics are the safe paths.
 - Package manager subset: path + git dependencies only, no central
   registry, no version solver — a version-only dependency is an error.
 - Capability-style stdlib is represented by explicit `import std.file` etc.;
@@ -166,7 +169,7 @@ implemented and tested, a real documented subset, or listed as not-yet.
 
 - Self-hosting Stage 2–3 — Stage 1 frontend (lexer/parser/checker in
   Bone, `selfhost/`) passes 168/168 comparisons against Stage 0 across
-  the documented test corpus (47 files); that finite corpus does not
+  the documented test corpus (56 files); that finite corpus does not
   establish complete compiler equivalence, and the checker remains a
   documented subset, not yet a replacement for the complete Stage 0
   compiler (see `selfhost/README.md`). Codegen is still Rust +

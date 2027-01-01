@@ -453,6 +453,13 @@ inside a task blocks only that task's thread, so other tasks still
 run. `block_on`/`timeout`/`join_all`/`select` wait by blocking the
 current task's thread — inside an `async fn`, prefer `await`.
 
+> **Warning — no borrow checker yet:** async tasks are real threads,
+> so the thread warning above applies unchanged. Mutating a shared
+> `Vec`/`Map`/`String` from two async tasks (or a task and `main`)
+> is a **data race** and the result is undefined; the compiler
+> cannot catch it. Share data through channels, mutexes, or atomics
+> (`std.thread`), or give each task its own copy.
+
 See `examples/async.bone` and `examples/async_server.bone`.
 
 ### Editor support — `bone lsp`
@@ -521,7 +528,7 @@ Run with `bone test file.bone`.
 - Self-hosting: Stage 0 compiler is Rust; Stage 1 frontend (lexer,
   parser, checker) is written in Bone under `selfhost/` and passes
   168/168 comparisons against Stage 0 across the documented test
-  corpus (47 files) — a finite corpus, not proof of complete compiler
+  corpus (56 files) — a finite corpus, not proof of complete compiler
   equivalence; the checker is a documented subset, not yet a
   replacement for the complete Stage 0 compiler (see
   `selfhost/README.md`). Codegen is still Rust + Cranelift. Stage 2

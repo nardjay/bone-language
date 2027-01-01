@@ -16,12 +16,29 @@
 //! small hand-rolled JSON parser/serializer. Diagnostics, hover types,
 //! symbols, completion and definition are built from the real lexer /
 //! parser / checker (`crate::parser::parse`, `crate::checker::check`)
-//! run on the editor buffer plus its local imports (open buffers win
-//! over disk contents for imported files, mirroring `crate::loader`
-//! resolution rules for local modules; package dependencies from
-//! bone.toml are not resolved here, so a file that imports a dependency
-//! package gets an E4003 "cannot find module" diagnostic in the editor
-//! even though `bone check` accepts it).
+//! run on the editor buffer plus its imports (open buffers win over
+//! disk contents for imported files, mirroring `crate::loader`
+//! resolution rules for local modules and for bone.toml package
+//! dependencies, so definition/completion reach into dependency
+//! packages; resolution is read-only here — the server never writes
+//! bone.lock — and is cached per manifest, invalidated by manifest
+//! mtimes).
+//!
+//! Diagnostics: the checker itself is first-error-only (it returns a
+//! single `Diagnostic`). Publishing therefore re-runs it on a clone
+//! with the offending statement blanked (replaced by `panic(...)`,
+//! which type-checks as `!`), collecting up to `MAX_DIAGNOSTICS`
+//! independent errors per publish. Errors the blanking cannot move
+//! past (collect-phase errors such as duplicate definitions, bad
+//! signatures, const/struct errors) still report just the first.
+//! Annotated `let`s are blanked with a typed default value so later
+//! uses keep checking against the annotation; unannotated ones get
+//! the `panic(...)` placeholder, whose `!` type can leak into
+//! follow-on errors — those cascade diagnostics (messages naming
+//! `!` as a type, after the first error) are suppressed and blanked
+//! past, which can in principle also hide a genuine error in code
+//! that misuses a real `panic(...)` value. Parse and import errors
+//! remain first-error-only.
 //!
 //! Robustness: malformed JSON bodies get a -32700 parse error and the
 //! server keeps running; unknown request methods get -32601; bad params
@@ -36,6 +53,8 @@ use crate::ast::*;
 use crate::checker;
 use crate::diag::{Diagnostic, Span};
 use crate::lexer::KEYWORDS;
+use crate::loader::DepRoot;
+use crate::package;
 use crate::parser::parse;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
@@ -50,6 +69,11 @@ const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// JSON nesting cap: deep enough for any real LSP params, shallow
 /// enough that `[[[[...` cannot overflow the stack.
 const MAX_JSON_DEPTH: usize = 200;
+/// Cap on checker diagnostics published at once. The checker is
+/// first-error-only, so each extra diagnostic costs one re-check of
+/// a blanked clone (see module docs); the cap bounds that work on
+/// badly broken large files.
+const MAX_DIAGNOSTICS: usize = 10;
 
 // ---------------------------------------------------------------------------
 // Minimal JSON value, parser and serializer.
@@ -767,6 +791,21 @@ struct Doc {
     version: Option<i64>,
 }
 
+/// Cached bone.toml resolution for one manifest directory.
+/// `package::resolve` checksums dependency trees (and fetches git
+/// dependencies), far too heavy to redo per keystroke/hover, so it
+/// runs once and is reused until a manifest mtime changes. Only the
+/// dependency roots are cached; dependency *sources* are re-read on
+/// every analysis, so editing a dependency file is picked up at once.
+struct PkgCacheEntry {
+    /// (manifest path, mtime) for the root and each dependency
+    /// manifest that existed at resolve time.
+    stamps: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+    /// (direct dependency names, all resolved dependency roots), or
+    /// the resolution error to surface if an import needs it.
+    result: Result<(Vec<String>, Vec<DepRoot>), Diagnostic>,
+}
+
 struct Server {
     docs: HashMap<String, Doc>,
     initialized: bool,
@@ -775,6 +814,8 @@ struct Server {
     /// its behalf (itself plus imported files), so stale ones can be
     /// cleared when the errors go away.
     diag_uris: HashMap<String, HashSet<String>>,
+    /// manifest dir -> cached package resolution.
+    pkg_cache: HashMap<PathBuf, PkgCacheEntry>,
 }
 
 /// Entry point for `bone lsp`. Speaks LSP on stdin/stdout; logs go to
@@ -790,6 +831,7 @@ pub fn run_lsp() -> i32 {
         initialized: false,
         shutdown: false,
         diag_uris: HashMap::new(),
+        pkg_cache: HashMap::new(),
     };
     loop {
         let msg = match read_message(&mut reader) {
@@ -1033,7 +1075,7 @@ impl Server {
     }
 
     fn publish_diagnostics(&mut self, uri: &str, out: &mut Vec<Json>) {
-        let analysis = self.analyze(uri);
+        let analysis = self.analyze(uri, true);
         let mut by_uri: HashMap<String, Vec<Json>> = HashMap::new();
         by_uri.entry(uri.to_string()).or_default();
         for (diag_uri, diag) in analysis.diagnostics {
@@ -1307,9 +1349,16 @@ struct LoadCtx<'a> {
     files: HashMap<String, FileInfo>,
     visited: HashSet<PathBuf>,
     stack: Vec<PathBuf>,
-    /// Directory local imports resolve against (main file's directory),
-    /// mirroring loader.rs.
-    root: Option<PathBuf>,
+    /// Resolved bone.toml dependencies by package name (empty when
+    /// the document is not in a package or resolution failed).
+    deps: HashMap<String, DepRoot>,
+    /// The root package's direct dependency names: only these may be
+    /// imported by the edited file (loader.rs rule).
+    root_deps: Vec<String>,
+    /// Why package resolution failed, if it did. Surfaced only when
+    /// an import cannot be resolved locally either, so a broken
+    /// manifest does not spam diagnostics into unrelated files.
+    pkg_error: Option<Diagnostic>,
 }
 
 impl<'a> LoadCtx<'a> {
@@ -1326,8 +1375,23 @@ impl<'a> LoadCtx<'a> {
         std::fs::read_to_string(path).ok().map(|t| (path_to_uri(path), t))
     }
 
+    fn allowed_deps(&self, pkg: Option<&str>) -> Vec<String> {
+        match pkg {
+            None => self.root_deps.clone(),
+            Some(name) => self
+                .deps
+                .get(name)
+                .map(|d| d.dependencies.clone())
+                .unwrap_or_default(),
+        }
+    }
+
     /// Load one file (buffer text supplied for the main document) and,
-    /// recursively, its local imports. Returns the first error hit.
+    /// recursively, its imports. `root` is the directory local imports
+    /// resolve against (the main file's directory, or a dependency's
+    /// root inside that dependency); `pkg` is the owning dependency
+    /// name, if any. Mirrors loader.rs. Returns the first error hit.
+    #[allow(clippy::too_many_arguments)]
     fn load_file(
         &mut self,
         path: &Path,
@@ -1335,6 +1399,8 @@ impl<'a> LoadCtx<'a> {
         uri: &str,
         text: &str,
         module: &str,
+        root: Option<&Path>,
+        pkg: Option<&str>,
     ) -> Result<(), Diagnostic> {
         let key = canon(path);
         if self.stack.contains(&key) {
@@ -1358,11 +1424,12 @@ impl<'a> LoadCtx<'a> {
         }
         self.visited.insert(key.clone());
         self.stack.push(key);
-        let result = self.load_file_inner(path, display, uri, text, module);
+        let result = self.load_file_inner(path, display, uri, text, module, root, pkg);
         self.stack.pop();
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_file_inner(
         &mut self,
         path: &Path,
@@ -1370,6 +1437,8 @@ impl<'a> LoadCtx<'a> {
         uri: &str,
         text: &str,
         module: &str,
+        root: Option<&Path>,
+        pkg: Option<&str>,
     ) -> Result<(), Diagnostic> {
         self.files.insert(
             display.to_string(),
@@ -1383,7 +1452,7 @@ impl<'a> LoadCtx<'a> {
                 if ipath.first().map(|s| s.as_str()) == Some("std") {
                     continue;
                 }
-                let target = self.resolve_import(decl, ipath, path)?;
+                let target = self.resolve_import(decl, ipath, path, root, pkg)?;
                 resolved_imports.push((ipath.clone(), target));
             }
         }
@@ -1407,12 +1476,119 @@ impl<'a> LoadCtx<'a> {
         Ok(())
     }
 
-    /// Mirror loader.rs local-import resolution (no bone.toml deps):
-    /// `import a.b` -> root/a/b.bone, else root/a.bone (item import),
-    /// else <importer dir>/a/b.bone. Returns the module name.
-    fn resolve_import(&mut self, decl: &Decl, ipath: &[String], importer: &Path) -> Result<String, Diagnostic> {
-        let root = match &self.root {
-            Some(r) => r.clone(),
+    /// Load a candidate file if it exists (disk or open buffer).
+    /// Returns Ok(Some(module)) when loaded, Ok(None) to keep trying
+    /// further candidates.
+    #[allow(clippy::too_many_arguments)]
+    fn try_load_candidate(
+        &mut self,
+        cand: &Path,
+        modname: &str,
+        root: Option<&Path>,
+        pkg: Option<&str>,
+    ) -> Result<Option<String>, Diagnostic> {
+        if !cand.exists() && self.text_for(cand).is_none() {
+            return Ok(None);
+        }
+        let (cand_uri, cand_text) = match self.text_for(cand) {
+            Some(pair) => pair,
+            None => return Ok(None),
+        };
+        let display = cand.display().to_string();
+        self.load_file(cand, &display, &cand_uri, &cand_text, modname, root, pkg)?;
+        Ok(Some(modname.to_string()))
+    }
+
+    /// Mirror loader.rs import resolution, including bone.toml
+    /// dependencies: `import depname` loads the dependency's library
+    /// entry as module `depname`, `import depname.helper` loads
+    /// `helper.bone` under the dependency root (or its `src/`) as
+    /// `depname.helper`, and only direct dependencies may be
+    /// imported. Locally, `import a.b` -> root/a/b.bone, else
+    /// root/a.bone (item import), else <importer dir>/a/b.bone.
+    /// Returns the module name.
+    fn resolve_import(
+        &mut self,
+        decl: &Decl,
+        ipath: &[String],
+        importer: &Path,
+        root: Option<&Path>,
+        pkg: Option<&str>,
+    ) -> Result<String, Diagnostic> {
+        let first = ipath[0].as_str();
+        // Dependency import (a dep import of the package we are
+        // already inside is a local module reference, as in loader.rs).
+        if self.deps.contains_key(first) && pkg != Some(first) {
+            if !self.allowed_deps(pkg).iter().any(|d| d == first) {
+                return Err(Diagnostic::new(
+                    decl.span.clone(),
+                    "E4005",
+                    format!(
+                        "`{}` is not a direct dependency of {}",
+                        first,
+                        pkg.map(|p| format!("package `{}`", p))
+                            .unwrap_or_else(|| "this package".to_string())
+                    ),
+                )
+                .hint(format!(
+                    "add it to [dependencies] in bone.toml (bone add {} --path <dir> or --git <url>)",
+                    first
+                )));
+            }
+            let dep = self.deps[first].clone();
+            if ipath.len() == 1 {
+                let display = dep.entry.display().to_string();
+                let (entry_uri, entry_text) = self.text_for(&dep.entry).ok_or_else(|| {
+                    Diagnostic::new(
+                        decl.span.clone(),
+                        "E4003",
+                        format!("cannot find module {} in dependency `{}`", ipath.join("."), first),
+                    )
+                })?;
+                self.load_file(
+                    &dep.entry,
+                    &display,
+                    &entry_uri,
+                    &entry_text,
+                    &dep.name,
+                    Some(&dep.root),
+                    Some(&dep.name),
+                )?;
+                return Ok(dep.name.clone());
+            }
+            let rest = &ipath[1..];
+            for take in [rest.len(), rest.len() - 1] {
+                if take == 0 {
+                    continue;
+                }
+                let rel: PathBuf = rest[..take].iter().collect();
+                for base in [dep.root.clone(), dep.root.join("src")] {
+                    let cand = base.join(&rel).with_extension("bone");
+                    let modname = format!("{}.{}", dep.name, rest[..take].join("."));
+                    if let Some(m) =
+                        self.try_load_candidate(&cand, &modname, Some(&dep.root), Some(&dep.name))?
+                    {
+                        return Ok(m);
+                    }
+                }
+            }
+            return Err(Diagnostic::new(
+                decl.span.clone(),
+                "E4003",
+                format!("cannot find module {} in dependency `{}`", ipath.join("."), first),
+            )
+            .hint(format!(
+                "expected {}.bone or src/{}.bone inside the `{}` package",
+                rest.join("/"),
+                rest.join("/"),
+                first
+            )));
+        }
+        // Local import. Inside a dependency, `import helper` and
+        // `import depname.helper` both mean a module of that package,
+        // namespaced depname.helper (loader.rs).
+        let root = match root {
+            Some(r) => r.to_path_buf(),
             None => {
                 return Err(Diagnostic::new(
                     decl.span.clone(),
@@ -1422,27 +1598,42 @@ impl<'a> LoadCtx<'a> {
                 .hint("save the file first so imports can resolve next to it"));
             }
         };
-        let rel: PathBuf = ipath.iter().collect();
+        let local_path: &[String] = if pkg == Some(first) && ipath.len() > 1 {
+            &ipath[1..]
+        } else {
+            ipath
+        };
+        let rel: PathBuf = local_path.iter().collect();
         let mut candidates: Vec<(PathBuf, Vec<String>)> =
-            vec![(root.join(&rel).with_extension("bone"), ipath.to_vec())];
-        if ipath.len() > 1 {
-            let rel2: PathBuf = ipath[..ipath.len() - 1].iter().collect();
-            candidates.push((root.join(&rel2).with_extension("bone"), ipath[..ipath.len() - 1].to_vec()));
+            vec![(root.join(&rel).with_extension("bone"), local_path.to_vec())];
+        if pkg.is_some() {
+            candidates.push((root.join("src").join(&rel).with_extension("bone"), local_path.to_vec()));
+        }
+        if local_path.len() > 1 {
+            let rel2: PathBuf = local_path[..local_path.len() - 1].iter().collect();
+            let used = local_path[..local_path.len() - 1].to_vec();
+            candidates.push((root.join(&rel2).with_extension("bone"), used.clone()));
+            if pkg.is_some() {
+                candidates.push((root.join("src").join(&rel2).with_extension("bone"), used));
+            }
         }
         if let Some(dir) = importer.parent() {
-            candidates.push((dir.join(&rel).with_extension("bone"), ipath.to_vec()));
+            candidates.push((dir.join(&rel).with_extension("bone"), local_path.to_vec()));
         }
         for (cand, used) in candidates {
-            if cand.exists() || self.text_for(&cand).is_some() {
-                let (cand_uri, cand_text) = match self.text_for(&cand) {
-                    Some(pair) => pair,
-                    None => continue,
-                };
-                let modname = used.join(".");
-                let display = cand.display().to_string();
-                self.load_file(&cand, &display, &cand_uri, &cand_text, &modname)?;
-                return Ok(modname);
+            let modname = match pkg {
+                Some(name) => self.dep_module_name(name, &cand, &used),
+                None => used.join("."),
+            };
+            if let Some(m) = self.try_load_candidate(&cand, &modname, Some(&root), pkg)? {
+                return Ok(m);
             }
+        }
+        // Nothing local matched: if package resolution itself failed,
+        // that is the more useful error (the import may well be a
+        // dependency the broken manifest could not resolve).
+        if let Some(err) = &self.pkg_error {
+            return Err(err.clone());
         }
         Err(Diagnostic::new(
             decl.span.clone(),
@@ -1451,10 +1642,117 @@ impl<'a> LoadCtx<'a> {
         )
         .hint(format!("expected a file like {}.bone next to your main file", ipath.join("/"))))
     }
+
+    /// Module name for a file inside dependency `pkg`, mirroring
+    /// loader.rs: path under the package root (or `src/`), prefixed
+    /// with the package name; the entry file itself is just `pkg`.
+    fn dep_module_name(&self, pkg: &str, file: &Path, import_path: &[String]) -> String {
+        if let Some(dep) = self.deps.get(pkg) {
+            if let Ok(canon_file) = file.canonicalize() {
+                if canon_file == dep.entry.canonicalize().unwrap_or_else(|_| dep.entry.clone()) {
+                    return pkg.to_string();
+                }
+                for base in [dep.root.join("src"), dep.root.clone()] {
+                    let base = base.canonicalize().unwrap_or(base);
+                    if let Ok(rel) = canon_file.strip_prefix(&base) {
+                        let mut parts: Vec<String> = rel
+                            .with_extension("")
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy().to_string())
+                            .collect();
+                        if !parts.is_empty() {
+                            parts.insert(0, pkg.to_string());
+                            return parts.join(".");
+                        }
+                    }
+                }
+            }
+        }
+        format!("{}.{}", pkg, import_path.join("."))
+    }
 }
 
 impl Server {
-    fn analyze(&self, uri: &str) -> Analysis {
+    /// Package dependencies for a document: find bone.toml upward
+    /// from the document's directory and resolve it (cached; see
+    /// PkgCacheEntry). Read-only: `package::resolve`, never
+    /// `resolve_and_lock`, so the editor never writes bone.lock.
+    /// Returns (direct dependency names, deps by name, resolve error).
+    fn package_deps(
+        &mut self,
+        doc_path: Option<&Path>,
+    ) -> (Vec<String>, HashMap<String, DepRoot>, Option<Diagnostic>) {
+        let empty = (Vec::new(), HashMap::new(), None);
+        let parent = match doc_path.and_then(|p| p.parent()) {
+            Some(d) => d.to_path_buf(),
+            None => return empty,
+        };
+        let manifest_dir = match package::find_manifest_dir(&parent) {
+            Some(d) => d,
+            None => return empty,
+        };
+        let stamp_of = |path: &Path| {
+            std::fs::metadata(path).and_then(|m| m.modified()).ok()
+        };
+        if let Some(entry) = self.pkg_cache.get(&manifest_dir) {
+            let fresh = entry
+                .stamps
+                .iter()
+                .all(|(path, stamp)| stamp_of(path) == *stamp);
+            if fresh {
+                return match &entry.result {
+                    Ok((root_deps, deps)) => (
+                        root_deps.clone(),
+                        deps.iter().map(|d| (d.name.clone(), d.clone())).collect(),
+                        None,
+                    ),
+                    Err(d) => (Vec::new(), HashMap::new(), Some(d.clone())),
+                };
+            }
+        }
+        // Resolution reads manifests and checksums dependency trees
+        // (and may fetch git dependencies, exactly as `bone check`
+        // would); keep a panic there from killing the server.
+        let resolved = catch_unwind(AssertUnwindSafe(|| package::resolve(&manifest_dir)));
+        let result = match resolved {
+            Ok(Ok(res)) => Ok((res.root_dependencies(), res.dep_roots())),
+            Ok(Err(d)) => Err(d),
+            Err(_) => Err(Diagnostic::new(
+                Span::new(&manifest_dir.join(package::MANIFEST).display().to_string(), 1, 1),
+                "E9999",
+                "internal error while resolving package dependencies",
+            )),
+        };
+        let mut stamps = vec![(
+            manifest_dir.join(package::MANIFEST),
+            stamp_of(&manifest_dir.join(package::MANIFEST)),
+        )];
+        if let Ok((_, deps)) = &result {
+            for dep in deps {
+                let manifest = dep.root.join(package::MANIFEST);
+                if manifest.is_file() {
+                    stamps.push((manifest.clone(), stamp_of(&manifest)));
+                }
+            }
+        }
+        let out = match &result {
+            Ok((root_deps, deps)) => (
+                root_deps.clone(),
+                deps.iter().map(|d| (d.name.clone(), d.clone())).collect(),
+                None,
+            ),
+            Err(d) => (Vec::new(), HashMap::new(), Some(d.clone())),
+        };
+        self.pkg_cache.insert(manifest_dir, PkgCacheEntry { stamps, result });
+        out
+    }
+
+    /// Analyse one open document. `collect_multiple` (diagnostics
+    /// publishing only) re-runs the first-error-only checker on
+    /// blanked clones to report several independent errors at once;
+    /// hover/completion/definition use a single check so they stay
+    /// fast on large broken files.
+    fn analyze(&mut self, uri: &str, collect_multiple: bool) -> Analysis {
         let text = self.docs.get(uri).map(|d| d.text.clone()).unwrap_or_default();
         let path = uri_to_path(uri);
         let display = path
@@ -1463,6 +1761,7 @@ impl Server {
             .unwrap_or_else(|| uri.to_string());
         let root = path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
         let main_path = path.clone().unwrap_or_else(|| PathBuf::from(&display));
+        let (root_deps, deps, pkg_error) = self.package_deps(path.as_deref());
 
         let mut ctx = LoadCtx {
             docs: &self.docs,
@@ -1470,12 +1769,14 @@ impl Server {
             files: HashMap::new(),
             visited: HashSet::new(),
             stack: Vec::new(),
-            root,
+            deps,
+            root_deps,
+            pkg_error,
         };
         // Parse/check under catch_unwind: adversarial input must become
         // a diagnostic, never a dead server.
         let load_result = catch_unwind(AssertUnwindSafe(|| {
-            ctx.load_file(&main_path, &display, uri, &text, "")
+            ctx.load_file(&main_path, &display, uri, &text, "", root.as_deref(), None)
         }));
         let (load_error, import_failed) = match load_result {
             Ok(Ok(())) => (None, false),
@@ -1516,23 +1817,13 @@ impl Server {
         if let Some(d) = &load_error {
             diagnostics.push(diag_json(&ctx.files, uri, &text, d, 1));
         } else if let Some(program) = &program {
-            let check_result = catch_unwind(AssertUnwindSafe(|| checker::check(program)));
-            match check_result {
-                Ok(Ok(checked)) => {
-                    for w in &checked.warnings {
-                        if let Some(pair) = warning_json(&ctx.files, uri, &text, w) {
-                            diagnostics.push(pair);
-                        }
-                    }
-                    expr_types = checked
-                        .ann
-                        .types
-                        .iter()
-                        .map(|(id, ty)| (*id, ty.display()))
-                        .collect();
-                }
-                Ok(Err(d)) => diagnostics.push(diag_json(&ctx.files, uri, &text, &d, 1)),
-                Err(_) => diagnostics.push(diag_json(
+            let (errors, checked, internal) =
+                check_collecting(program, collect_multiple);
+            for d in &errors {
+                diagnostics.push(diag_json(&ctx.files, uri, &text, d, 1));
+            }
+            if internal {
+                diagnostics.push(diag_json(
                     &ctx.files,
                     uri,
                     &text,
@@ -1542,7 +1833,25 @@ impl Server {
                         "internal error while type-checking this file",
                     ),
                     1,
-                )),
+                ));
+            }
+            if let Some(checked) = checked {
+                // Warnings only from a clean first check: after
+                // blanking, unreachable-code warnings would point at
+                // code after our panic placeholders, not real issues.
+                if errors.is_empty() {
+                    for w in &checked.warnings {
+                        if let Some(pair) = warning_json(&ctx.files, uri, &text, w) {
+                            diagnostics.push(pair);
+                        }
+                    }
+                }
+                expr_types = checked
+                    .ann
+                    .types
+                    .iter()
+                    .map(|(id, ty)| (*id, ty.display()))
+                    .collect();
             }
         }
 
@@ -1551,6 +1860,230 @@ impl Server {
             files: ctx.files,
             diagnostics,
             expr_types,
+        }
+    }
+}
+
+/// Marker string inside blanking placeholders, so a repeated error
+/// at an already-blanked site is recognised as "no progress".
+const BLANK_MARKER: &str = "bone-lsp-blanked";
+
+fn blank_panic_expr(span: &Span) -> Expr {
+    Expr::new(
+        ExprKind::Call {
+            callee: Box::new(Expr::new(ExprKind::Ident("panic".to_string()), span.clone())),
+            args: vec![Arg {
+                name: None,
+                value: Expr::new(
+                    ExprKind::StrLit(vec![StrPart::Text(BLANK_MARKER.to_string())]),
+                    span.clone(),
+                ),
+            }],
+        },
+        span.clone(),
+    )
+}
+
+fn is_blank_placeholder(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            matches!(&callee.kind, ExprKind::Ident(n) if n == "panic")
+                && args.len() == 1
+                && matches!(&args[0].value.kind,
+                    ExprKind::StrLit(parts) if parts.len() == 1
+                        && matches!(&parts[0], StrPart::Text(t) if t == BLANK_MARKER))
+        }
+        _ => false,
+    }
+}
+
+/// Placeholder value for a blanked `let`: a typed default when the
+/// annotation has an obvious one, so later uses of the binding keep
+/// checking against the annotated type instead of cascading from
+/// the placeholder's `!` type. Falls back to `panic(...)`.
+fn blank_value_for(ty: Option<&Type>, span: &Span) -> Expr {
+    let kind = match ty {
+        Some(Type::Int) | Some(Type::Byte) => ExprKind::IntLit(0),
+        Some(Type::Exact(name)) if name.starts_with('F') => ExprKind::FloatLit(0.0),
+        Some(Type::Exact(_)) => ExprKind::IntLit(0),
+        Some(Type::Float) => ExprKind::FloatLit(0.0),
+        Some(Type::Bool) => ExprKind::BoolLit(true),
+        Some(Type::Char) => ExprKind::CharLit('a'),
+        Some(Type::StringT) => ExprKind::StrLit(vec![StrPart::Text(String::new())]),
+        Some(Type::VecT(_)) | Some(Type::Slice(_)) => ExprKind::VecLit(Vec::new()),
+        Some(Type::Array(elem, n)) => ExprKind::VecLit(
+            (0..*n).map(|_| blank_value_for(Some(elem), span)).collect(),
+        ),
+        Some(Type::MapT(_, _)) => ExprKind::MapLit(Vec::new()),
+        Some(Type::OptionT(_)) => ExprKind::Ident("None".to_string()),
+        Some(Type::Tuple(elems)) => ExprKind::TupleLit(
+            elems.iter().map(|t| blank_value_for(Some(t), span)).collect(),
+        ),
+        Some(Type::Unit) => ExprKind::TupleLit(Vec::new()),
+        _ => return blank_panic_expr(span),
+    };
+    Expr::new(kind, span.clone())
+}
+
+/// Blank the top-level statement of the function/method containing
+/// `err` (replaced by `panic(BLANK_MARKER)`, preserving any `let`
+/// pattern so later uses still resolve; `panic` has type `!`, which
+/// unifies with the binding's expected type). Returns false when
+/// the error is not inside a function body statement (signature,
+/// const, struct, collect-phase errors) or the site was already
+/// blanked — in both cases re-checking cannot move past it.
+fn blank_error_site(program: &mut Program, err: &Diagnostic) -> bool {
+    // Containing top-level declaration: last decl in the same file
+    // starting at or before the error line.
+    let mut containing: Option<usize> = None;
+    for (i, decl) in program.decls.iter().enumerate() {
+        if decl.span.file == err.span.file && decl.span.line <= err.span.line {
+            let better = match containing {
+                None => true,
+                Some(j) => decl.span.line >= program.decls[j].span.line,
+            };
+            if better {
+                containing = Some(i);
+            }
+        }
+    }
+    let decl = match containing {
+        Some(i) => &mut program.decls[i],
+        None => return false,
+    };
+    let body: &mut Vec<Stmt> = match &mut decl.kind {
+        DeclKind::Fn(f) => match &mut f.body {
+            Some(b) => b,
+            None => return false,
+        },
+        DeclKind::Impl { methods, .. } => {
+            // Last method starting at or before the error line.
+            let mut chosen: Option<usize> = None;
+            for (i, m) in methods.iter().enumerate() {
+                if m.span.line <= err.span.line {
+                    let better = match chosen {
+                        None => true,
+                        Some(j) => m.span.line >= methods[j].span.line,
+                    };
+                    if better {
+                        chosen = Some(i);
+                    }
+                }
+            }
+            match chosen.and_then(|i| methods[i].body.as_mut()) {
+                Some(b) => b,
+                None => return false,
+            }
+        }
+        _ => return false,
+    };
+    // Last top-level statement starting at or before the error.
+    let mut stmt_idx: Option<usize> = None;
+    for (i, stmt) in body.iter().enumerate() {
+        if stmt.span.line <= err.span.line {
+            stmt_idx = Some(i);
+        }
+    }
+    let idx = match stmt_idx {
+        Some(i) => i,
+        None => {
+            // Error is in the signature/params, before any statement:
+            // blanking the body cannot fix it.
+            return false;
+        }
+    };
+    let stmt = &mut body[idx];
+    let span = stmt.span.clone();
+    let replacement = match std::mem::replace(
+        &mut stmt.kind,
+        StmtKind::Expr(blank_panic_expr(&span)),
+    ) {
+        StmtKind::Let { pattern, ty, value, mutable } => {
+            if is_blank_placeholder(&value) {
+                // Already blanked; restore and report no progress.
+                stmt.kind = StmtKind::Let { pattern, ty, value, mutable };
+                return false;
+            }
+            let value = blank_value_for(ty.as_ref(), &span);
+            StmtKind::Let { pattern, ty, value, mutable }
+        }
+        StmtKind::LetElse { pattern, value, .. } => {
+            if is_blank_placeholder(&value) {
+                return false;
+            }
+            StmtKind::Let {
+                pattern,
+                ty: None,
+                value: blank_panic_expr(&span),
+                mutable: false,
+            }
+        }
+        StmtKind::Expr(expr) if is_blank_placeholder(&expr) => {
+            stmt.kind = StmtKind::Expr(expr);
+            return false;
+        }
+        _ => StmtKind::Expr(blank_panic_expr(&span)),
+    };
+    stmt.kind = replacement;
+    true
+}
+
+/// Run the checker, optionally collecting several independent
+/// errors by blanking each error site in a clone and re-checking
+/// (see module docs). Returns (errors, checked-if-eventually-clean,
+/// checker-panicked). The checked result comes from the final
+/// (possibly blanked) program, so expression types for unblanked
+/// code are available even when other statements have errors.
+fn check_collecting(
+    program: &Program,
+    collect_multiple: bool,
+) -> (Vec<Diagnostic>, Option<checker::Checked>, bool) {
+    let mut errors: Vec<Diagnostic> = Vec::new();
+    let mut work: Option<Program> = None;
+    // Bounded total checks: real diagnostics plus blanked-past
+    // placeholder cascades.
+    let mut checks_left = MAX_DIAGNOSTICS + 10;
+    loop {
+        if checks_left == 0 {
+            return (errors, None, false);
+        }
+        checks_left -= 1;
+        let target: &Program = match &work {
+            Some(w) => w,
+            None => program,
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| checker::check(target)));
+        match result {
+            Ok(Ok(checked)) => return (errors, Some(checked), false),
+            Ok(Err(d)) => {
+                let duplicate = errors.iter().any(|e: &Diagnostic| {
+                    e.span == d.span && e.code == d.code && e.message == d.message
+                });
+                if duplicate {
+                    return (errors, None, false);
+                }
+                // Placeholder cascade: a blanked unannotated `let`
+                // has type `!`, so later uses error with messages
+                // naming `!` as a type. Suppress those (they are
+                // artifacts of blanking, not user errors) and blank
+                // past them to reach further real errors.
+                let cascade = collect_multiple
+                    && !errors.is_empty()
+                    && (d.message.contains("found !")
+                        || d.message.contains("expected !"));
+                if !cascade {
+                    errors.push(d.clone());
+                    if !collect_multiple || errors.len() >= MAX_DIAGNOSTICS {
+                        return (errors, None, false);
+                    }
+                }
+                let mut next = work.take().unwrap_or_else(|| program.clone());
+                if !blank_error_site(&mut next, &d) {
+                    return (errors, None, false);
+                }
+                work = Some(next);
+            }
+            Err(_) => return (errors, None, true),
         }
     }
 }
@@ -2794,7 +3327,7 @@ impl Server {
             Some(w) => w,
             None => return Ok(Json::Null),
         };
-        let analysis = self.analyze(&cursor.uri);
+        let analysis = self.analyze(&cursor.uri, false);
         let resolved = match resolve(&analysis, &cursor, &word) {
             Some(r) => r,
             None => return Ok(Json::Null),
@@ -2869,7 +3402,7 @@ impl Server {
             Some(w) => w,
             None => return Ok(Json::Null),
         };
-        let analysis = self.analyze(&cursor.uri);
+        let analysis = self.analyze(&cursor.uri, false);
         let resolved = match resolve(&analysis, &cursor, &word) {
             Some(r) => r,
             None => return Ok(Json::Null),
@@ -2931,7 +3464,7 @@ impl Server {
         let display = uri_to_path(&uri)
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| uri.clone());
-        let analysis = self.analyze(&uri);
+        let analysis = self.analyze(&uri, false);
         let syms = file_symbols(&analysis, &display, &text);
         Ok(Json::Arr(syms.iter().map(|s| symbol_json(s, &text)).collect()))
     }
@@ -3073,7 +3606,7 @@ impl Server {
         if !self.cursor_in_code(&cursor) {
             return Ok(empty());
         }
-        let analysis = self.analyze(&cursor.uri);
+        let analysis = self.analyze(&cursor.uri, false);
         let line_chars: Vec<char> = cursor.line().chars().collect();
         let prefix: String = line_chars[..cursor.char_idx.min(line_chars.len())].iter().collect();
         let items = completion_items(&analysis, &cursor, &prefix);

@@ -2,6 +2,40 @@
 
 All notable changes to Bone are documented here.
 
+## v0.3.1-alpha
+
+Audit fix pass after the external v0.3.0 audit (7.6/10, static) plus
+our own audit in `docs/AUDIT-v0.3.0.md`. Still early alpha.
+
+- **Tests 234 -> 281** (`cargo test --release`, all passing): async
+  stress (511-task cap, panic propagation, timeout/select losers,
+  ordering), TLS non-2xx + missing-openssl, LSP conformance
+  (framing, unicode/UTF-16, escapes, ids, malformed input,
+  lifecycle, 10k-line docs), fuzz targets for the manifest/lockfile
+  parsers and LSP framing (54,450 inputs in the long run, no
+  crashes). Runtime smoke (203 checks) and parity (168/168 across
+  56 files) remain separate counts.
+- **LSP**: multi-diagnostic publishing (up to 10 independent errors;
+  collect-phase/parse errors still first-only) and package-aware
+  analysis (path/git deps resolved for diagnostics, definition,
+  hover, completion; never writes `bone.lock`).
+- **Bugs fixed**: const annotation vs value type was never checked
+  (`const X: Int = "s"` passed) — now E3001; duplicate `name` key
+  in `bone.toml` silently last-won — now an error like other keys;
+  git dependency URL/ref starting with `-` (option smuggling) is
+  rejected; stale LICENSE/test-count/parity claims corrected
+  (MIT LICENSE is in the repo root; v0.2.1 had 201 cargo tests).
+- **Benchmarks rerun** at v0.3.0 (`benchmarks/RESULTS.md`, shared-VM
+  caveats; essentially unchanged vs v0.2.1) plus Bone-only async/net
+  measurements (no competitor claims). Hello-world binary now
+  131,880 bytes.
+- **Honest gaps unchanged**: no borrow checker (plan in
+  `docs/production-roadmap.md`; shared Vec/Map/String mutation
+  across threads/tasks is a data race — use channel/mutex/atomic),
+  Windows https `Err`, no package registry, GitHub CI still not
+  committed/run (workflows permission; owner web-UI step), no native
+  Windows/ARM64 hardware verification, no independent audit.
+
 ## v0.3.0-alpha
 
 TLS/https, async/await, and a language server. Still early alpha, not
@@ -26,6 +60,11 @@ production-ready; each feature ships with its honest limits stated.
   formatting/rename/references/semantic tokens yet.
 - Version bumped to 0.3.0 (`Cargo.toml`) / `bone 0.3.0-alpha` (CLI);
   README/FEATURES/LANGUAGE, docs, and the website updated.
+- Test counts for this release, by layer (they are not one number):
+  **234** compiler tests (`cargo test --release`), **203** C runtime
+  smoke checks (`runtime/test_main.c`), and Stage 1 parity
+  **168/168 comparisons across 56 files**
+  (`python3 selfhost/parity.py`). See `docs/AUDIT-v0.3.0.md`.
 - Platform verification unchanged (Linux x86_64 native; Windows
   Wine-only; ARM64 QEMU-only; GitHub CI not run). Note https itself
   is Linux-only this release, so a Windows build returns `Err` for
@@ -69,8 +108,10 @@ fires exactly where it is not provably impossible.
   the pre-v0.2 runtime; corrected).
 - Version bumped to 0.2.1 (`Cargo.toml`/`Cargo.lock`) /
   `bone 0.2.1-alpha` (CLI); README/FEATURES/LANGUAGE, docs, and the
-  website updated (including a benchmark section). 234 tests pass;
-  Stage 1 parity 168/168. Platform verification unchanged (Linux x86_64
+  website updated (including a benchmark section). 201 compiler
+  tests pass (`cargo test`; an earlier draft of this entry wrongly
+  said 234 — that is the v0.3.0 count); Stage 1 parity comparisons
+  are a separate layer from the cargo total. Platform verification unchanged (Linux x86_64
   native; Windows Wine-only; ARM64 QEMU-only; GitHub CI not run).
 
 ## v0.2.0-alpha

@@ -1,0 +1,22 @@
+import std.thread
+
+// 10000 channel round trips: main sends i on one channel, a worker
+// thread receives it and sends i + 1 back on another; main verifies
+// every reply. Verified output is the last reply, 10000.
+
+fn pinger(inbox: Channel<Int>, outbox: Channel<Int>, n: Int):
+    for _ in 0..n:
+        let v = thread.recv(inbox)
+        thread.send(outbox, v + 1)
+
+fn main():
+    let to_worker: Channel<Int> = thread.channel()
+    let to_main: Channel<Int> = thread.channel()
+    let worker = thread.spawn(|| pinger(to_worker, to_main, 10000))
+    let mut last = 0
+    for i in 0..10000:
+        thread.send(to_worker, i)
+        last = thread.recv(to_main)
+        assert(last == i + 1)
+    thread.join(worker)
+    println(last)

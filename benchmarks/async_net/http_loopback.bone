@@ -1,0 +1,34 @@
+import std.async
+import std.net
+
+// HTTP loopback request rate: an async server task answers 200
+// sequential plain-HTTP requests on 127.0.0.1 (one connection per
+// request, Connection: close); the client uses net.http_get and
+// verifies every body. Verified output is the request count, 200.
+
+async fn serve(listener: TcpListener, count: Int) -> Int:
+    let mut served = 0
+    while served < count:
+        let conn = net.tcp_accept(listener).unwrap()
+        let request = net.tcp_read(conn, 8192).unwrap_or("")
+        assert(request.len() > 0)
+        let body = "ok"
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {body.len()}\r\nConnection: close\r\n\r\n" + body
+        net.tcp_write(conn, response).unwrap()
+        net.tcp_close(conn)
+        served += 1
+    return served
+
+fn main():
+    let listener = net.tcp_listen(0).unwrap()
+    let port = net.listener_port(listener)
+    let server = serve(listener, 200)
+    let url = "http://127.0.0.1:{port}/bench"
+    let mut ok = 0
+    for _ in 0..200:
+        let body = net.http_get(url).unwrap()
+        assert(body == "ok")
+        ok += 1
+    assert(async.block_on(server) == ok)
+    net.listener_close(listener)
+    println(ok)

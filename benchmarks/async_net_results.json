@@ -1,0 +1,66 @@
+{
+  "date_utc": "2027-01-01 22:43 UTC",
+  "machine": {
+    "cpu": "AMD EPYC 9D25 126-Core Processor",
+    "cores_visible": 4,
+    "os": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "bone": "bone 0.3.0-alpha",
+    "loadavg_before": [
+      1.1,
+      2.63,
+      2.51
+    ],
+    "loadavg_after": [
+      1.43,
+      2.61,
+      2.5
+    ]
+  },
+  "benches": {
+    "async_spawn_join": {
+      "median_s": 0.0293,
+      "min_s": 0.0275,
+      "runs": 15,
+      "output": "50500",
+      "units": 1000,
+      "unit": "tasks",
+      "units_per_s_median": 34177,
+      "us_per_unit_median": 29.3,
+      "binary_bytes": 135448
+    },
+    "channel_pingpong": {
+      "median_s": 0.125,
+      "min_s": 0.119,
+      "runs": 15,
+      "output": "10000",
+      "units": 10000,
+      "unit": "round trips",
+      "units_per_s_median": 80019,
+      "us_per_unit_median": 12.5,
+      "binary_bytes": 133384
+    },
+    "tcp_echo": {
+      "median_s": 0.0643,
+      "min_s": 0.0591,
+      "runs": 15,
+      "output": "4096000",
+      "units": 1000,
+      "unit": "round trips",
+      "units_per_s_median": 15554,
+      "us_per_unit_median": 64.3,
+      "binary_bytes": 137280,
+      "payload_mib_per_s_median": 60.8
+    },
+    "http_loopback": {
+      "median_s": 0.016,
+      "min_s": 0.0149,
+      "runs": 15,
+      "output": "200",
+      "units": 200,
+      "unit": "requests",
+      "units_per_s_median": 12487,
+      "us_per_unit_median": 80.1,
+      "binary_bytes": 137040
+    }
+  }
+}

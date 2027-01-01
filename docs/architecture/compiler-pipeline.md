@@ -329,7 +329,7 @@ and `selfhost/corpus/` (valid + invalid programs), comparing three ways
 per file: tokens (exact stdout + exit code; on error, diagnostic
 line/column and code), AST (same), and `check --json` (ok flag, exit
 code, and first diagnostic's line/column/code). The documented result is
-**150/150 comparisons passed across 47 files** (`selfhost/README.md`).
+**168/168 comparisons passed across 56 files** (`selfhost/README.md`).
 That is a finite-corpus result, not proof of equivalence: the Stage 1
 checker is a deliberate subset — types are canonical strings with an
 Unknown-permissive rule (only known-vs-known mismatches error), and

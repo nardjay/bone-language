@@ -36,6 +36,39 @@ pub enum ConstVal {
     Vec(Vec<ConstVal>),
 }
 
+fn const_val_type_name(v: &ConstVal) -> String {
+    match v {
+        ConstVal::Int(_) => "Int".into(),
+        ConstVal::Float(_) => "Float".into(),
+        ConstVal::Bool(_) => "Bool".into(),
+        ConstVal::Str(_) => "String".into(),
+        ConstVal::Vec(items) => match items.first() {
+            Some(first) => format!("Vec<{}>", const_val_type_name(first)),
+            None => "Vec<_>".into(),
+        },
+    }
+}
+
+fn const_val_matches(ty: &Type, v: &ConstVal) -> bool {
+    match (ty, v) {
+        (Type::Int, ConstVal::Int(_))
+        | (Type::Float, ConstVal::Float(_))
+        | (Type::Bool, ConstVal::Bool(_))
+        | (Type::StringT, ConstVal::Str(_)) => true,
+        // sized ints/floats accept int/float consts (range checked at use sites)
+        (Type::Exact(name), ConstVal::Int(_)) => !name.starts_with('F'),
+        (Type::Exact(name), ConstVal::Float(_)) => name.starts_with('F'),
+        (Type::Char, ConstVal::Str(s)) => s.chars().count() == 1,
+        (Type::VecT(elem), ConstVal::Vec(items))
+        | (Type::Array(elem, _), ConstVal::Vec(items))
+        | (Type::Slice(elem), ConstVal::Vec(items)) => {
+            items.iter().all(|i| const_val_matches(elem, i))
+        }
+        (Type::Var(_), _) => true,
+        _ => false,
+    }
+}
+
 #[allow(dead_code)]
 pub struct Checked {
     pub ann: Annotations,
@@ -1438,11 +1471,26 @@ impl Checker {
 
     fn eval_consts(&mut self) -> BResult<()> {
         let decls = self.const_decls.clone();
-        for (name, _ty, value, span, module) in decls {
+        for (name, ty, value, span, module) in decls {
             let v = self.const_eval_in(&value, 0, &module).map_err(|mut d| {
                 d.span = span.clone();
                 d
             })?;
+            if let Some(ty) = &ty {
+                if !const_val_matches(ty, &v) {
+                    return Err(Diagnostic::new(
+                        span.clone(),
+                        "E3001",
+                        format!(
+                            "type mismatch for const '{}': expected {}, found {}",
+                            name,
+                            ty.display(),
+                            const_val_type_name(&v)
+                        ),
+                    )
+                    .hint("the const annotation must match its value type"));
+                }
+            }
             self.ann.consts.insert(name, v);
         }
         Ok(())
