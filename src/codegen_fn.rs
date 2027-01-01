@@ -36,6 +36,7 @@ impl Codegen {
                 span: f.span.clone(),
                 address_taken: address_taken.clone(),
             };
+            gen.depth_enter(&mut b, &f.span)?;
             for (p, val) in f.params.iter().zip(params.iter()) {
                 let name = p.name.trim_start_matches("mut ").to_string();
                 gen.declare_local(&mut b, &name, *val, address_taken.contains(&name));
@@ -43,6 +44,7 @@ impl Codegen {
             gen.block(&mut b, &body)?;
             if !gen.terminated {
                 let zero = gen.const_i64(&mut b, 0);
+                gen.depth_exit(&mut b);
                 b.ins().return_(&[zero]);
             }
             b.finalize();
@@ -78,6 +80,7 @@ impl Codegen {
                 span: job.span.clone(),
                 address_taken: Default::default(),
             };
+            gen.depth_enter(&mut b, &job.span)?;
             for (i, cap) in job.captures.iter().enumerate() {
                 let v = gen.load_slot(&mut b, env, (i + 1) as i64);
                 gen.declare_local(&mut b, cap, v, false);
@@ -87,6 +90,7 @@ impl Codegen {
             }
             let result = gen.expr(&mut b, &job.body)?;
             if !gen.terminated {
+                gen.depth_exit(&mut b);
                 b.ins().return_(&[result]);
             }
             b.finalize();
@@ -495,6 +499,7 @@ impl<'a> FnGen<'a> {
                     None => self.const_i64(b, 0),
                 };
                 if !self.terminated {
+                    self.depth_exit(b);
                     b.ins().return_(&[v]);
                     self.terminated = true;
                 }

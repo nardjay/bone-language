@@ -8,7 +8,7 @@ kernel32 only (declared by hand, no `windows.h`). One file, three targets:
 - Linux ARM64 (aarch64)
 - Windows x86_64
 
-`test_main.c` is a smoke test (129 checks) that exercises most of the ABI.
+`test_main.c` is a smoke test (144 checks) that exercises most of the ABI.
 
 ## Building
 
@@ -41,6 +41,7 @@ ReadFile
 GetStdHandle
 ExitProcess
 VirtualAlloc
+VirtualFree
 CreateFileA
 CloseHandle
 DeleteFileA
@@ -133,12 +134,22 @@ the allocator and RNG also initialise lazily, so init is idempotent.
 
 - `bone_rt_alloc(size)` — 16-byte aligned, zeroed, never returns null
   (out of memory prints `panic: out of memory` and exits 101).
-  Bump allocation over 16 MiB OS chunks (`mmap` / `VirtualAlloc`)
-  plus a first-fit free list with splitting, no coalescing. Chunks are
-  never returned to the OS; blocks are reused until exit.
-- `bone_rt_free(ptr)` — returns the block to the free list, returns 0.
-  Freeing null is a no-op. Double-free / foreign pointer is undefined.
-- The runtime is **single-threaded** in v1: no locks anywhere.
+  Two paths, split at 256 KiB (header included):
+  - **Small** (< 256 KiB): bump allocation over 16 MiB OS chunks
+    (`mmap` / `VirtualAlloc`) plus a first-fit free list with
+    splitting, no coalescing. Arena chunks are never returned to the
+    OS; that memory is reused until exit.
+  - **Large** (>= 256 KiB): a dedicated OS mapping per block
+    (`mmap` / `VirtualAlloc`, page-rounded, header at the mapping
+    base, flagged in the header's low size bit). This covers the
+    blocks that dominate memory use — big Vec items arrays, string
+    buffers, file contents — including growth paths, which allocate
+    a new block, copy, and free the old one (there is no realloc).
+- `bone_rt_free(ptr)` — small blocks return to the free list; large
+  blocks are returned to the OS immediately (`munmap` /
+  `VirtualFree` with `MEM_RELEASE`). Returns 0. Freeing null is a
+  no-op. Double-free / foreign pointer is undefined.
+- The runtime is **single-threaded** in v0.1.0-alpha: no locks anywhere.
 
 ### Strings
 
@@ -325,7 +336,9 @@ clang --target=x86_64-unknown-linux-gnu -ffreestanding -nostdlib \
 ld.lld -static bone_runtime.o test_main.o -o bone_rt_test
 printf 'hello line\nrest\n' | BONE_RT_TEST_ENV=hello \
     BONE_RT_TEST_STDIN=1 ./bone_rt_test arg1 "arg 2"
-# checks: 129, failures: 0 / ALL PASS, exit 0
+# checks: 144, failures: 0 / ALL PASS, exit 0
+# (includes an RSS-drop check proving a freed 64 MiB block returns
+# to the OS; that one check is skipped where /proc is unavailable)
 ```
 
 `test_main.c` defines only `bone_main_args` (no `bone_main`), which

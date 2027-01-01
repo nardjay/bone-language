@@ -58,6 +58,10 @@ fn load_file(
     })?;
     let display = path.display().to_string();
     let program = parse(&src, &display)?;
+    // resolved target module per local import path, recorded on the import
+    // decls below so the checker can map qualifiers/aliases to modules
+    // without guessing which candidate file matched.
+    let mut resolved_imports: Vec<(Vec<String>, String)> = Vec::new();
     // first resolve imports so imported decls come first
     for decl in &program.decls {
         if let DeclKind::Import { path: ipath, .. } = &decl.kind {
@@ -80,6 +84,7 @@ fn load_file(
             for (cand, modname) in candidates {
                 if cand.exists() {
                     load_file(&cand, &modname, root, decls, files, visited, stack)?;
+                    resolved_imports.push((ipath.clone(), modname));
                     found = true;
                     break;
                 }
@@ -93,6 +98,11 @@ fn load_file(
     }
     for mut decl in program.decls {
         decl.module = module.to_string();
+        if let DeclKind::Import { path: ipath, resolved, .. } = &mut decl.kind {
+            if let Some((_, target)) = resolved_imports.iter().find(|(p, _)| p == ipath) {
+                *resolved = Some(target.clone());
+            }
+        }
         if let DeclKind::Fn(f) = &mut decl.kind {
             f.module = module.to_string();
         }

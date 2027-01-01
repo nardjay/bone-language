@@ -1,4 +1,4 @@
-# The Bone Language — v1.0
+# The Bone Language — v0.1.0 (alpha)
 
 Every example in this file is runnable with `bone run file.bone` unless noted.
 Honest limits are at the end; see also `FEATURES.md`.
@@ -190,8 +190,9 @@ fn main():
 ```
 
 `import game.player` loads `game/player.bone`. Non-`pub` items are private
-to their module (enforced). Circular imports are an error. v1 modules share
-one global namespace, so duplicate names across modules are an error.
+to their module (enforced). Circular imports are an error. Duplicate function names in different
+modules are fine (per-module function namespacing); duplicate type names
+across modules are still an error in this alpha.
 
 ## 8. Madaya: unsafe, pointers, FFI, comptime, macros
 
@@ -214,7 +215,7 @@ fn main():
     unsafe:                          // danger is always visible
         let p: *mut Int = ptr_mut_of(hp)
         *p = 9999
-        asm!("nop")                  // only nop in v1
+        asm!("nop")                  // only nop in this alpha
         println(strlen("hello bone".as_ptr()))
     println(hp)                      // 9999
     println(double_it!(21))
@@ -225,7 +226,7 @@ fn main():
 
 `bone audit file.bone` lists every unsafe/asm/extern/pointer site.
 `#[packed]` removes struct padding. Pointer arithmetic works inside
-`unsafe:`; cast to `Int` for pointer difference in v1.
+`unsafe:`; cast to `Int` for pointer difference in this alpha.
 
 ## 9. Standard library
 
@@ -276,7 +277,7 @@ fn test_add():
 
 Run with `bone test file.bone`.
 
-## 11. Honest limits (v1.0)
+## 11. Honest limits (v0.1.0 alpha)
 
 - `asm!` supports only `asm!("nop")`; other asm is a compile error.
 - `comptime` is a subset: consts + in-function blocks (lets + final value),
@@ -284,12 +285,13 @@ Run with `bone test file.bone`.
   Top-level `comptime:` blocks are rejected with guidance.
 - Macros are declarative expression macros only.
 - No dynamic trait objects, async, threads, networking, package manager,
-  language server, or borrow checker/lifetimes in v1.
+  language server, or borrow checker/lifetimes in this alpha.
 - Closures capture by value. Map iteration order is hash order.
-- Memory: bump + free-list allocator, no GC, chunks never return to the OS;
-  allocation-heavy loops grow memory until exit. Deep recursion can overflow
-  the native stack.
-- Linux binaries are static non-PIE (NX/RELRO/BIND_NOW/stripped); Windows
+- Memory: bump + free-list arena for small allocations (chunks kept until
+  exit), dedicated OS mappings returned on free for allocations ≥256 KiB,
+  no GC. Recursion is depth-guarded (limit 10000, clean panic exit 101).
+- Linux binaries are static PIEs with ASLR (NX/RELRO/BIND_NOW/stripped,
+  self-relocating, no dynamic linker/libc); Windows
   binaries use NXCompat + ASLR flags. ARM64 target is Linux ARM64.
 - Windows and ARM64 executables are format/disassembly-verified in this
   build environment; they were not executed here (no Wine/qemu). Linux

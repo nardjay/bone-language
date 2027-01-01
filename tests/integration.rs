@@ -203,6 +203,26 @@ fn cast_out_of_range_panics() {
     assert!(out.stderr.contains("cast to U8 out of range"), "{}", out.stderr);
 }
 
+#[test]
+fn deep_recursion_panics_cleanly_not_segfault() {
+    // Unbounded recursion must hit the call-depth guard (panic, exit 101),
+    // never a native stack-overflow segfault (signal / code -1 here).
+    let out = run_src(
+        "fn dive(n: Int) -> Int:\n    return dive(n + 1)\n\nfn main():\n    println(dive(0))\n",
+    );
+    assert_eq!(out.code, 101, "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("stack overflow"), "{}", out.stderr);
+}
+
+#[test]
+fn moderate_recursion_still_works() {
+    let out = run_src(
+        "fn sum(n: Int) -> Int:\n    if n == 0:\n        return 0\n    return n + sum(n - 1)\n\nfn main():\n    println(sum(1000))\n",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.trim(), "500500");
+}
+
 error_test!(err_immutable, "fn main():\n    let x = 1\n    x = 2\n", "immutable");
 error_test!(err_unknown_name, "fn main():\n    println(hp)\n", "unknown name 'hp'");
 error_test!(err_type_mismatch, "fn main():\n    let x: Int = \"hi\"\n", "type mismatch");
@@ -327,6 +347,188 @@ fn circular_import_is_error() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("circular import"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+fn write_files(dir: &PathBuf, files: &[(&str, &str)]) {
+    for (name, src) in files {
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, src).unwrap();
+    }
+}
+
+fn run_files(files: &[(&str, &str)], main: &str) -> Output {
+    let dir = temp_dir();
+    write_files(&dir, files);
+    let out = Command::new(bone())
+        .arg("run")
+        .arg(dir.join(main))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    Output {
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        code: out.status.code().unwrap_or(-1),
+    }
+}
+
+fn check_files(files: &[(&str, &str)], main: &str) -> Output {
+    let dir = temp_dir();
+    write_files(&dir, files);
+    let out = Command::new(bone())
+        .arg("check")
+        .arg(dir.join(main))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    Output {
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        code: out.status.code().unwrap_or(-1),
+    }
+}
+
+#[test]
+fn duplicate_fn_names_across_modules() {
+    let out = run_files(
+        &[
+            ("a.bone", "pub fn helper() -> String:\n    return \"a\"\n\npub fn call_helper() -> String:\n    return helper()\n\npub fn add(x: Int, y: Int) -> Int:\n    return x + y\n\npub fn id<T>(v: T) -> T:\n    return v\n"),
+            ("b.bone", "pub fn helper() -> String:\n    return \"b\"\n\npub fn call_helper() -> String:\n    return helper()\n\npub fn add(x: Int, y: Int) -> Int:\n    return x * y\n\npub fn id<T>(v: T) -> T:\n    return v\n"),
+            ("greeter.bone", "pub fn greet() -> String:\n    return \"mod\"\n"),
+            ("main.bone", "import a\nimport b\nimport greeter\n\nfn helper() -> String:\n    return \"main\"\n\nfn greeter_greet() -> String:\n    return \"mainfn\"\n\nfn main():\n    println(helper())\n    println(a.helper())\n    println(b.helper())\n    println(a.call_helper())\n    println(b.call_helper())\n    println(a.add(2, 3))\n    println(b.add(2, 3))\n    println(a.id(1))\n    println(b.id(\"x\"))\n    let f = a.helper\n    let g = b.helper\n    println(f())\n    println(g())\n    println(greeter_greet())\n    println(greeter.greet())\n"),
+        ],
+        "main.bone",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(
+        out.stdout.trim(),
+        "main\na\nb\na\nb\n5\n6\n1\nx\na\nb\nmainfn\nmod"
+    );
+}
+
+#[test]
+fn duplicate_fn_ambiguous_and_private() {
+    let a = "fn base() -> Int:\n    return 10\n\npub fn helper() -> String:\n    return \"a\"\n";
+    let b = "fn base() -> Int:\n    return 20\n\npub fn helper() -> String:\n    return \"b\"\n";
+    // unqualified call with two pub candidates is ambiguous
+    let out = check_files(
+        &[("a.bone", a), ("b.bone", b), ("main.bone", "import a\nimport b\n\nfn main():\n    println(helper())\n")],
+        "main.bone",
+    );
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("ambiguous"), "{}", out.stderr);
+    // private fn stays private, qualified call and as a value
+    for main in [
+        "import a\n\nfn main():\n    println(a.base())\n",
+        "import a\n\nfn main():\n    let f = a.base\n    println(f())\n",
+        "import a\n\nfn main():\n    println(base())\n",
+    ] {
+        let out = check_files(&[("a.bone", a), ("main.bone", main)], "main.bone");
+        assert_ne!(out.code, 0, "main: {}", main);
+        assert!(out.stderr.contains("private"), "{}", out.stderr);
+    }
+    // a wrong qualifier does not silently call another module's fn
+    let out = check_files(
+        &[("a.bone", a), ("main.bone", "import a\n\nfn main():\n    println(wrong.helper())\n")],
+        "main.bone",
+    );
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("unknown name 'wrong'"), "{}", out.stderr);
+    // missing fn in a real module
+    let out = check_files(
+        &[("a.bone", a), ("main.bone", "import a\n\nfn main():\n    println(a.missing())\n")],
+        "main.bone",
+    );
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("module a has no function 'missing'"), "{}", out.stderr);
+    // unique pub fn still callable unqualified (pre-namespacing style)
+    let out = check_files(
+        &[("a.bone", a), ("main.bone", "import a\n\nfn main():\n    println(helper())\n")],
+        "main.bone",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    // duplicate fn in the same module is still an error
+    let out = check_files(
+        &[("main.bone", "fn f() -> Int:\n    return 1\n\nfn f() -> Int:\n    return 2\n\nfn main():\n    println(f())\n")],
+        "main.bone",
+    );
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("already defined"), "{}", out.stderr);
+}
+
+#[test]
+fn nested_modules_aliases_and_ambiguous_qualifier() {
+    let out = run_files(
+        &[
+            ("x/util.bone", "pub fn who() -> String:\n    return \"x\"\n"),
+            ("y/util.bone", "pub fn who() -> String:\n    return \"y\"\n"),
+            ("game/player.bone", "pub fn heal(v: Int) -> Int:\n    return v + 1\n"),
+            ("main.bone", "import x.util as xu\nimport y.util as yu\nimport game.player\n\nfn main():\n    println(xu.who())\n    println(yu.who())\n    println(x.util.who())\n    println(y.util.who())\n    println(player.heal(1))\n    println(game.player.heal(2))\n    let f = game.player.heal\n    println(f(3))\n"),
+        ],
+        "main.bone",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.trim(), "x\ny\nx\ny\n2\n3\n4");
+    // same last segment imported twice without aliases: qualifier ambiguous
+    let out = check_files(
+        &[
+            ("x/util.bone", "pub fn who() -> String:\n    return \"x\"\n"),
+            ("y/util.bone", "pub fn who() -> String:\n    return \"y\"\n"),
+            ("main.bone", "import x.util\nimport y.util\n\nfn main():\n    println(util.who())\n"),
+        ],
+        "main.bone",
+    );
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("ambiguous"), "{}", out.stderr);
+}
+
+#[test]
+fn module_main_does_not_replace_entry() {
+    let out = run_files(
+        &[
+            ("helper.bone", "fn main() -> Int:\n    return 99\n\npub fn run() -> String:\n    return \"run\"\n"),
+            ("main.bone", "import helper\n\nfn main():\n    println(helper.run())\n"),
+        ],
+        "main.bone",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.trim(), "run");
+}
+
+#[test]
+fn duplicate_fn_defaults_and_comptime() {
+    let out = run_files(
+        &[
+            ("a.bone", "fn base() -> Int:\n    return 10\n\npub fn with_default(v: Int = base()) -> Int:\n    return v\n\npub const A_VAL: Int = base()\n\npub fn computed() -> Int:\n    let x = comptime:\n        base()\n    return x\n"),
+            ("b.bone", "fn base() -> Int:\n    return 20\n\npub fn with_default(v: Int = base()) -> Int:\n    return v\n\npub const B_VAL: Int = base()\n\npub fn computed() -> Int:\n    let x = comptime:\n        base()\n    return x\n"),
+            ("main.bone", "import a\nimport b\n\nconst FROM_A: Int = a.with_default()\nconst FROM_B: Int = b.with_default()\n\nfn main():\n    println(a.with_default())\n    println(b.with_default())\n    println(A_VAL)\n    println(B_VAL)\n    println(FROM_A)\n    println(FROM_B)\n    println(a.computed())\n    println(b.computed())\n"),
+        ],
+        "main.bone",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.trim(), "10\n20\n10\n20\n10\n20\n10\n20");
+}
+
+#[test]
+fn local_module_shadows_leaked_std_alias() {
+    // usesstd imports std.math; the local math module imported by main
+    // must win over the leaked std alias for math.max(...)
+    let out = run_files(
+        &[
+            ("usesstd.bone", "import std.math\n\npub fn f() -> Int:\n    return math.max(1, 2)\n"),
+            ("math.bone", "pub fn max(x: Int, y: Int) -> Int:\n    return x * 100 + y\n"),
+            ("main.bone", "import math\nimport usesstd\n\nfn main():\n    println(math.max(3, 9))\n    println(usesstd.f())\n"),
+        ],
+        "main.bone",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.trim(), "309\n2");
 }
 
 #[test]

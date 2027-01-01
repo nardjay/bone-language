@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const RUNTIME_C: &str = include_str!("../runtime/bone_runtime.c");
-const VERSION: &str = "bone 1.0.0";
+const VERSION: &str = "bone 0.1.0-alpha";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -173,16 +173,21 @@ fn link(object: &[u8], opts: &BuildOpts, output: &Path) -> Result<(), Diagnostic
     std::fs::write(&obj_path, object).map_err(|e| err(e.to_string()))?;
     std::fs::write(&rt_c, RUNTIME_C).map_err(|e| err(e.to_string()))?;
     let clang = find_tool(&["clang", "clang-23"])?;
-    let status = Command::new(&clang)
-        .args([
-            &format!("--target={}", opts.target.clang_target()),
-            "-ffreestanding",
-            "-nostdlib",
-            "-fno-stack-protector",
-            "-fno-builtin",
-            "-O2",
-            "-c",
-        ])
+    let mut clang_cmd = Command::new(&clang);
+    clang_cmd.args([
+        &format!("--target={}", opts.target.clang_target()),
+        "-ffreestanding",
+        "-nostdlib",
+        "-fno-stack-protector",
+        "-fno-builtin",
+        "-O2",
+        "-c",
+    ]);
+    if !matches!(opts.target, Target::WindowsX64) {
+        // PIC runtime so Linux outputs can be static PIEs (ASLR).
+        clang_cmd.arg("-fPIE");
+    }
+    let status = clang_cmd
         .arg(&rt_c)
         .arg("-o")
         .arg(&rt_o)
@@ -200,7 +205,8 @@ fn link(object: &[u8], opts: &BuildOpts, output: &Path) -> Result<(), Diagnostic
         Target::LinuxX64 | Target::Arm64 => {
             let lld = find_tool(&["ld.lld", "ld.lld-23"])?;
             let mut cmd = Command::new(&lld);
-            cmd.args(["-static", "-z", "noexecstack", "-z", "relro", "-z", "now", "--strip-all", "-o"])
+            // Static PIE: ET_DYN + ASLR, no dynamic linker / libc needed.
+            cmd.args(["-pie", "--no-dynamic-linker", "-z", "noexecstack", "-z", "relro", "-z", "now", "--strip-all", "-o"])
                 .arg(output)
                 .arg(&obj_path)
                 .arg(&rt_o);
@@ -253,7 +259,7 @@ fn link(object: &[u8], opts: &BuildOpts, output: &Path) -> Result<(), Diagnostic
     Ok(())
 }
 
-const KERNEL32_DEF: &str = "LIBRARY kernel32.dll\nEXPORTS\n    WriteFile\n    ReadFile\n    GetStdHandle\n    ExitProcess\n    VirtualAlloc\n    CreateFileA\n    CloseHandle\n    DeleteFileA\n    GetFileAttributesA\n    GetCommandLineA\n    GetEnvironmentVariableA\n    Sleep\n    GetSystemTimeAsFileTime\n    GetCurrentProcessId\n";
+const KERNEL32_DEF: &str = "LIBRARY kernel32.dll\nEXPORTS\n    WriteFile\n    ReadFile\n    GetStdHandle\n    ExitProcess\n    VirtualAlloc\n    VirtualFree\n    CreateFileA\n    CloseHandle\n    DeleteFileA\n    GetFileAttributesA\n    GetCommandLineA\n    GetEnvironmentVariableA\n    Sleep\n    GetSystemTimeAsFileTime\n    GetCurrentProcessId\n";
 
 fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
     let (opts, _) = parse_build_opts(args, true)?;

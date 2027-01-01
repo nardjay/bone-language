@@ -114,7 +114,7 @@ pub enum DeclKind {
     Const { name: String, ty: Option<Type>, value: Expr },
     Extern { lib: String, fns: Vec<FnDecl> },
     Macro { name: String, params: Vec<String>, body: Expr },
-    Import { path: Vec<String>, alias: Option<String> },
+    Import { path: Vec<String>, alias: Option<String>, resolved: Option<String> },
 }
 
 #[derive(Clone, Debug)]
@@ -146,11 +146,21 @@ impl FnDecl {
         if !self.symbol.is_empty() {
             return self.symbol.clone();
         }
-        if self.module.is_empty() {
-            format!("bone_fn_{}", self.name)
-        } else {
-            format!("bone_fn_{}_{}", self.module.replace('.', "_"), self.name)
+        // Injective (module, name) encoding: escape '_' as "__" and '.' as
+        // "_p", then length-prefix the encoded module so the module/name
+        // boundary is unambiguous. The old bone_fn_{module}_{name} form
+        // collided, e.g. module greeter fn greet vs main fn greeter_greet,
+        // and module a.b fn c vs module a_b fn c. Symbols are internal
+        // (Linkage::Local), so changing the scheme breaks no ABI.
+        let mut encoded = String::new();
+        for ch in self.module.chars() {
+            match ch {
+                '_' => encoded.push_str("__"),
+                '.' => encoded.push_str("_p"),
+                other => encoded.push(other),
+            }
         }
+        format!("bone_fn_q{}_{}_{}", encoded.len(), encoded, self.name)
     }
 }
 

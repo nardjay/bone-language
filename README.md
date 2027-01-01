@@ -1,8 +1,14 @@
 # Bone
 
-**Bone** is a serious general-purpose programming language (like Rust), built to
-compile **directly to native machine code** — no bytecode, no VM, no
-interpreter, no transpiling to another language.
+> **Status: Bone v0.1.0, early alpha.** Bone is a young, experimental
+> compiler project — not production-ready. Syntax, stdlib, and behavior
+> may still change, and
+> some headline features are documented subsets (see the caveats below and
+> `FEATURES.md` for the honest implemented-vs-subset-vs-not-yet list).
+
+**Bone** is aiming to be a serious general-purpose programming language in
+the spirit of Rust, built to compile **directly to native machine code** —
+no bytecode, no VM, no interpreter, no transpiling to another language.
 
 ```bone
 fn main():
@@ -20,13 +26,29 @@ native machine code → linker → standalone executable.
   no garbage-collector pauses.
 - **Madaya** — low-level trick power when you ask for it: `unsafe:` blocks,
   raw pointers, pointer arithmetic, bit operations, `#[repr(C)]` /
-  `#[packed]` layout, `extern "C"` FFI, `comptime`, macros. Always visible,
-  never hidden — `bone audit` lists every unsafe site.
-- **Secured na nakakamatay** — memory-safe by default: no null (`Option`
-  instead), `Result` + `?` instead of exceptions, bounds checks, integer
-  overflow checks, checked casts, no undefined behavior in safe code,
-  hardened binaries where the OS supports it (NX stack, RELRO, Windows
-  NXCompat + ASLR flags).
+  `#[packed]` layout, `extern "C"` FFI, plus current subsets of `comptime`
+  (consts + in-function blocks only), macros (declarative expression macros
+  only), and `asm!` (currently `asm!("nop")` only — anything else is a clear
+  compile error). Always visible, never hidden — `bone audit` lists every
+  unsafe site.
+- **Secured na nakakamatay** — the goal, not a finished claim. Memory-safe
+  by default so far: no null (`Option` instead), `Result` + `?` instead of
+  exceptions, bounds checks, integer overflow checks, checked casts, no
+  undefined behavior in safe code, hardened binaries where the OS supports
+  it (NX stack, RELRO, Windows NXCompat + ASLR flags). Current limits,
+  honestly:
+  - Linux binaries are static PIEs (ASLR, self-relocating, no dynamic
+    linker or libc needed); Windows uses NXCompat + ASLR flags.
+  - Large allocations (≥256 KiB) return to the OS on free; the small-object
+    arena chunks are kept until exit, so small-allocation spikes are not
+    returned.
+  - Recursion is depth-guarded (call depth limit 10000, clean panic exit
+    101 instead of a segfault); the guard counts calls, not stack bytes,
+    so functions with very large frames have less headroom.
+  - Windows x86_64 and Linux ARM64 outputs are format/disassembly-verified
+    only — not yet runtime-tested (CI cross-run checks via Wine/qemu are
+    being added; until they pass on GitHub, treat those targets as
+    unverified).
 - **Madali sa tao at AI** — one obvious way to do things, clear errors with
   file + line + hint, `bone check --json` machine-readable diagnostics for AI
   tools, one deterministic formatter style.
@@ -75,9 +97,11 @@ In `examples/`: `hello`, `player` (struct/enum/match), `calculator` (args),
 - `LANGUAGE.md` — every implemented feature + stdlib, with runnable examples
   and an honest limits section.
 - `FEATURES.md` — feature/status list: implemented vs subset vs not-yet.
-- `SPEC.md` / `SYNTAX.md` — the original design spec and Style B indent
-  syntax law.
-- `AUDIT-v1.0.md` — pre-release audit with evidence.
+- `docs/SPEC.md` / `docs/SYNTAX.md` — the original design spec and Style B
+  indent syntax law (the superseded braces draft is archived at
+  `docs/archive/SYNTAX-braces-v1.md`).
+- `docs/AUDIT-v0.1.0.md` — pre-release audit with evidence.
+- `CHANGELOG.md` — release notes, starting with the v0.1.0 alpha relabel.
 - `runtime/README.md` — native runtime ABI contract.
 
 ## Self-hosting roadmap

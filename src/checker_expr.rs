@@ -1,5 +1,7 @@
 use crate::ast::*;
-use crate::checker::{subst_generics, Checker, ConstVal, Resolved};
+use crate::checker::{
+    flatten_path, subst_generics, Checker, ConstVal, FnLookup, QualifierLookup, Resolved,
+};
 use crate::diag::{BResult, Diagnostic};
 use std::collections::HashSet;
 
@@ -55,11 +57,20 @@ impl Checker {
                     self.ann.calls.insert(e.id, Resolved::VariantCtor("Option".into(), 0));
                     return Ok(Type::OptionT(Box::new(inner)));
                 }
-                if let Some(f) = self.functions.get(name).cloned() {
-                    // function as value
-                    let ps: Vec<Type> = f.params.iter().filter_map(|p| p.ty.clone()).collect();
-                    self.ann.calls.insert(e.id, Resolved::Function(f.mangled()));
-                    return Ok(Type::FnT(ps, Box::new(f.ret.clone().unwrap_or(Type::Unit))));
+                match self.lookup_fn(name) {
+                    FnLookup::Found(f) => {
+                        // function as value
+                        return Ok(self.fn_value_type(e, &f));
+                    }
+                    FnLookup::Ambiguous(modules) => {
+                        return Err(self.ambiguous_fn_err(&e.span, name, &modules));
+                    }
+                    FnLookup::Private(f) => {
+                        return Err(Diagnostic::new(e.span.clone(), "E3115",
+                            format!("fn {} is private to module {}", name, f.module))
+                            .hint("mark it pub fn in its file"));
+                    }
+                    FnLookup::NotFound => {}
                 }
                 Err(Diagnostic::new(e.span.clone(), "E3101", format!("unknown name '{}'", name))
                     .hint("check the spelling, or declare it with let first"))
@@ -216,9 +227,9 @@ impl Checker {
                 }
             }
             ExprKind::Field(recv, field) => {
-                // std module constant: math.PI
+                // std module constant: math.PI (imported by this module)
                 if let ExprKind::Ident(name) = &recv.kind {
-                    if let Some(module) = self.std_aliases.get(name).cloned() {
+                    if let Some(module) = self.std_alias_current(name) {
                         let canon = format!("{}.{}", module, field);
                         if let Some(ty) = std_constant_type(&canon) {
                             self.ann.calls.insert(e.id, Resolved::Builtin(canon));
@@ -245,6 +256,42 @@ impl Checker {
                         }
                         self.ann.calls.insert(e.id, Resolved::VariantCtor(enum_name, tag));
                         return Ok(ty);
+                    }
+                }
+                // qualified function as value: greeter.greet, game.player.heal
+                if let Some(segments) = flatten_path(recv) {
+                    let root_is_var = self.lookup(&segments[0]).is_some();
+                    if !root_is_var {
+                        let fn_exists = match self.resolve_qualifier(&segments) {
+                            QualifierLookup::Module(target) => {
+                                self.functions.contains_key(&(target, field.clone()))
+                            }
+                            QualifierLookup::Ambiguous(modules) => modules
+                                .iter()
+                                .any(|m| self.functions.contains_key(&(m.clone(), field.clone()))),
+                            QualifierLookup::NotModule => false,
+                        };
+                        if fn_exists {
+                            let from = self.current_module.clone();
+                            if let Some(f) =
+                                self.lookup_qualified_fn_in(&from, &segments, field, &e.span)?
+                            {
+                                return Ok(self.fn_value_type(e, &f));
+                            }
+                        }
+                    }
+                }
+                // std constant via an alias imported by another module
+                // (legacy leak), only if no local module claimed the name
+                if let ExprKind::Ident(name) = &recv.kind {
+                    if self.lookup(name).is_none() {
+                        if let Some(module) = self.std_alias_fallback(name) {
+                            let canon = format!("{}.{}", module, field);
+                            if let Some(ty) = std_constant_type(&canon) {
+                                self.ann.calls.insert(e.id, Resolved::Builtin(canon));
+                                return Ok(ty);
+                            }
+                        }
                     }
                 }
                 let rt = self.expr(recv, None)?;
@@ -400,7 +447,7 @@ impl Checker {
                         }
                         _ => {
                             return Err(Diagnostic::new(st.span.clone(), "E3016",
-                                "comptime expression blocks may only contain let lines and a final value in v1"));
+                                "comptime expression blocks may only contain let lines and a final value in v0.1.0-alpha"));
                         }
                     }
                 }
@@ -417,8 +464,8 @@ impl Checker {
                 self.require_unsafe(&e.span, "inline assembly")?;
                 if text.trim() != "nop" {
                     return Err(Diagnostic::new(e.span.clone(), "E3111",
-                        format!("asm!(\"{}\") is not supported in Bone v1.0", text))
-                        .hint("v1.0 supports asm!(\"nop\") on all targets; other instructions are a documented limit, not faked"));
+                        format!("asm!(\"{}\") is not supported in Bone v0.1.0-alpha", text))
+                        .hint("v0.1.0-alpha supports asm!(\"nop\") on all targets; other instructions are a documented limit, not faked"));
                 }
                 self.unsafe_sites.push((e.span.clone(), "asm!".to_string()));
                 Ok(Type::Unit)
@@ -441,6 +488,48 @@ impl Checker {
         self.scopes[..n - 1].iter().rev().any(|s| s.contains_key(name))
     }
 
+    fn fn_value_type(&mut self, e: &Expr, f: &FnDecl) -> Type {
+        let ps: Vec<Type> = f.params.iter().filter_map(|p| p.ty.clone()).collect();
+        self.ann.calls.insert(e.id, Resolved::Function(f.mangled()));
+        Type::FnT(ps, Box::new(f.ret.clone().unwrap_or(Type::Unit)))
+    }
+
+    /// Check a call to a resolved user function (qualified or unqualified).
+    fn user_fn_call(&mut self, e: &Expr, f: &FnDecl, args: &[Arg]) -> BResult<Type> {
+        if f.attrs.iter().any(|a| a.name == "deprecated") {
+            let msg = f.attrs.iter().find(|a| a.name == "deprecated")
+                .and_then(|a| a.args.first()).cloned().unwrap_or_default();
+            self.warnings.push(format!("{}:{}: {} is deprecated {}", e.span.file, e.span.line, f.name, msg));
+        }
+        let generic_map: Vec<(String, Type)> = f
+            .generics
+            .iter()
+            .map(|(g, _)| (g.clone(), self.fresh()))
+            .collect();
+        self.check_args(&f.params.clone(), args, &e.span, &f.name, &generic_map, &f.module)?;
+        // trait bounds
+        for ((g, bounds), (_, gt)) in f.generics.iter().zip(generic_map.iter()) {
+            let gt = self.resolve(gt);
+            for b in bounds {
+                if let Some(tn) = type_name_of(&gt) {
+                    if !self.trait_impls.contains(&(b.clone(), tn.clone()))
+                        && !self.generic_params.contains(&tn)
+                    {
+                        return Err(Diagnostic::new(e.span.clone(), "E3116",
+                            format!("{} does not implement trait {} (required by {}: {})", tn, b, g, b)));
+                    }
+                }
+            }
+        }
+        let ret = subst_generics(
+            &f.ret.clone().unwrap_or(Type::Unit),
+            &generic_map.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+            &generic_map.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(),
+        );
+        self.ann.calls.insert(e.id, Resolved::Function(f.mangled()));
+        Ok(self.resolve(&ret))
+    }
+
     fn check_args(
         &mut self,
         params: &[Param],
@@ -448,6 +537,7 @@ impl Checker {
         span: &crate::diag::Span,
         fname: &str,
         generic_map: &[(String, Type)],
+        callee_module: &str,
     ) -> BResult<Vec<Type>> {
         // returns param types in order; validates count/named/defaults
         let required = params.iter().filter(|p| p.default.is_none()).count();
@@ -484,7 +574,16 @@ impl Checker {
                 }
                 None => {
                     if let Some(d) = &p.default {
-                        let dt = self.expr(d, Some(&pty))?;
+                        // Default expressions are written in the callee's
+                        // module, so unqualified names resolve there, not in
+                        // the caller's module.
+                        let saved = std::mem::replace(
+                            &mut self.current_module,
+                            callee_module.to_string(),
+                        );
+                        let dt = self.expr(d, Some(&pty));
+                        self.current_module = saved;
+                        let dt = dt?;
                         self.unify(&pty, &dt, &d.span, "in default argument")?;
                     } else if i < args.len() {
                         // positional arg exists but named mismatch already handled
@@ -560,53 +659,24 @@ impl Checker {
                     self.ann.calls.insert(e.id, Resolved::VariantCtor(enum_name.into(), tag));
                     return Ok(ty);
                 }
-                // user function
-                if let Some(f) = self.functions.get(name).cloned() {
-                    if f.module != self.current_module && !f.module.is_empty() && !f.is_pub {
+                // user function (module-namespaced resolution)
+                match self.lookup_fn(name) {
+                    FnLookup::Found(f) => return self.user_fn_call(e, &f, args),
+                    FnLookup::Ambiguous(modules) => {
+                        return Err(self.ambiguous_fn_err(&e.span, name, &modules));
+                    }
+                    FnLookup::Private(f) => {
                         return Err(Diagnostic::new(e.span.clone(), "E3115",
-                            format!("fn {} is private to its module", name))
+                            format!("fn {} is private to module {}", name, f.module))
                             .hint("mark it pub fn in its file"));
                     }
-                    if f.attrs.iter().any(|a| a.name == "deprecated") {
-                        let msg = f.attrs.iter().find(|a| a.name == "deprecated")
-                            .and_then(|a| a.args.first()).cloned().unwrap_or_default();
-                        self.warnings.push(format!("{}:{}: {} is deprecated {}", e.span.file, e.span.line, name, msg));
-                    }
-                    let generic_map: Vec<(String, Type)> = f
-                        .generics
-                        .iter()
-                        .map(|(g, _)| (g.clone(), self.fresh()))
-                        .collect();
-                    let params: Vec<Param> = f.params.clone();
-                    self.check_args(&params, args, &e.span, name, &generic_map)?;
-                    // trait bounds
-                    for ((g, bounds), (_, gt)) in f.generics.iter().zip(generic_map.iter()) {
-                        let gt = self.resolve(gt);
-                        for b in bounds {
-                            let tname = type_name_of(&gt);
-                            if let Some(tn) = tname {
-                                if !self.trait_impls.contains(&(b.clone(), tn.clone()))
-                                    && !self.generic_params.contains(&tn)
-                                {
-                                    return Err(Diagnostic::new(e.span.clone(), "E3116",
-                                        format!("{} does not implement trait {} (required by {}: {})", tn, b, g, b)));
-                                }
-                            }
-                        }
-                    }
-                    let ret = subst_generics(
-                        &f.ret.clone().unwrap_or(Type::Unit),
-                        &generic_map.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
-                        &generic_map.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(),
-                    );
-                    self.ann.calls.insert(e.id, Resolved::Function(f.mangled()));
-                    return Ok(self.resolve(&ret));
+                    FnLookup::NotFound => {}
                 }
                 // extern
                 if let Some(f) = self.externs.get(name).cloned() {
                     self.require_unsafe(&e.span, &format!("calling extern fn {}", name))?;
                     let params = f.params.clone();
-                    self.check_args(&params, args, &e.span, name, &[])?;
+                    self.check_args(&params, args, &e.span, name, &[], "")?;
                     self.ann.calls.insert(e.id, Resolved::Extern(name.clone()));
                     return Ok(f.ret.clone().unwrap_or(Type::Unit));
                 }
@@ -767,33 +837,34 @@ impl Checker {
                 return Ok(ty);
             }
         }
-        // std module: math.max(...)
+        // std module imported by this module: math.max(...)
         if let ExprKind::Ident(alias) = &recv.kind {
-            if let Some(module) = self.std_aliases.get(alias).cloned() {
-                let canon = format!("{}.{}", module, name);
-                return self.std_call(e, &canon, args, expected);
-            }
-            // module function: player.heal(...) where player is a local module name
             if self.lookup(alias).is_none() {
-                if let Some(f) = self.functions.get(name).cloned() {
-                    if !f.module.is_empty() {
-                        if f.module != self.current_module && !f.is_pub {
-                            return Err(Diagnostic::new(e.span.clone(), "E3115",
-                                format!("fn {} is private to module {}", name, f.module))
-                                .hint("mark it pub fn in its file"));
-                        }
-                        // treat as plain function call
-                        let generic_map: Vec<(String, Type)> =
-                            f.generics.iter().map(|(g, _)| (g.clone(), self.fresh())).collect();
-                        self.check_args(&f.params.clone(), args, &e.span, name, &generic_map)?;
-                        self.ann.calls.insert(e.id, Resolved::Function(f.mangled()));
-                        let ret = subst_generics(
-                            &f.ret.clone().unwrap_or(Type::Unit),
-                            &generic_map.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
-                            &generic_map.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(),
-                        );
-                        return Ok(self.resolve(&ret));
-                    }
+                if let Some(module) = self.std_alias_current(alias) {
+                    let canon = format!("{}.{}", module, name);
+                    return self.std_call(e, &canon, args, expected);
+                }
+            }
+        }
+        // local module function: greeter.greet(...), game.player.heal(...),
+        // or an import alias. The qualifier must actually resolve to a
+        // module; a wrong qualifier no longer silently calls a same-named
+        // function from some other module.
+        if let Some(segments) = flatten_path(recv) {
+            if self.lookup(&segments[0]).is_none() {
+                let from = self.current_module.clone();
+                if let Some(f) = self.lookup_qualified_fn_in(&from, &segments, name, &e.span)? {
+                    return self.user_fn_call(e, &f, args);
+                }
+            }
+        }
+        // std alias imported by another module (legacy leak), only when no
+        // local module claimed the qualifier above
+        if let ExprKind::Ident(alias) = &recv.kind {
+            if self.lookup(alias).is_none() {
+                if let Some(module) = self.std_alias_fallback(alias) {
+                    let canon = format!("{}.{}", module, name);
+                    return self.std_call(e, &canon, args, expected);
                 }
             }
         }
@@ -814,7 +885,7 @@ impl Checker {
                     .map(|(g, _)| (g.clone(), self.fresh()))
                     .collect();
                 let rest_params: Vec<Param> = m.params.iter().skip(1).cloned().collect();
-                self.check_args(&rest_params, args, &e.span, name, &generic_map)?;
+                self.check_args(&rest_params, args, &e.span, name, &generic_map, &m.module.clone())?;
                 let symbol = format!("bone_method_{}_{}", tn, name);
                 self.ann.calls.insert(e.id, Resolved::Method(symbol));
                 let ret = subst_generics(

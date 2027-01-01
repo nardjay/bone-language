@@ -148,9 +148,12 @@ impl<'a> FnGen<'a> {
                 Ok(obj)
             }
             Some(Resolved::Method(sym)) | Some(Resolved::Function(sym)) => {
-                let is_method_sym = sym.starts_with("bone_method_");
-                let recv_is_module = matches!(&recv.kind, ExprKind::Ident(n) if !self.vars.contains_key(n));
-                let recv_v = if is_method_sym || !recv_is_module {
+                // Resolved::Method is an impl method (recv is the self
+                // value); Resolved::Function here is a module-qualified
+                // call (recv is a module path, not a value — never
+                // evaluate it, it may be nested like game.player).
+                let is_method = sym.starts_with("bone_method_");
+                let recv_v = if is_method {
                     self.expr(b, recv)?
                 } else {
                     self.const_i64(b, 0)
@@ -163,12 +166,15 @@ impl<'a> FnGen<'a> {
                     .find(|f| f.mangled() == sym)
                     .map(|f| f.params.clone())
                     .unwrap_or_default();
-                let rest: Vec<Param> = if params.len() > 1 || params.first().map(|p| p.name.contains("self")).unwrap_or(false) {
+                // Only impl methods skip the first (self) parameter.
+                // Module functions take all their parameters; the old
+                // params.len() > 1 heuristic dropped the first argument
+                // of qualified calls with 2+ parameters.
+                let rest: Vec<Param> = if is_method {
                     params.iter().skip(1).cloned().collect()
                 } else {
                     params.clone()
                 };
-                let is_method = sym.starts_with("bone_method_");
                 let ordered = ordered_arg_exprs(&rest, args);
                 let mut vals: Vec<Val> = Vec::new();
                 if is_method {

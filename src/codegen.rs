@@ -77,13 +77,20 @@ pub struct Codegen {
     pub closures: Vec<ClosureJob>,
     pub closure_counter: usize,
     pub wrappers: Vec<(String, String, usize)>, // wrapper symbol, target symbol, arity
+    pub depth_id: Option<cranelift_module::DataId>,
 }
+
+/// Maximum Bone call depth before a clean stack-overflow panic.
+/// Depth-based (not byte-based): frames with very many locals use more
+/// stack per level, so this is a guard, not an exact stack measurement.
+pub const MAX_CALL_DEPTH: i64 = 10_000;
 
 pub fn compile(program: &Program, checked: Checked, target: Target, release: bool, mode: Mode) -> BResult<Vec<u8>> {
     let triple = target_lexicon::Triple::from_str(target.triple()).unwrap();
     let mut fb = settings::builder();
     fb.set("opt_level", if release { "speed" } else { "none" }).unwrap();
-    fb.set("is_pic", if matches!(target, Target::Arm64) { "true" } else { "false" }).unwrap();
+    // Linux targets are PIC so the linker can emit a static PIE (ASLR).
+    fb.set("is_pic", if matches!(target, Target::WindowsX64) { "false" } else { "true" }).unwrap();
     let isa = isa::lookup(triple)
         .map_err(|e| Diagnostic::new(Span::dummy(), "E5001", format!("target not supported by backend: {}", e)))?
         .finish(settings::Flags::new(fb))
@@ -100,7 +107,9 @@ pub fn compile(program: &Program, checked: Checked, target: Target, release: boo
         closures: Vec::new(),
         closure_counter: 0,
         wrappers: Vec::new(),
+        depth_id: None,
     };
+    cg.init_depth_counter()?;
     cg.declare_all(program)?;
     // define user functions
     let bodies = cg.checked.functions.clone();
@@ -161,6 +170,21 @@ impl Codegen {
         self.declare(name, nparams, Linkage::Import)
     }
 
+    fn init_depth_counter(&mut self) -> BResult<()> {
+        let id = self
+            .module
+            .declare_data("bone_call_depth", Linkage::Local, true, false)
+            .map_err(|e| Diagnostic::new(Span::dummy(), "E5003", format!("data: {}", e)))?;
+        let mut desc = DataDescription::new();
+        desc.define(0i64.to_le_bytes().to_vec().into_boxed_slice());
+        desc.set_align(8);
+        self.module
+            .define_data(id, &desc)
+            .map_err(|e| Diagnostic::new(Span::dummy(), "E5003", format!("define data: {}", e)))?;
+        self.depth_id = Some(id);
+        Ok(())
+    }
+
     fn declare_all(&mut self, program: &Program) -> BResult<()> {
         let bodies = self.checked.functions.clone();
         for f in &bodies {
@@ -202,7 +226,14 @@ impl Codegen {
 
     fn define_entry(&mut self, program: &Program, mode: &Mode) -> BResult<()> {
         // find user main
-        let main_fn = self.checked.functions.iter().find(|f| f.name == "main" && f.symbol.is_empty()).cloned();
+        // Entry point is fn main in the main module only; an imported
+        // module may also define fn main (imported bodies come first).
+        let main_fn = self
+            .checked
+            .functions
+            .iter()
+            .find(|f| f.name == "main" && f.symbol.is_empty() && f.module.is_empty())
+            .cloned();
         let (wants_args, main_symbol, main_ret_int) = match mode {
             Mode::Test => (false, None, true),
             Mode::Normal => match &main_fn {
@@ -513,6 +544,31 @@ impl<'a> FnGen<'a> {
         let id = self.cg.string_data(s)?;
         let gv = self.cg.module.declare_data_in_func(id, b.func);
         Ok(b.ins().global_value(types::I64, gv))
+    }
+    fn depth_ptr(&mut self, b: &mut FunctionBuilder) -> Val {
+        let id = self.cg.depth_id.expect("depth counter initialized");
+        let gv = self.cg.module.declare_data_in_func(id, b.func);
+        b.ins().global_value(types::I64, gv)
+    }
+    /// Prologue guard: count this call, panic cleanly past the limit
+    /// instead of segfaulting on native stack overflow.
+    pub fn depth_enter(&mut self, b: &mut FunctionBuilder, span: &Span) -> BResult<()> {
+        let ptr = self.depth_ptr(b);
+        let cur = b.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+        let one = self.const_i64(b, 1);
+        let next = b.ins().iadd(cur, one);
+        b.ins().store(MemFlags::trusted(), next, ptr, 0);
+        let limit = self.const_i64(b, MAX_CALL_DEPTH);
+        let over = self.icmp(b, cranelift_codegen::ir::condcodes::IntCC::SignedGreaterThan, next, limit);
+        self.panic_if(b, over, "stack overflow: recursion too deep (call depth limit 10000)", span)
+    }
+    /// Must run before every return from a counted function/closure.
+    pub fn depth_exit(&mut self, b: &mut FunctionBuilder) {
+        let ptr = self.depth_ptr(b);
+        let cur = b.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+        let one = self.const_i64(b, 1);
+        let next = b.ins().isub(cur, one);
+        b.ins().store(MemFlags::trusted(), next, ptr, 0);
     }
     pub fn panic(&mut self, b: &mut FunctionBuilder, msg: &str, span: &Span) -> BResult<()> {
         let m = self.string_ptr(b, msg)?;

@@ -25,6 +25,7 @@ int64_t bone_rt_alloc(int64_t size);
 int64_t bone_rt_free(int64_t ptr);
 int64_t bone_rt_str_from_cstr(const char *s);
 int64_t bone_rt_str_len(int64_t s);
+int64_t bone_rt_str_data(int64_t s);
 int64_t bone_rt_str_concat(int64_t a, int64_t b);
 int64_t bone_rt_str_eq(int64_t a, int64_t b);
 int64_t bone_rt_str_cmp(int64_t a, int64_t b);
@@ -154,6 +155,34 @@ static void show(const char *label, int64_t s) {
     bone_rt_println_str(s);
 }
 
+/* Linux-only: current RSS in KiB from /proc/self/status, or -1 when
+ * unavailable (e.g. Windows), in which case the caller skips the
+ * OS-return check instead of failing it. */
+static int64_t rss_kb(void) {
+    int64_t content = 0;
+    if (bone_rt_file_read(S("/proc/self/status"),
+                          (int64_t)(intptr_t)&content) != 0)
+        return -1;
+    const char *text = (const char *)(intptr_t)bone_rt_str_data(content);
+    const char *label = "VmRSS:";
+    for (int64_t i = 0; text[i]; i++) {
+        int64_t j = 0;
+        while (label[j] && text[i + j] == label[j]) j++;
+        if (label[j] != '\0') continue;
+        const char *p = text + i + j;
+        while (*p == ' ' || *p == '\t') p++;
+        int64_t value = 0;
+        int digits = 0;
+        while (*p >= '0' && *p <= '9') {
+            value = value * 10 + (*p - '0');
+            p++;
+            digits++;
+        }
+        return digits ? value : -1;
+    }
+    return -1;
+}
+
 int64_t bone_main_wants_args = 1;
 
 int64_t bone_main_args(int64_t args) {
@@ -172,6 +201,85 @@ int64_t bone_main_args(int64_t args) {
     int64_t big = bone_rt_alloc(20 * 1024 * 1024); /* > one chunk */
     check(big != 0, "alloc larger than chunk");
     bone_rt_free(big);
+
+    /* ---- allocator: large blocks return to the OS ---- */
+    /* A small arena neighbour must survive large alloc/free cycles
+     * untouched (freeing a direct block must not unmap the arena). */
+    int64_t neighbour = bone_rt_alloc(64);
+    for (int i = 0; i < 64; i++) ((char *)(intptr_t)neighbour)[i] = 'n';
+    for (int round = 0; round < 3; round++) {
+        int64_t size = 8 * 1024 * 1024;
+        int64_t lp = bone_rt_alloc(size);
+        char *bytes = (char *)(intptr_t)lp;
+        check(lp != 0 && (lp & 15) == 0, "large alloc 16-byte aligned");
+        int large_zeroed = bytes[0] == 0 && bytes[size / 2] == 0 &&
+                           bytes[size - 1] == 0;
+        for (int64_t i = 0; i < size; i += 4096)
+            if (bytes[i] != 0) large_zeroed = 0;
+        check(large_zeroed, "large alloc zeroed");
+        for (int64_t i = 0; i < size; i += 4096)
+            bytes[i] = (char)(round + 1);
+        bytes[size - 1] = 'z';
+        int intact = bytes[size - 1] == 'z';
+        for (int64_t i = 0; i < size; i += 4096)
+            if (bytes[i] != (char)(round + 1)) intact = 0;
+        check(intact, "large alloc contents intact");
+        bone_rt_free(lp);
+    }
+    int neighbour_ok = 1;
+    for (int i = 0; i < 64; i++)
+        if (((char *)(intptr_t)neighbour)[i] != 'n') neighbour_ok = 0;
+    check(neighbour_ok, "arena neighbour survives large free");
+    bone_rt_free(neighbour);
+
+    /* Sizes either side of the 256 KiB direct-mapping threshold. */
+    int64_t below = bone_rt_alloc(200 * 1024);
+    int64_t above = bone_rt_alloc(256 * 1024);
+    ((char *)(intptr_t)below)[200 * 1024 - 1] = 'b';
+    ((char *)(intptr_t)above)[256 * 1024 - 1] = 'a';
+    check(((char *)(intptr_t)below)[200 * 1024 - 1] == 'b' &&
+              ((char *)(intptr_t)above)[256 * 1024 - 1] == 'a',
+          "threshold boundary allocs intact");
+    bone_rt_free(below);
+    bone_rt_free(above);
+    int64_t again = bone_rt_alloc(256 * 1024);
+    check(again != 0 && ((char *)(intptr_t)again)[0] == 0,
+          "large realloc after free zeroed");
+    bone_rt_free(again);
+
+    /* RSS must actually drop when a large block is freed (Linux;
+     * skipped where /proc is unavailable). Conservative bound:
+     * at least half of the 64 MiB block. */
+    if (rss_kb() >= 0) {
+        int64_t size = 64 * 1024 * 1024;
+        int64_t lp = bone_rt_alloc(size);
+        char *bytes = (char *)(intptr_t)lp;
+        for (int64_t i = 0; i < size; i += 4096) bytes[i] = 1;
+        int64_t rss_before = rss_kb();
+        bone_rt_free(lp);
+        int64_t rss_after = rss_kb();
+        bone_rt_print_str(S("rss KiB before/after large free: "));
+        bone_rt_print_str(bone_rt_int_to_string(rss_before));
+        bone_rt_print_str(S(" / "));
+        bone_rt_println_str(bone_rt_int_to_string(rss_after));
+        check(rss_before - rss_after >= 32 * 1024,
+              "large free returns memory to OS (RSS drops)");
+    }
+
+    /* Growth paths crossing the threshold: Vec items go direct at
+     * cap 32768 (256 KiB) and each growth frees the old array;
+     * a >1 MiB repeated string is one direct allocation. */
+    int64_t grown = bone_rt_vec_new(0);
+    for (int64_t i = 0; i < 100000; i++) bone_rt_vec_push(grown, i);
+    check(bone_rt_vec_len(grown) == 100000 &&
+              bone_rt_vec_get(grown, 0) == 0 &&
+              bone_rt_vec_get(grown, 99999) == 99999,
+          "vec growth across large threshold");
+    int64_t long_str = bone_rt_str_repeat(S("abcd"), 300000);
+    check(bone_rt_str_len(long_str) == 1200000 &&
+              ((const char *)(intptr_t)bone_rt_str_data(long_str))
+                      [1199999] == 'd',
+          "large string repeat intact");
 
     /* ---- strings ---- */
     check(str_is(bone_rt_str_concat(S("bone"), S("lang")), "bonelang"),

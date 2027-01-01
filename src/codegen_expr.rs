@@ -53,24 +53,7 @@ impl<'a> FnGen<'a> {
                 }
                 // function as value -> closure wrapper
                 if let Some(Resolved::Function(sym)) = self.cg.checked.ann.calls.get(&e.id).cloned() {
-                    let arity = self
-                        .cg
-                        .checked
-                        .functions
-                        .iter()
-                        .find(|f| f.mangled() == sym)
-                        .map(|f| f.params.len())
-                        .unwrap_or(0);
-                    let wrapper = format!("bone_wrapper_{}", sym);
-                    if !self.cg.wrappers.iter().any(|(w, _, _)| w == &wrapper) {
-                        self.cg.wrappers.push((wrapper.clone(), sym, arity));
-                    }
-                    let wid = self.cg.declare(&wrapper, arity + 1, cranelift_module::Linkage::Local)?;
-                    let env = self.alloc_slots(b, 1)?;
-                    let fref = self.cg.module.declare_func_in_func(wid, b.func);
-                    let addr = b.ins().func_addr(types::I64, fref);
-                    self.store_slot(b, env, 0, addr);
-                    return Ok(env);
+                    return self.fn_value_gen(b, &sym);
                 }
                 Err(Diagnostic::new(e.span.clone(), "E5301", format!("unknown variable '{}' in codegen", name)))
             }
@@ -154,6 +137,7 @@ impl<'a> FnGen<'a> {
                 self.brif(b, is_err, err_b, ok_b);
                 b.switch_to_block(err_b);
                 b.seal_block(err_b);
+                self.depth_exit(b);
                 b.ins().return_(&[v]);
                 b.switch_to_block(ok_b);
                 b.seal_block(ok_b);
@@ -208,6 +192,10 @@ impl<'a> FnGen<'a> {
                         }
                         Resolved::VariantCtor(_, tag) => {
                             return self.make_tagged(b, tag as i64, None);
+                        }
+                        // qualified function as value: greeter.greet
+                        Resolved::Function(sym) => {
+                            return self.fn_value_gen(b, &sym);
                         }
                         _ => {}
                     }
@@ -420,6 +408,28 @@ impl<'a> FnGen<'a> {
             ExprKind::Call { callee, args } => self.call_gen(b, e, callee, args),
             ExprKind::Method { recv, name, args } => self.method_gen(b, e, recv, name, args),
         }
+    }
+
+    /// Function as a closure value: wrapper symbol + env slot.
+    pub fn fn_value_gen(&mut self, b: &mut FunctionBuilder, sym: &str) -> BResult<Val> {
+        let arity = self
+            .cg
+            .checked
+            .functions
+            .iter()
+            .find(|f| f.mangled() == sym)
+            .map(|f| f.params.len())
+            .unwrap_or(0);
+        let wrapper = format!("bone_wrapper_{}", sym);
+        if !self.cg.wrappers.iter().any(|(w, _, _)| w == &wrapper) {
+            self.cg.wrappers.push((wrapper.clone(), sym.to_string(), arity));
+        }
+        let wid = self.cg.declare(&wrapper, arity + 1, cranelift_module::Linkage::Local)?;
+        let env = self.alloc_slots(b, 1)?;
+        let fref = self.cg.module.declare_func_in_func(wid, b.func);
+        let addr = b.ins().func_addr(types::I64, fref);
+        self.store_slot(b, env, 0, addr);
+        Ok(env)
     }
 
     pub fn make_tagged(&mut self, b: &mut FunctionBuilder, tag: i64, payload: Option<Val>) -> BResult<Val> {

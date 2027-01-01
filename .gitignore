@@ -1,3 +1,28 @@
+# Build output
 /target
 /bone
 *.zip
+/out/
+
+# Compiled artifacts (Bone cross-compile outputs, objects, libraries)
+*.exe
+*.o
+*.obj
+*.pdb
+*.dll
+*.so
+*.dylib
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.#*
+\#*\#
+
+# OS junk
+.DS_Store
+Thumbs.db
+Desktop.ini

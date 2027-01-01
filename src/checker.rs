@@ -38,7 +38,7 @@ pub struct Checked {
     pub structs: HashMap<String, StructInfo>,
     pub enums: HashMap<String, EnumInfo>,
     pub functions: Vec<FnDecl>, // all callable bodies incl methods (mangled names in .name via symbol map)
-    pub fn_symbols: HashMap<String, String>, // display name -> symbol
+    pub fn_symbols: HashMap<String, String>, // qualified display name (module.name) -> symbol
     pub tests: Vec<(String, String)>,        // test name, symbol
     pub warnings: Vec<String>,
     pub unsafe_sites: Vec<(Span, String)>,
@@ -69,16 +69,42 @@ pub(crate) struct VarInfo {
     pub(crate) mutable: bool,
 }
 
+/// Result of resolving an unqualified function name from a module.
+pub(crate) enum FnLookup {
+    Found(FnDecl),
+    NotFound,
+    /// More than one pub candidate in other modules; payload is the sorted
+    /// candidate module paths. The caller must qualify (module.name).
+    Ambiguous(Vec<String>),
+    /// Only private candidate(s) in other modules exist.
+    Private(FnDecl),
+}
+
+/// Result of resolving a module qualifier (the part before `.name`).
+pub(crate) enum QualifierLookup {
+    Module(String),
+    Ambiguous(Vec<String>),
+    NotModule,
+}
+
 pub struct Checker {
     pub(crate) structs: HashMap<String, StructInfo>,
     pub(crate) enums: HashMap<String, EnumInfo>,
     pub(crate) traits: HashMap<String, Vec<FnDecl>>,
     pub(crate) trait_impls: HashSet<(String, String)>, // (trait, type)
     pub(crate) methods: HashMap<(String, String), FnDecl>,
-    pub(crate) functions: HashMap<String, FnDecl>, // by plain name (global namespace v1)
+    // Functions are namespaced by module: key is (module, name), with ""
+    // for the main module. Duplicate fn names in different modules are
+    // allowed; types/traits/methods/consts/macros/externs still share one
+    // global namespace (see docs/module-namespacing-plan.md).
+    pub(crate) functions: HashMap<(String, String), FnDecl>,
     pub(crate) externs: HashMap<String, FnDecl>,
     pub(crate) macros: HashMap<String, (Vec<String>, Expr)>,
-    pub(crate) const_decls: Vec<(String, Option<Type>, Expr, Span)>,
+    pub(crate) const_decls: Vec<(String, Option<Type>, Expr, Span, String)>, // name, ty, value, span, module
+    pub(crate) known_modules: HashSet<String>, // non-empty module paths present in the program
+    // (importer module, qualifier) -> distinct target modules; >1 means the
+    // qualifier is ambiguous at use sites (import x.util + import y.util).
+    pub(crate) local_imports: HashMap<(String, String), Vec<String>>,
     pub(crate) ann: Annotations,
     pub(crate) subst: HashMap<u32, Type>,
     pub(crate) next_var: u32,
@@ -88,7 +114,7 @@ pub struct Checker {
     pub(crate) current_module: String,
     pub(crate) generic_params: HashSet<String>,
     pub(crate) unsafe_depth: usize,
-    pub(crate) std_aliases: HashMap<String, String>, // alias -> std module name
+    pub(crate) std_aliases: HashMap<(String, String), String>, // (importer module, alias) -> std module name
     pub(crate) warnings: Vec<String>,
     pub(crate) unsafe_sites: Vec<(Span, String)>,
     pub(crate) tests: Vec<(String, String)>,
@@ -108,6 +134,8 @@ pub fn check(program: &Program) -> BResult<Checked> {
         externs: HashMap::new(),
         macros: HashMap::new(),
         const_decls: Vec::new(),
+        known_modules: HashSet::new(),
+        local_imports: HashMap::new(),
         ann: Annotations::default(),
         subst: HashMap::new(),
         next_var: 1,
@@ -131,7 +159,14 @@ pub fn check(program: &Program) -> BResult<Checked> {
     let fn_symbols = c
         .functions
         .iter()
-        .map(|(n, f)| (n.clone(), f.mangled()))
+        .map(|((module, n), f)| {
+            let display = if module.is_empty() {
+                n.clone()
+            } else {
+                format!("{}.{}", module, n)
+            };
+            (display, f.mangled())
+        })
         .collect();
     Ok(Checked {
         ann: c.ann,
@@ -146,6 +181,20 @@ pub fn check(program: &Program) -> BResult<Checked> {
 }
 
 const STD_MODULES: &[&str] = &["math", "string", "list", "map", "file", "json", "time", "random", "test", "sys"];
+
+/// Flatten an ident/field chain into path segments: `game.player` ->
+/// ["game", "player"]. None for anything else (calls, indexes, ...).
+pub(crate) fn flatten_path(e: &Expr) -> Option<Vec<String>> {
+    match &e.kind {
+        ExprKind::Ident(name) => Some(vec![name.clone()]),
+        ExprKind::Field(recv, field) => {
+            let mut segments = flatten_path(recv)?;
+            segments.push(field.clone());
+            Some(segments)
+        }
+        _ => None,
+    }
+}
 
 impl Checker {
     pub(crate) fn fresh(&mut self) -> Type {
@@ -276,21 +325,254 @@ impl Checker {
         .hint("Bone never converts types silently — use to_float/to_int/to_string or fix the value")
     }
 
+    /// Unqualified fn resolution from `from_module`, in order:
+    /// 1. the caller's own module (private is fine),
+    /// 2. the main module "" (globals; main-module fns are visible to all,
+    ///    preserving pre-namespacing behavior),
+    /// 3. a unique pub fn of that name in other modules (preserves the old
+    ///    global-namespace call style for imported pub fns),
+    /// 4. ambiguous if several pub candidates, private if only private
+    ///    candidates exist in other modules.
+    pub(crate) fn lookup_fn_in(&self, from_module: &str, name: &str) -> FnLookup {
+        if let Some(f) = self.functions.get(&(from_module.to_string(), name.to_string())) {
+            return FnLookup::Found(f.clone());
+        }
+        if !from_module.is_empty() {
+            if let Some(f) = self.functions.get(&(String::new(), name.to_string())) {
+                return FnLookup::Found(f.clone());
+            }
+        }
+        let mut pub_candidates: Vec<FnDecl> = Vec::new();
+        let mut private_candidates: Vec<FnDecl> = Vec::new();
+        for ((module, fname), f) in &self.functions {
+            if fname == name && module != from_module && !module.is_empty() {
+                if f.is_pub {
+                    pub_candidates.push(f.clone());
+                } else {
+                    private_candidates.push(f.clone());
+                }
+            }
+        }
+        pub_candidates.sort_by(|a, b| a.module.cmp(&b.module));
+        private_candidates.sort_by(|a, b| a.module.cmp(&b.module));
+        match pub_candidates.len() {
+            1 => FnLookup::Found(pub_candidates.into_iter().next().unwrap()),
+            0 => match private_candidates.into_iter().next() {
+                Some(f) => FnLookup::Private(f),
+                None => FnLookup::NotFound,
+            },
+            _ => FnLookup::Ambiguous(pub_candidates.iter().map(|f| f.module.clone()).collect()),
+        }
+    }
+
+    pub(crate) fn lookup_fn(&self, name: &str) -> FnLookup {
+        self.lookup_fn_in(&self.current_module.clone(), name)
+    }
+
+    pub(crate) fn ambiguous_fn_err(&self, span: &Span, name: &str, modules: &[String]) -> Diagnostic {
+        Diagnostic::new(
+            span.clone(),
+            "E3115",
+            format!(
+                "fn '{}' is ambiguous: it is defined in {}",
+                name,
+                modules.join(", ")
+            ),
+        )
+        .hint(format!(
+            "qualify it with its module, like {}.{}(...)",
+            modules.first().cloned().unwrap_or_default(),
+            name
+        ))
+    }
+
+    /// Resolve qualifier segments (e.g. ["greeter"], ["game", "player"], or
+    /// an import alias) written in `from_module` to a module path.
+    pub(crate) fn resolve_qualifier_in(&self, from_module: &str, segments: &[String]) -> QualifierLookup {
+        if segments.is_empty() {
+            return QualifierLookup::NotModule;
+        }
+        // 1. explicit import in the caller's module (alias or last segment)
+        if segments.len() == 1 {
+            if let Some(targets) = self.local_imports.get(&(from_module.to_string(), segments[0].clone())) {
+                return match targets.len() {
+                    1 => QualifierLookup::Module(targets[0].clone()),
+                    _ => QualifierLookup::Ambiguous(targets.clone()),
+                };
+            }
+        }
+        let joined = segments.join(".");
+        // 2. the caller's own module, by full path or last segment
+        if !from_module.is_empty()
+            && (joined == from_module
+                || (segments.len() == 1 && from_module.rsplit('.').next() == Some(segments[0].as_str())))
+        {
+            return QualifierLookup::Module(from_module.to_string());
+        }
+        // 3. full module path
+        if self.known_modules.contains(&joined) {
+            return QualifierLookup::Module(joined);
+        }
+        // 4. unique last-segment or suffix match among loaded modules
+        //    (preserves calling a transitively loaded module by short name)
+        let suffix = format!(".{}", joined);
+        let mut matches: Vec<String> = self
+            .known_modules
+            .iter()
+            .filter(|m| m.ends_with(&suffix))
+            .cloned()
+            .collect();
+        matches.sort();
+        match matches.len() {
+            1 => QualifierLookup::Module(matches.into_iter().next().unwrap()),
+            0 => QualifierLookup::NotModule,
+            _ => QualifierLookup::Ambiguous(matches),
+        }
+    }
+
+    pub(crate) fn resolve_qualifier(&self, segments: &[String]) -> QualifierLookup {
+        self.resolve_qualifier_in(&self.current_module.clone(), segments)
+    }
+
+    /// Qualified fn lookup: qualifier segments + fn name, from `from_module`.
+    /// Returns Ok(Some(fn)) when the qualifier is a module and the fn
+    /// exists and is visible, Ok(None) when the qualifier is not a module
+    /// at all (caller falls through to normal expression handling), and
+    /// Err for ambiguous qualifier / missing fn / private fn.
+    pub(crate) fn lookup_qualified_fn_in(
+        &self,
+        from_module: &str,
+        segments: &[String],
+        name: &str,
+        span: &Span,
+    ) -> BResult<Option<FnDecl>> {
+        match self.resolve_qualifier_in(from_module, segments) {
+            QualifierLookup::NotModule => Ok(None),
+            QualifierLookup::Ambiguous(modules) => {
+                // Only an error if a candidate module actually has this fn;
+                // otherwise the path is probably a value field chain.
+                if modules
+                    .iter()
+                    .any(|m| self.functions.contains_key(&(m.clone(), name.to_string())))
+                {
+                    Err(Diagnostic::new(
+                        span.clone(),
+                        "E3115",
+                        format!(
+                            "module qualifier '{}' is ambiguous: it could be {}",
+                            segments.join("."),
+                            modules.join(", ")
+                        ),
+                    )
+                    .hint("import one with an alias, like import x.util as xu, or write the full module path"))
+                } else {
+                    Ok(None)
+                }
+            }
+            QualifierLookup::Module(target) => {
+                match self.functions.get(&(target.clone(), name.to_string())) {
+                    Some(f) => {
+                        if target != from_module && !target.is_empty() && !f.is_pub {
+                            return Err(Diagnostic::new(
+                                span.clone(),
+                                "E3115",
+                                format!("fn {} is private to module {}", name, target),
+                            )
+                            .hint("mark it pub fn in its file"));
+                        }
+                        Ok(Some(f.clone()))
+                    }
+                    None => Err(Diagnostic::new(
+                        span.clone(),
+                        "E3117",
+                        format!("module {} has no function '{}'", target, name),
+                    )
+                    .hint("check the spelling, or define it with pub fn in that module")),
+                }
+            }
+        }
+    }
+
+    /// std alias imported by the current module, if any.
+    pub(crate) fn std_alias_current(&self, alias: &str) -> Option<String> {
+        self.std_aliases
+            .get(&(self.current_module.clone(), alias.to_string()))
+            .cloned()
+    }
+
+    /// std alias imported by some other module. Std imports used to leak
+    /// across modules (one global alias table); keep that working only when
+    /// it is unambiguous and no local import claims the qualifier.
+    pub(crate) fn std_alias_fallback(&self, alias: &str) -> Option<String> {
+        let mut found: Option<String> = None;
+        for ((_, a), module) in &self.std_aliases {
+            if a == alias {
+                match &found {
+                    None => found = Some(module.clone()),
+                    Some(prev) if prev != module => return None,
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
     fn collect(&mut self, program: &Program) -> BResult<()> {
+        // Pre-pass: known modules + import qualifier maps, so resolution
+        // does not depend on decl order (imported decls come first).
+        for decl in &program.decls {
+            if !decl.module.is_empty() {
+                self.known_modules.insert(decl.module.clone());
+            }
+        }
+        for decl in &program.decls {
+            if let DeclKind::Import { path, alias, resolved } = &decl.kind {
+                if path.len() >= 2 && path[0] == "std" {
+                    let module = path[1].clone();
+                    if !STD_MODULES.contains(&module.as_str()) {
+                        return Err(Diagnostic::new(decl.span.clone(), "E3002",
+                            format!("unknown standard library module std.{}", module))
+                            .hint(format!("available: {}", STD_MODULES.iter().map(|m| format!("std.{}", m)).collect::<Vec<_>>().join(", "))));
+                    }
+                    let alias = alias.clone().unwrap_or_else(|| module.clone());
+                    self.std_aliases.insert((decl.module.clone(), alias), module);
+                } else {
+                    // Local import: the loader records the resolved target
+                    // module. Fall back to a heuristic for programs that did
+                    // not come through the loader: full path if it is a known
+                    // module, else drop the last segment (item import).
+                    let target = match resolved {
+                        Some(t) => t.clone(),
+                        None => {
+                            let full = path.join(".");
+                            if self.known_modules.contains(&full) || path.len() < 2 {
+                                full
+                            } else {
+                                path[..path.len() - 1].join(".")
+                            }
+                        }
+                    };
+                    if !target.is_empty() {
+                        self.known_modules.insert(target.clone());
+                        let qualifier = alias
+                            .clone()
+                            .unwrap_or_else(|| target.rsplit('.').next().unwrap_or(&target).to_string());
+                        let entry = self
+                            .local_imports
+                            .entry((decl.module.clone(), qualifier))
+                            .or_default();
+                        if !entry.contains(&target) {
+                            entry.push(target);
+                            entry.sort();
+                        }
+                    }
+                }
+            }
+        }
         for decl in &program.decls {
             match &decl.kind {
-                DeclKind::Import { path, alias } => {
-                    if path.len() >= 2 && path[0] == "std" {
-                        let module = path[1].clone();
-                        if !STD_MODULES.contains(&module.as_str()) {
-                            return Err(Diagnostic::new(decl.span.clone(), "E3002",
-                                format!("unknown standard library module std.{}", module))
-                                .hint(format!("available: {}", STD_MODULES.iter().map(|m| format!("std.{}", m)).collect::<Vec<_>>().join(", "))));
-                        }
-                        let alias = alias.clone().unwrap_or_else(|| module.clone());
-                        self.std_aliases.insert(alias, module);
-                    }
-                    // local module imports are resolved by the loader (decls already merged)
+                DeclKind::Import { .. } => {
+                    // handled in the pre-pass above
                 }
                 DeclKind::Struct { name, generics, fields } => {
                     if self.structs.contains_key(name) || self.enums.contains_key(name) {
@@ -324,20 +606,38 @@ impl Checker {
                     );
                 }
                 DeclKind::Trait { name, methods, .. } => {
-                    self.traits.insert(name.clone(), methods.clone());
+                    // Trait names still share the global namespace; record the
+                    // defining module on methods so default-method bodies
+                    // resolve unqualified fns in the trait's module.
+                    let mut methods = methods.clone();
+                    for m in &mut methods {
+                        m.module = decl.module.clone();
+                    }
+                    self.traits.insert(name.clone(), methods);
                 }
                 DeclKind::Fn(f) => {
-                    if self.functions.contains_key(&f.name) {
+                    let key = (decl.module.clone(), f.name.clone());
+                    if self.functions.contains_key(&key) {
+                        let where_ = if decl.module.is_empty() {
+                            "in the main module".to_string()
+                        } else {
+                            format!("in module {}", decl.module)
+                        };
                         return Err(Diagnostic::new(decl.span.clone(), "E3004",
-                            format!("function '{}' is already defined", f.name))
-                            .hint("Bone v1 uses one global namespace across modules — rename one of them"));
+                            format!("function '{}' is already defined {}", f.name, where_))
+                            .hint("rename one of them; the same fn name in a different module is fine"));
                     }
                     let mut f = f.clone();
                     f.module = decl.module.clone();
                     if f.attrs.iter().any(|a| a.name == "test") {
-                        self.tests.push((f.name.clone(), f.mangled()));
+                        let display = if decl.module.is_empty() {
+                            f.name.clone()
+                        } else {
+                            format!("{}.{}", decl.module, f.name)
+                        };
+                        self.tests.push((display, f.mangled()));
                     }
-                    self.functions.insert(f.name.clone(), f);
+                    self.functions.insert(key, f);
                 }
                 DeclKind::Impl { trait_name, type_name, methods, .. } => {
                     if let Some(tr) = trait_name {
@@ -356,7 +656,13 @@ impl Checker {
                     }
                 }
                 DeclKind::Const { name, ty, value } => {
-                    self.const_decls.push((name.clone(), ty.clone(), value.clone(), decl.span.clone()));
+                    self.const_decls.push((
+                        name.clone(),
+                        ty.clone(),
+                        value.clone(),
+                        decl.span.clone(),
+                        decl.module.clone(),
+                    ));
                 }
                 DeclKind::Extern { fns, .. } => {
                     for f in fns {
@@ -398,8 +704,8 @@ impl Checker {
 
     fn eval_consts(&mut self) -> BResult<()> {
         let decls = self.const_decls.clone();
-        for (name, _ty, value, span) in decls {
-            let v = self.const_eval(&value, 0).map_err(|mut d| {
+        for (name, _ty, value, span, module) in decls {
+            let v = self.const_eval_in(&value, 0, &module).map_err(|mut d| {
                 d.span = span.clone();
                 d
             })?;
@@ -409,6 +715,11 @@ impl Checker {
     }
 
     pub fn const_eval(&self, e: &Expr, depth: usize) -> BResult<ConstVal> {
+        // comptime inside a function resolves names in that function's module
+        self.const_eval_in(e, depth, &self.current_module.clone())
+    }
+
+    fn const_eval_in(&self, e: &Expr, depth: usize, module: &str) -> BResult<ConstVal> {
         if depth > 200 {
             return Err(Diagnostic::new(e.span.clone(), "E3007", "compile-time evaluation is too deep (recursion limit)"));
         }
@@ -422,7 +733,7 @@ impl Checker {
                 for p in parts {
                     match p {
                         StrPart::Text(t) => s.push_str(t),
-                        StrPart::Expr(inner) => match self.const_eval(inner, depth + 1)? {
+                        StrPart::Expr(inner) => match self.const_eval_in(inner, depth + 1, module)? {
                             ConstVal::Str(t) => s.push_str(&t),
                             ConstVal::Int(v) => s.push_str(&v.to_string()),
                             ConstVal::Float(v) => s.push_str(&format_float(v)),
@@ -447,12 +758,12 @@ impl Checker {
             ExprKind::VecLit(items) => {
                 let mut out = Vec::new();
                 for i in items {
-                    out.push(self.const_eval(i, depth + 1)?);
+                    out.push(self.const_eval_in(i, depth + 1, module)?);
                 }
                 Ok(ConstVal::Vec(out))
             }
             ExprKind::Unary(op, inner) => {
-                let v = self.const_eval(inner, depth + 1)?;
+                let v = self.const_eval_in(inner, depth + 1, module)?;
                 match (op.as_str(), v) {
                     ("-", ConstVal::Int(v)) => Ok(ConstVal::Int(v.checked_neg().ok_or_else(|| {
                         Diagnostic::new(e.span.clone(), "E3007", "const integer overflow")
@@ -464,32 +775,42 @@ impl Checker {
                 }
             }
             ExprKind::Binary(a, op, b) => {
-                let va = self.const_eval(a, depth + 1)?;
-                let vb = self.const_eval(b, depth + 1)?;
+                let va = self.const_eval_in(a, depth + 1, module)?;
+                let vb = self.const_eval_in(b, depth + 1, module)?;
                 const_binary(va, op, vb, &e.span)
             }
-            ExprKind::Ternary { value, cond, else_ } => match self.const_eval(cond, depth + 1)? {
-                ConstVal::Bool(true) => self.const_eval(value, depth + 1),
-                ConstVal::Bool(false) => self.const_eval(else_, depth + 1),
+            ExprKind::Ternary { value, cond, else_ } => match self.const_eval_in(cond, depth + 1, module)? {
+                ConstVal::Bool(true) => self.const_eval_in(value, depth + 1, module),
+                ConstVal::Bool(false) => self.const_eval_in(else_, depth + 1, module),
                 _ => Err(Diagnostic::new(e.span.clone(), "E3007", "const condition must be Bool")),
             },
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Ident(name) = &callee.kind {
-                    if let Some(f) = self.functions.get(name).cloned() {
-                        let mut env: HashMap<String, ConstVal> = HashMap::new();
-                        for (i, p) in f.params.iter().enumerate() {
-                            let v = if i < args.len() {
-                                self.const_eval(&args[i].value, depth + 1)?
-                            } else if let Some(d) = &p.default {
-                                self.const_eval(d, depth + 1)?
-                            } else {
-                                return Err(Diagnostic::new(e.span.clone(), "E3007", "missing const argument"));
-                            };
-                            env.insert(p.name.clone(), v);
+                    let f = match self.lookup_fn_in(module, name) {
+                        FnLookup::Found(f) => Some(f),
+                        FnLookup::Ambiguous(modules) => {
+                            return Err(self.ambiguous_fn_err(&e.span, name, &modules));
                         }
-                        if let Some(body) = &f.body {
-                            return self.const_exec(body, &mut env, depth + 1, &e.span);
+                        FnLookup::Private(f) => {
+                            return Err(Diagnostic::new(e.span.clone(), "E3115",
+                                format!("fn {} is private to module {}", name, f.module))
+                                .hint("mark it pub fn in its file"));
                         }
+                        FnLookup::NotFound => None,
+                    };
+                    if let Some(f) = f {
+                        return self.const_call(&f, args, depth, module, &e.span);
+                    }
+                }
+                Err(Diagnostic::new(e.span.clone(), "E3007",
+                    "this call cannot run at compile time")
+                    .hint("comptime/const may call pure Bone functions only"))
+            }
+            ExprKind::Method { recv, name, args } => {
+                // qualified module call in comptime: util.helper(...)
+                if let Some(segments) = flatten_path(recv) {
+                    if let Some(f) = self.lookup_qualified_fn_in(module, &segments, name, &e.span)? {
+                        return self.const_call(&f, args, depth, module, &e.span);
                     }
                 }
                 Err(Diagnostic::new(e.span.clone(), "E3007",
@@ -501,22 +822,53 @@ impl Checker {
         }
     }
 
+    fn const_call(
+        &self,
+        f: &FnDecl,
+        args: &[Arg],
+        depth: usize,
+        caller_module: &str,
+        span: &Span,
+    ) -> BResult<ConstVal> {
+        let mut env: HashMap<String, ConstVal> = HashMap::new();
+        for (i, p) in f.params.iter().enumerate() {
+            let v = if i < args.len() {
+                // provided arguments resolve in the caller's module
+                self.const_eval_in(&args[i].value, depth + 1, caller_module)?
+            } else if let Some(d) = &p.default {
+                // defaults resolve in the callee's module
+                self.const_eval_in(d, depth + 1, &f.module)?
+            } else {
+                return Err(Diagnostic::new(span.clone(), "E3007", "missing const argument"));
+            };
+            env.insert(p.name.clone(), v);
+        }
+        match &f.body {
+            // the body resolves unqualified names in its own module
+            Some(body) => self.const_exec(body, &mut env, depth + 1, span, &f.module),
+            None => Err(Diagnostic::new(span.clone(), "E3007",
+                "this call cannot run at compile time")
+                .hint("comptime/const may call pure Bone functions only")),
+        }
+    }
+
     fn const_exec(
         &self,
         stmts: &[Stmt],
         env: &mut HashMap<String, ConstVal>,
         depth: usize,
         span: &Span,
+        module: &str,
     ) -> BResult<ConstVal> {
         // tiny compile-time evaluator for pure functions (comptime only, never runs user programs)
         for s in stmts {
             match &s.kind {
                 StmtKind::Return(Some(e)) => {
-                    return self.const_eval_env(e, env, depth);
+                    return self.const_eval_env(e, env, depth, module);
                 }
                 StmtKind::Return(None) => return Ok(ConstVal::Int(0)),
                 StmtKind::Let { pattern, value, .. } => {
-                    let v = self.const_eval_env(value, env, depth)?;
+                    let v = self.const_eval_env(value, env, depth, module)?;
                     if let PatternKind::Binding(name) = &pattern.kind {
                         env.insert(name.clone(), v);
                     } else {
@@ -525,7 +877,7 @@ impl Checker {
                 }
                 StmtKind::Assign { target, op, value } => {
                     if let ExprKind::Ident(name) = &target.kind {
-                        let v = self.const_eval_env(value, env, depth)?;
+                        let v = self.const_eval_env(value, env, depth, module)?;
                         let v = match op {
                             Some(op) => {
                                 let cur = env.get(name).cloned().ok_or_else(|| {
@@ -542,17 +894,17 @@ impl Checker {
                 }
                 StmtKind::If { cond, then, elifs, else_ } => {
                     let mut done = false;
-                    if matches!(self.const_eval_env(cond, env, depth)?, ConstVal::Bool(true)) {
-                        return self.const_exec(then, env, depth + 1, span);
+                    if matches!(self.const_eval_env(cond, env, depth, module)?, ConstVal::Bool(true)) {
+                        return self.const_exec(then, env, depth + 1, span, module);
                     }
                     for (c, b) in elifs {
-                        if matches!(self.const_eval_env(c, env, depth)?, ConstVal::Bool(true)) {
-                            return self.const_exec(b, env, depth + 1, span);
+                        if matches!(self.const_eval_env(c, env, depth, module)?, ConstVal::Bool(true)) {
+                            return self.const_exec(b, env, depth + 1, span, module);
                         }
                     }
                     if !done {
                         if let Some(b) = else_ {
-                            return self.const_exec(b, env, depth + 1, span);
+                            return self.const_exec(b, env, depth + 1, span, module);
                         }
                     }
                     done = true;
@@ -567,7 +919,7 @@ impl Checker {
         Ok(ConstVal::Int(0))
     }
 
-    fn const_eval_env(&self, e: &Expr, env: &HashMap<String, ConstVal>, depth: usize) -> BResult<ConstVal> {
+    fn const_eval_env(&self, e: &Expr, env: &HashMap<String, ConstVal>, depth: usize, module: &str) -> BResult<ConstVal> {
         if let ExprKind::Ident(name) = &e.kind {
             if let Some(v) = env.get(name) {
                 return Ok(v.clone());
@@ -577,12 +929,12 @@ impl Checker {
         // handle binary/unary recursively here
         match &e.kind {
             ExprKind::Binary(a, op, b) => {
-                let va = self.const_eval_env(a, env, depth + 1)?;
-                let vb = self.const_eval_env(b, env, depth + 1)?;
+                let va = self.const_eval_env(a, env, depth + 1, module)?;
+                let vb = self.const_eval_env(b, env, depth + 1, module)?;
                 const_binary(va, op, vb, &e.span)
             }
             ExprKind::Unary(op, inner) => {
-                let v = self.const_eval_env(inner, env, depth + 1)?;
+                let v = self.const_eval_env(inner, env, depth + 1, module)?;
                 match (op.as_str(), v) {
                     ("-", ConstVal::Int(v)) => Ok(ConstVal::Int(-v)),
                     ("-", ConstVal::Float(v)) => Ok(ConstVal::Float(-v)),
@@ -591,7 +943,7 @@ impl Checker {
                     _ => Err(Diagnostic::new(e.span.clone(), "E3007", "invalid comptime operation")),
                 }
             }
-            _ => self.const_eval(e, depth + 1),
+            _ => self.const_eval_in(e, depth + 1, module),
         }
     }
 
@@ -1038,7 +1390,7 @@ impl Checker {
                         }
                         _ => {
                             return Err(Diagnostic::new(st.span.clone(), "E3016",
-                                "comptime blocks may only contain let name = const-value lines in v1"));
+                                "comptime blocks may only contain let name = const-value lines in v0.1.0-alpha"));
                         }
                     }
                 }

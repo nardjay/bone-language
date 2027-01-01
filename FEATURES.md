@@ -1,4 +1,4 @@
-# Bone v1.0 — Feature / Status List
+# Bone v0.1.0 (alpha) — Feature / Status List
 
 Honest status of every spec item. Nothing is faked: a feature is either
 implemented and tested, a real documented subset, or listed as not-yet.
@@ -67,7 +67,7 @@ implemented and tested, a real documented subset, or listed as not-yet.
 
 ## Real subsets (documented limits)
 
-- `asm!` — only `asm!("nop")` in v1.0, on all targets. Any other asm is a
+- `asm!` — only `asm!("nop")` in v0.1.0, on all targets. Any other asm is a
   clear compile error, never faked.
 - `comptime` — const values and in-function `let x = comptime:` blocks with
   let-lines + a final value. Const evaluator covers literals, consts,
@@ -75,32 +75,36 @@ implemented and tested, a real documented subset, or listed as not-yet.
   Top-level `comptime:` blocks are rejected with guidance.
 - Macros — declarative expression macros with parameter substitution only.
   No preprocessor, no token-stream macros.
-- Traits — static dispatch only. No dynamic trait objects (`dyn`) in v1.
-- Modules — one shared global namespace: duplicate function/type names across
-  modules are an error. `pub` visibility is enforced.
+- Traits — static dispatch only. No dynamic trait objects (`dyn`) in this alpha.
+- Modules — duplicate *function* names across modules work (per-module
+  function namespacing); duplicate *type* names (struct/enum/trait/const/
+  macro) across modules are still an error — see
+  `docs/module-namespacing-plan.md`. `pub` visibility is enforced.
 - Formatter — line-based: indent normalization, spacing, sorted top imports,
   blank-line collapse. Preserves comments/strings; does not reprint the AST.
 - Closures capture by value (snapshot at creation), not by reference.
 - String `len()`/`slice`/`index_of` use byte indices; `s[i]` and iteration
   use codepoint indices. `char_count()` counts codepoints.
 - Map/Json object iteration order is hash order (unspecified).
-- Linux executables: static, NX stack, RELRO, BIND_NOW, stripped; non-PIE
-  (no ASLR claim on Linux). Windows: NXCompat + DynamicBase + HighEntropyVA.
-- Memory: bump + free-list allocator, chunks never return to the OS,
-  single-threaded runtime, no GC. Long-running programs that allocate in a
-  loop will grow memory until exit.
+- Linux executables: static PIE (ET_DYN, ASLR, self-relocating `_start`,
+  no dynamic linker/libc), NX stack, RELRO, BIND_NOW, stripped. Windows:
+  NXCompat + DynamicBase + HighEntropyVA.
+- Memory: bump + free-list arena for small allocations (16 MiB chunks kept
+  until exit); allocations ≥256 KiB use a dedicated OS mapping and return
+  to the OS on free (`munmap`/`VirtualFree`). Single-threaded, no GC.
 - Capability-style stdlib is represented by explicit `import std.file` etc.;
   no separate capability declaration system yet.
-- Deep recursion can overflow the native stack (no guard page check in v1).
-- Pointer-pointer subtraction: cast to Int for pointer difference in v1.
+- Recursion depth guard: call depth limit 10000 with a clean panic (exit
+  101). Depth-based, not byte-based — very large frames reduce headroom.
+- Pointer-pointer subtraction: cast to Int for pointer difference in this alpha.
 
-## Not yet (roadmap, not in v1.0)
+## Not yet (roadmap, not in v0.1.0)
 
-- Self-hosting (Stage 1–3, see README) — v1 compiler is Rust (Stage 0)
+- Self-hosting (Stage 1–3, see README) — the current compiler is Rust (Stage 0)
 - Full inline assembly per target
 - Full comptime (arbitrary code at compile time)
 - Dynamic trait objects, async, threads, networking stdlib
 - Package manager / dependency system
 - Language server / editor tooling
 - Windows ARM64 target (ARM64 here is Linux ARM64)
-- Borrow checker / lifetimes — v1 uses heap values + allocator instead
+- Borrow checker / lifetimes — this alpha uses heap values + allocator instead

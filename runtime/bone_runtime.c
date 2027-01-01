@@ -1,5 +1,5 @@
 /*
- * Bone language native runtime (v1.0)
+ * Bone language native runtime (v0.1.0-alpha)
  * ====================================
  *
  * Freestanding C, no libc. Compiled once per target and linked directly
@@ -32,7 +32,7 @@
  *     `svc 0`). No libc, no dynamic loader requirement (static link).
  *   - Windows: kernel32 only, declared by hand below (no windows.h).
  *
- * The runtime is single-threaded in v1: no locks anywhere.
+ * The runtime is single-threaded in v0.1.0-alpha: no locks anywhere.
  */
 
 #include <stdint.h>
@@ -45,12 +45,12 @@
 #if defined(_WIN32)
 #  define BONE_WINDOWS 1
 #  if !defined(__x86_64__)
-#    error "Bone runtime: Windows target is x86_64 only in v1"
+#    error "Bone runtime: Windows target is x86_64 only in v0.1.0-alpha"
 #  endif
 #elif defined(__linux__)
 #  define BONE_LINUX 1
 #  if !defined(__x86_64__) && !defined(__aarch64__)
-#    error "Bone runtime: Linux targets are x86_64 and aarch64 in v1"
+#    error "Bone runtime: Linux targets are x86_64 and aarch64 in v0.1.0-alpha"
 #  endif
 #else
 #  error "Bone runtime: unsupported platform (need Linux or Windows)"
@@ -289,6 +289,8 @@ RT_DLLIMPORT rt_bool   __stdcall ReadFile(rt_handle h, void *buf,
 RT_DLLIMPORT BONE_NORETURN void __stdcall ExitProcess(rt_dword code);
 RT_DLLIMPORT void     *__stdcall VirtualAlloc(void *addr, size_t size,
                                               rt_dword type, rt_dword protect);
+RT_DLLIMPORT rt_bool   __stdcall VirtualFree(void *addr, size_t size,
+                                             rt_dword type);
 RT_DLLIMPORT rt_handle __stdcall CreateFileA(const char *name,
                                              rt_dword access, rt_dword share,
                                              void *security,
@@ -477,6 +479,22 @@ static void *rt_os_alloc_chunk(int64_t size) {
 #endif
 }
 
+/* Return a whole chunk/mapping obtained from rt_os_alloc_chunk to the
+ * OS. `size` is the exact byte length that was requested (already
+ * page-rounded by the caller). Failure is ignored by callers: the
+ * memory simply stays mapped (a leak), which is safe, whereas putting
+ * an unmapped block on the free list would not be. */
+static void rt_os_free_chunk(void *base, int64_t size) {
+#if defined(BONE_LINUX)
+    (void)rt_syscall3(SYS_munmap, (int64_t)(intptr_t)base, size, 0);
+#else
+    /* VirtualFree(base, 0, MEM_RELEASE): size must be 0 with
+     * MEM_RELEASE and base must be the VirtualAlloc return value. */
+    (void)size;
+    (void)VirtualFree(base, 0, 0x8000u);
+#endif
+}
+
 /* ------------------------------------------------------------------ */
 /* Panic                                                               */
 /* ------------------------------------------------------------------ */
@@ -539,20 +557,44 @@ BONE_NORETURN void bone_rt_exit(int64_t code) {
 /* ------------------------------------------------------------------ */
 /*
  * Every block carries a 16-byte header: { total_size, aux }.
- * Payloads are 16-byte aligned and returned zeroed.
- * bone_rt_free puts the block on a singly linked free list (aux = next);
- * allocation is first-fit over that list (splitting when the remainder
- * is usable), otherwise bump-allocates from the current chunk, growing
- * by a fresh chunk (16 MiB, or bigger for huge requests) when needed.
- * Chunks are never returned to the OS: memory is reused until exit.
- * No coalescing, so heavy free/alloc churn can fragment; that is an
- * accepted v1 trade-off and is documented in README.md.
- * Double-free / freeing a foreign pointer is undefined behaviour.
+ * Payloads are 16-byte aligned and returned zeroed. total_size is a
+ * multiple of 16, so its low bit is free and is used as a flag:
+ *
+ *   bit 0 clear  arena block: carved from a 16 MiB OS chunk.
+ *   bit 0 set    direct block: the block IS a whole OS mapping
+ *                (mmap / VirtualAlloc), the header sits at the
+ *                mapping base, and total_size & ~1 is the exact
+ *                page-rounded mapping length.
+ *
+ * Small allocations (< RT_LARGE_THRESHOLD including the header) use
+ * the arena: bone_rt_free puts the block on a singly linked free list
+ * (aux = next; aux is 0 while a block is allocated), allocation is
+ * first-fit over that list (splitting when the remainder is usable),
+ * otherwise bump-allocates from the current chunk, growing by a fresh
+ * 16 MiB chunk when needed. Arena chunks are never returned to the
+ * OS: that memory is reused until exit. No coalescing, so heavy
+ * small free/alloc churn can fragment; accepted v0.1.0-alpha trade-off.
+ *
+ * Large allocations (>= RT_LARGE_THRESHOLD) bypass the arena and the
+ * free list entirely: each gets its own OS mapping, and
+ * bone_rt_free returns it to the OS immediately (munmap /
+ * VirtualFree MEM_RELEASE). This is where the memory that matters
+ * lives (big Vec items arrays, string buffers, file contents), and
+ * there is no realloc in this runtime -- growth paths (Vec items,
+ * RtStrBuf, Map arrays) allocate a new block, copy, and free the old
+ * one -- so a block crossing the threshold in either direction is
+ * handled by the same alloc/free pair with no special cases.
+ *
+ * Double-free / freeing a foreign pointer is undefined behaviour
+ * (for a direct block that means unmapping whatever the forged
+ * header describes, so do not do it).
  */
 
-#define RT_CHUNK_SIZE   (16 * 1024 * 1024)
-#define RT_HDR_SIZE     16
-#define RT_MIN_BLOCK    32   /* header + 16 payload */
+#define RT_CHUNK_SIZE      (16 * 1024 * 1024)
+#define RT_HDR_SIZE        16
+#define RT_MIN_BLOCK       32   /* header + 16 payload */
+#define RT_LARGE_THRESHOLD (256 * 1024) /* incl. header */
+#define RT_LARGE_FLAG      ((int64_t)1)
 
 typedef struct RtChunk {
     struct RtChunk *next;
@@ -571,7 +613,28 @@ int64_t bone_rt_alloc(int64_t size) {
     int64_t need = rt_align16(size + RT_HDR_SIZE);
     if (need < RT_MIN_BLOCK) need = RT_MIN_BLOCK;
 
-    /* First fit in the free list. */
+    /* Large: dedicated OS mapping, returned to the OS on free.
+     * The header occupies the first 16 bytes of the mapping, so the
+     * payload stays 16-byte aligned (mapping bases are page-aligned
+     * on Linux and 64 KiB-aligned on Windows). */
+    if (need >= RT_LARGE_THRESHOLD) {
+        int64_t map_size = (need + 4095) & ~(int64_t)4095;
+        void *mem = rt_os_alloc_chunk(map_size);
+        if (!mem) {
+            rt_write_cstr(2, "panic: out of memory\n");
+            rt_os_exit(101);
+        }
+        int64_t *hdr = (int64_t *)mem;
+        hdr[0] = map_size | RT_LARGE_FLAG;
+        hdr[1] = 0;
+        char *payload = (char *)mem + RT_HDR_SIZE;
+        memset(payload, 0, (size_t)size);
+        return (int64_t)(intptr_t)payload;
+    }
+
+    /* First fit in the free list. (Arena blocks only: direct blocks
+     * are never put on this list, so every total here is < the large
+     * threshold and has the flag bit clear.) */
     void **link = &g_free_list;
     while (*link) {
         int64_t *hdr = (int64_t *)*link;
@@ -587,6 +650,7 @@ int64_t bone_rt_alloc(int64_t size) {
             } else {
                 *link = (void *)(intptr_t)hdr[1];
             }
+            hdr[1] = 0; /* aux is only meaningful on the free list */
             char *payload = (char *)hdr + RT_HDR_SIZE;
             memset(payload, 0, (size_t)size);
             return (int64_t)(intptr_t)payload;
@@ -598,9 +662,9 @@ int64_t bone_rt_alloc(int64_t size) {
      * bookkeeping lives in the first 32 bytes of each chunk. */
     RtChunk *c = g_chunks;
     if (!c || c->size - c->used < need) {
-        int64_t chunk_size = need + 32 > RT_CHUNK_SIZE
-                                 ? rt_align16(need + 32 + 4095) & ~(int64_t)4095
-                                 : RT_CHUNK_SIZE;
+        /* need < RT_LARGE_THRESHOLD << RT_CHUNK_SIZE here, so a
+         * standard chunk always fits the request. */
+        int64_t chunk_size = RT_CHUNK_SIZE;
         void *mem = rt_os_alloc_chunk(chunk_size);
         if (!mem) {
             rt_write_cstr(2, "panic: out of memory\n");
@@ -626,6 +690,14 @@ int64_t bone_rt_alloc(int64_t size) {
 int64_t bone_rt_free(int64_t ptr) {
     if (!ptr) return 0;
     int64_t *hdr = (int64_t *)(intptr_t)(ptr - RT_HDR_SIZE);
+    if (hdr[0] & RT_LARGE_FLAG) {
+        /* Direct block: header is at the mapping base and the masked
+         * total is the exact mapping length. Read both before
+         * unmapping; never touch hdr afterwards. */
+        int64_t map_size = hdr[0] & ~RT_LARGE_FLAG;
+        rt_os_free_chunk(hdr, map_size);
+        return 0;
+    }
     hdr[1] = (int64_t)(intptr_t)g_free_list;
     g_free_list = hdr;
     return 0;
@@ -874,7 +946,7 @@ int64_t bone_rt_str_trim(int64_t s) {
 }
 
 /* Naive substring search; returns byte index or -1.
- * Empty needle matches at 0. O(n*m) worst case, fine for v1. */
+ * Empty needle matches at 0. O(n*m) worst case, fine for v0.1.0-alpha. */
 static int64_t rt_str_find(BoneString *hay, BoneString *needle,
                            int64_t from) {
     int64_t hl = hay ? hay->len : 0;
@@ -3370,6 +3442,97 @@ __asm__(
     ".globl _start\n"
     ".type _start,@function\n"
     "_start:\n"
+    /* Static-PIE self-relocation: apply R_X86_64_RELATIVE entries from
+     * .rela.dyn (via _DYNAMIC) before any C code runs. Load bias comes
+     * from auxv AT_PHDR minus PT_PHDR p_vaddr (RELATIVE slots start at
+     * zero, so GOT/data values cannot give the bias). No-op at bias 0.
+     * Only RELATIVE relocs are emitted by our link. */
+    "    mov (%rsp), %rax\n"       /* argc */
+    "    lea 16(%rsp,%rax,8), %rcx\n" /* envp */
+    ".Lbone_env_loop:\n"
+    "    cmpq $0, (%rcx)\n"
+    "    je .Lbone_aux_start\n"
+    "    add $8, %rcx\n"
+    "    jmp .Lbone_env_loop\n"
+    ".Lbone_aux_start:\n"
+    "    add $8, %rcx\n"            /* auxv */
+    "    xor %esi, %esi\n"          /* AT_PHDR value */
+    "    xor %edi, %edi\n"          /* AT_PHNUM value */
+    ".Lbone_aux_loop:\n"
+    "    mov (%rcx), %rax\n"
+    "    test %rax, %rax\n"         /* AT_NULL */
+    "    jz .Lbone_aux_done\n"
+    "    cmp $3, %rax\n"            /* AT_PHDR */
+    "    je .Lbone_aux_phdr\n"
+    "    cmp $5, %rax\n"            /* AT_PHNUM */
+    "    je .Lbone_aux_phnum\n"
+    "    jmp .Lbone_aux_next\n"
+    ".Lbone_aux_phdr:\n"
+    "    mov 8(%rcx), %rsi\n"
+    "    jmp .Lbone_aux_next\n"
+    ".Lbone_aux_phnum:\n"
+    "    mov 8(%rcx), %rdi\n"
+    ".Lbone_aux_next:\n"
+    "    add $16, %rcx\n"
+    "    jmp .Lbone_aux_loop\n"
+    ".Lbone_aux_done:\n"
+    "    test %rsi, %rsi\n"
+    "    jz .Lbone_reloc_done\n"
+    "    mov %rsi, %rdx\n"
+    ".Lbone_ph_loop:\n"
+    "    test %rdi, %rdi\n"
+    "    jz .Lbone_reloc_done\n"
+    "    cmpl $6, (%rdx)\n"         /* PT_PHDR */
+    "    je .Lbone_ph_found\n"
+    "    add $56, %rdx\n"           /* sizeof(Elf64_Phdr) */
+    "    dec %rdi\n"
+    "    jmp .Lbone_ph_loop\n"
+    ".Lbone_ph_found:\n"
+    "    mov 16(%rdx), %rcx\n"      /* p_vaddr */
+    "    mov %rsi, %rax\n"
+    "    sub %rcx, %rax\n"          /* rax = load bias */
+    "    test %rax, %rax\n"
+    "    jz .Lbone_reloc_done\n"
+    "    lea _DYNAMIC(%rip), %rdx\n"
+    "    xor %esi, %esi\n"          /* rela ptr */
+    "    xor %edi, %edi\n"          /* rela size */
+    ".Lbone_dyn_loop:\n"
+    "    mov (%rdx), %rcx\n"
+    "    test %rcx, %rcx\n"
+    "    jz .Lbone_dyn_done\n"
+    "    cmp $7, %rcx\n"            /* DT_RELA */
+    "    je .Lbone_dyn_rela\n"
+    "    cmp $8, %rcx\n"            /* DT_RELASZ */
+    "    je .Lbone_dyn_size\n"
+    "    jmp .Lbone_dyn_next\n"
+    ".Lbone_dyn_rela:\n"
+    "    mov 8(%rdx), %rsi\n"
+    "    add %rax, %rsi\n"
+    "    jmp .Lbone_dyn_next\n"
+    ".Lbone_dyn_size:\n"
+    "    mov 8(%rdx), %rdi\n"
+    ".Lbone_dyn_next:\n"
+    "    add $16, %rdx\n"
+    "    jmp .Lbone_dyn_loop\n"
+    ".Lbone_dyn_done:\n"
+    "    test %rsi, %rsi\n"
+    "    jz .Lbone_reloc_done\n"
+    "    lea (%rsi,%rdi), %rdx\n"   /* end ptr */
+    ".Lbone_reloc_loop:\n"
+    "    cmp %rdx, %rsi\n"
+    "    jae .Lbone_reloc_done\n"
+    "    mov 8(%rsi), %ecx\n"       /* r_info low = type */
+    "    cmp $8, %rcx\n"            /* R_X86_64_RELATIVE */
+    "    jne .Lbone_reloc_next\n"
+    "    mov (%rsi), %rcx\n"        /* r_offset */
+    "    add %rax, %rcx\n"
+    "    mov 16(%rsi), %rdi\n"      /* r_addend */
+    "    add %rax, %rdi\n"
+    "    mov %rdi, (%rcx)\n"
+    ".Lbone_reloc_next:\n"
+    "    add $24, %rsi\n"
+    "    jmp .Lbone_reloc_loop\n"
+    ".Lbone_reloc_done:\n"
     "    xor %ebp, %ebp\n"          /* mark outermost frame */
     "    mov (%rsp), %rdi\n"       /* argc */
     "    lea 8(%rsp), %rsi\n"      /* argv */
@@ -3388,6 +3551,91 @@ __asm__(
     ".globl _start\n"
     ".type _start,%function\n"
     "_start:\n"
+    /* Static-PIE self-relocation: apply R_AARCH64_RELATIVE (1027)
+     * entries from .rela.dyn (via _DYNAMIC) before any C code runs.
+     * Load bias from auxv AT_PHDR minus PT_PHDR p_vaddr. No-op at 0. */
+    "    ldr x9, [sp]\n"            /* argc */
+    "    add x10, sp, #16\n"
+    "    add x10, x10, x9, lsl #3\n" /* envp */
+    ".Lbone_env_loop:\n"
+    "    ldr x11, [x10]\n"
+    "    cbz x11, .Lbone_aux_start\n"
+    "    add x10, x10, #8\n"
+    "    b .Lbone_env_loop\n"
+    ".Lbone_aux_start:\n"
+    "    add x10, x10, #8\n"        /* auxv */
+    "    mov x11, #0\n"             /* AT_PHDR value */
+    "    mov x12, #0\n"             /* AT_PHNUM value */
+    ".Lbone_aux_loop:\n"
+    "    ldr x13, [x10]\n"
+    "    cbz x13, .Lbone_aux_done\n" /* AT_NULL */
+    "    cmp x13, #3\n"             /* AT_PHDR */
+    "    b.eq .Lbone_aux_phdr\n"
+    "    cmp x13, #5\n"             /* AT_PHNUM */
+    "    b.eq .Lbone_aux_phnum\n"
+    "    b .Lbone_aux_next\n"
+    ".Lbone_aux_phdr:\n"
+    "    ldr x11, [x10, #8]\n"
+    "    b .Lbone_aux_next\n"
+    ".Lbone_aux_phnum:\n"
+    "    ldr x12, [x10, #8]\n"
+    ".Lbone_aux_next:\n"
+    "    add x10, x10, #16\n"
+    "    b .Lbone_aux_loop\n"
+    ".Lbone_aux_done:\n"
+    "    cbz x11, .Lbone_reloc_done\n"
+    "    mov x10, x11\n"
+    ".Lbone_ph_loop:\n"
+    "    cbz x12, .Lbone_reloc_done\n"
+    "    ldr w13, [x10]\n"
+    "    cmp w13, #6\n"             /* PT_PHDR */
+    "    b.eq .Lbone_ph_found\n"
+    "    add x10, x10, #56\n"       /* sizeof(Elf64_Phdr) */
+    "    sub x12, x12, #1\n"
+    "    b .Lbone_ph_loop\n"
+    ".Lbone_ph_found:\n"
+    "    ldr x13, [x10, #16]\n"     /* p_vaddr */
+    "    sub x9, x11, x13\n"        /* x9 = load bias */
+    "    cbz x9, .Lbone_reloc_done\n"
+    "    adrp x10, _DYNAMIC\n"
+    "    add x10, x10, :lo12:_DYNAMIC\n"
+    "    mov x11, #0\n"             /* rela ptr */
+    "    mov x12, #0\n"             /* rela size */
+    ".Lbone_dyn_loop:\n"
+    "    ldr x13, [x10]\n"
+    "    cbz x13, .Lbone_dyn_done\n"
+    "    cmp x13, #7\n"             /* DT_RELA */
+    "    b.eq .Lbone_dyn_rela\n"
+    "    cmp x13, #8\n"             /* DT_RELASZ */
+    "    b.eq .Lbone_dyn_size\n"
+    "    b .Lbone_dyn_next\n"
+    ".Lbone_dyn_rela:\n"
+    "    ldr x11, [x10, #8]\n"
+    "    add x11, x11, x9\n"
+    "    b .Lbone_dyn_next\n"
+    ".Lbone_dyn_size:\n"
+    "    ldr x12, [x10, #8]\n"
+    ".Lbone_dyn_next:\n"
+    "    add x10, x10, #16\n"
+    "    b .Lbone_dyn_loop\n"
+    ".Lbone_dyn_done:\n"
+    "    cbz x11, .Lbone_reloc_done\n"
+    "    add x12, x11, x12\n"       /* end ptr */
+    ".Lbone_reloc_loop:\n"
+    "    cmp x11, x12\n"
+    "    b.hs .Lbone_reloc_done\n"
+    "    ldr w13, [x11, #8]\n"      /* r_info low = type */
+    "    cmp w13, #1027\n"          /* R_AARCH64_RELATIVE */
+    "    b.ne .Lbone_reloc_next\n"
+    "    ldr x13, [x11]\n"          /* r_offset */
+    "    add x13, x13, x9\n"
+    "    ldr x14, [x11, #16]\n"     /* r_addend */
+    "    add x14, x14, x9\n"
+    "    str x14, [x13]\n"
+    ".Lbone_reloc_next:\n"
+    "    add x11, x11, #24\n"
+    "    b .Lbone_reloc_loop\n"
+    ".Lbone_reloc_done:\n"
     "    ldr x0, [sp]\n"           /* argc */
     "    add x1, sp, #8\n"         /* argv */
     "    add x2, x1, x0, lsl #3\n"

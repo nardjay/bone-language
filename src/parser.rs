@@ -249,7 +249,7 @@ impl Parser {
             }
             let alias = if self.eat_kw("as") { Some(self.ident()?.0) } else { None };
             self.expect_newline()?;
-            DeclKind::Import { path, alias }
+            DeclKind::Import { path, alias, resolved: None }
         } else if self.at_kw("fn") || (self.at_kw("unsafe") && self.peek_is_fn()) {
             DeclKind::Fn(self.fn_decl(attrs.clone(), pub_, true)?)
         } else if self.at_kw("struct") {
