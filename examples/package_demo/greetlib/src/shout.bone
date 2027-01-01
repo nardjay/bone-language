@@ -1,0 +1,2 @@
+pub fn loud(s: String) -> String:
+    return s.upper() + "!"

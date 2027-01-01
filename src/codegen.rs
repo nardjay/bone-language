@@ -77,7 +77,6 @@ pub struct Codegen {
     pub closures: Vec<ClosureJob>,
     pub closure_counter: usize,
     pub wrappers: Vec<(String, String, usize)>, // wrapper symbol, target symbol, arity
-    pub depth_id: Option<cranelift_module::DataId>,
 }
 
 /// Maximum Bone call depth before a clean stack-overflow panic.
@@ -107,9 +106,7 @@ pub fn compile(program: &Program, checked: Checked, target: Target, release: boo
         closures: Vec::new(),
         closure_counter: 0,
         wrappers: Vec::new(),
-        depth_id: None,
     };
-    cg.init_depth_counter()?;
     cg.declare_all(program)?;
     // define user functions
     let bodies = cg.checked.functions.clone();
@@ -170,20 +167,6 @@ impl Codegen {
         self.declare(name, nparams, Linkage::Import)
     }
 
-    fn init_depth_counter(&mut self) -> BResult<()> {
-        let id = self
-            .module
-            .declare_data("bone_call_depth", Linkage::Local, true, false)
-            .map_err(|e| Diagnostic::new(Span::dummy(), "E5003", format!("data: {}", e)))?;
-        let mut desc = DataDescription::new();
-        desc.define(0i64.to_le_bytes().to_vec().into_boxed_slice());
-        desc.set_align(8);
-        self.module
-            .define_data(id, &desc)
-            .map_err(|e| Diagnostic::new(Span::dummy(), "E5003", format!("define data: {}", e)))?;
-        self.depth_id = Some(id);
-        Ok(())
-    }
 
     fn declare_all(&mut self, program: &Program) -> BResult<()> {
         let bodies = self.checked.functions.clone();
@@ -545,30 +528,20 @@ impl<'a> FnGen<'a> {
         let gv = self.cg.module.declare_data_in_func(id, b.func);
         Ok(b.ins().global_value(types::I64, gv))
     }
-    fn depth_ptr(&mut self, b: &mut FunctionBuilder) -> Val {
-        let id = self.cg.depth_id.expect("depth counter initialized");
-        let gv = self.cg.module.declare_data_in_func(id, b.func);
-        b.ins().global_value(types::I64, gv)
-    }
     /// Prologue guard: count this call, panic cleanly past the limit
-    /// instead of segfaulting on native stack overflow.
+    /// instead of segfaulting on native stack overflow. The counter
+    /// lives in the runtime so it is per-thread once threads exist
+    /// (a single shared counter would sum depths across threads and
+    /// race); bone_rt_depth_enter returns this thread's new depth.
     pub fn depth_enter(&mut self, b: &mut FunctionBuilder, span: &Span) -> BResult<()> {
-        let ptr = self.depth_ptr(b);
-        let cur = b.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
-        let one = self.const_i64(b, 1);
-        let next = b.ins().iadd(cur, one);
-        b.ins().store(MemFlags::trusted(), next, ptr, 0);
+        let next = self.call_rt(b, "bone_rt_depth_enter", &[])?;
         let limit = self.const_i64(b, MAX_CALL_DEPTH);
         let over = self.icmp(b, cranelift_codegen::ir::condcodes::IntCC::SignedGreaterThan, next, limit);
         self.panic_if(b, over, "stack overflow: recursion too deep (call depth limit 10000)", span)
     }
     /// Must run before every return from a counted function/closure.
     pub fn depth_exit(&mut self, b: &mut FunctionBuilder) {
-        let ptr = self.depth_ptr(b);
-        let cur = b.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
-        let one = self.const_i64(b, 1);
-        let next = b.ins().isub(cur, one);
-        b.ins().store(MemFlags::trusted(), next, ptr, 0);
+        let _ = self.call_rt(b, "bone_rt_depth_exit", &[]);
     }
     pub fn panic(&mut self, b: &mut FunctionBuilder, msg: &str, span: &Span) -> BResult<()> {
         let m = self.string_ptr(b, msg)?;

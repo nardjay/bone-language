@@ -8,12 +8,12 @@ from the implementation (`src/codegen.rs`, `src/codegen_call.rs`,
 `runtime/bone_runtime.c`); `runtime/README.md` remains the per-function
 runtime reference.
 
-**Status: unstable alpha.** Bone is at `0.1.0-alpha`
+**Status: unstable alpha.** Bone is at `0.2.0-alpha`
 (`VERSION` in `src/main.rs`). There is **no ABI version marker** anywhere
 in the code — no `BONE_ABI_VERSION` constant, no version symbol in emitted
 objects, and no runtime check that the compiler object and the runtime
 object came from the same Bone version. The only version strings are the
-compiler's `bone 0.1.0-alpha` and a comment at the top of
+compiler's `bone 0.2.0-alpha` and a comment at the top of
 `runtime/bone_runtime.c`. See [ABI versioning](#abi-versioning) below.
 
 The normal build path makes mismatch unlikely in practice: the runtime C
@@ -333,9 +333,14 @@ Windows so Cranelift/MSVC-style objects link without the CRT.
   therefore monotonic for user data, apart from large blocks the runtime
   itself releases. This is an alpha trade-off, stated plainly so nobody
   designs around a GC that does not exist.
-- Single-threaded: no locks anywhere in the runtime, and the compiler's
-  call-depth counter (`bone_call_depth`, below) is a plain global.
-  Calling Bone/runtime code from multiple OS threads is unsupported.
+- Threads (v0.2.0-alpha): `std.thread` runs Bone code on real OS
+  threads, so the v0.1.0 "single-threaded runtime" note no longer
+  applies. Channels, mutexes, and atomics are the supported sharing
+  paths; mutating a shared Vec/Map/String across threads is a data
+  race (no borrow checker). The allocator, printing, stdin, and RNG
+  are internally locked; the call-depth guard is per-thread via
+  `bone_rt_depth_enter`/`bone_rt_depth_exit` (the old
+  `bone_call_depth` global symbol is gone in v0.2.0-alpha).
 
 ## Panic and exit codes
 
@@ -350,8 +355,9 @@ Windows so Cranelift/MSVC-style objects link without the CRT.
   Panic paths never allocate, so they work when the allocator failed.
   There is no unwinding, no `catch`, and no cleanup; output is
   unbuffered, so nothing is lost.
-- Call-depth guard: every Bone function/closure prologue increments the
-  `bone_call_depth` global and panics cleanly past 10,000 nested calls
+- Call-depth guard: every Bone function/closure prologue calls
+  `bone_rt_depth_enter` (per-thread counter) and panics cleanly past
+  10,000 nested calls
   (`MAX_CALL_DEPTH` in `src/codegen.rs`) instead of overflowing the
   native stack. It is depth-based, not byte-based, so very wide frames
   can still exhaust the real stack first.

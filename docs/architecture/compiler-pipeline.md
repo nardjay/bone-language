@@ -3,7 +3,7 @@
 How a `.bone` file becomes a native executable, which source file owns
 each stage, and where the self-hosted Stage 1 frontend, diagnostics,
 formatter, and audit command fit. Written from the implementation in
-`src/`, `runtime/`, and `selfhost/` at version `0.1.0-alpha`
+`src/`, `runtime/`, and `selfhost/` at version `0.2.0-alpha`
 (`VERSION` in `src/main.rs`). The binary contract between emitted code
 and the runtime is in [runtime-abi.md](runtime-abi.md).
 
@@ -296,7 +296,7 @@ bypass the stages above except where noted.
 | `bone fmt <file> [--check]` | **outside the pipeline**: `fmt::format_source` (`src/fmt.rs`) is a line-based text transform (indentation to 4 spaces, comma spacing outside strings/char literals/comments, sorted top import block, blank-line collapsing, final newline). It does not lex or parse, so it will happily format a file that does not compile; `--check` exits 1 if formatting would change the file |
 | `bone dump-tokens <file>` | lexer only, single file (no module loading), parity format from `src/dump.rs` |
 | `bone dump-ast <file>` | loader (so imports are included) + AST S-expression dump from `src/dump.rs` |
-| `bone --version` | prints `bone 0.1.0-alpha` |
+| `bone --version` | prints `bone 0.2.0-alpha` |
 
 `dump-tokens`/`dump-ast` exist for the self-host parity harness; they are
 not a stable public API.

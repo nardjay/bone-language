@@ -1,4 +1,4 @@
-# The Bone Language — v0.1.0 (alpha)
+# The Bone Language — v0.2.0 (alpha)
 
 Every example in this file is runnable with `bone run file.bone` unless noted.
 Honest limits are at the end; see also `FEATURES.md`.
@@ -198,6 +198,46 @@ resolve to your own module first, then main, then a unique imported
 const/macro names are still an error (cross-module const/macro
 namespacing is deferred; see `docs/module-namespacing-plan.md`).
 
+### Packages (`bone.toml`)
+
+A project folder carries a `bone.toml`. Dependencies are path or git
+only — **there is no central registry yet**, and a version-only
+dependency is an honest error.
+
+```toml
+[package]
+name = "myproj"
+version = "0.1.0"
+edition = "2027"
+
+[dependencies]
+mylib = { path = "../mylib" }
+other = { git = "https://example.com/other.git", tag = "v0.1.0" }
+# git pins: rev = "<sha>", tag = "<tag>", or branch = "<name>"
+```
+
+```sh
+bone new myproj                       # scaffold (or: bone init)
+bone add mylib --path ../mylib        # record a path dependency
+bone add other --git https://example.com/other.git --tag v0.1.0
+bone run main.bone                    # resolves deps, writes bone.lock
+```
+
+`bone build` / `run` / `check` / `test` resolve dependencies, write a
+deterministic `bone.lock` (exact revisions + checksums, same input →
+same lockfile), and cache fetched git dependencies under
+`~/.cache/bone`. Import a dependency module by package name:
+
+```bone
+import mylib.greeter
+
+fn main():
+    println(greeter.greet("Elon"))
+```
+
+`pub` visibility applies across packages exactly as across local
+modules. Full details: `docs/package-manager.md`.
+
 ## 8. Madaya: unsafe, pointers, FFI, comptime, macros
 
 ```bone
@@ -256,6 +296,8 @@ Import only what you use: `import std.math`, then call `math.max(3, 9)`.
 - **std.test**: `assert assert_eq`
 - **std.sys**: `exit getenv platform arch` — `platform()` is
   `"linux"`/`"windows"`, `arch()` is `"x86_64"`/`"arm64"` per build target
+- **std.net**: TCP/UDP/DNS/plain HTTP — table below
+- **std.thread**: OS threads, channels, mutexes, atomics — table below
 
 ```bone
 import std.file
@@ -267,6 +309,90 @@ fn main():
     let doc = json.parse("\{\"hp\": 75\}").unwrap()
     println(doc.get("hp").unwrap().as_int().unwrap())
 ```
+
+### std.net — networking
+
+`import std.net`, then call `net.tcp_connect(...)`. Types:
+`TcpStream`, `TcpListener`, `UdpSocket`. Every fallible call returns
+`Result<_, String>` (use `?` or `.unwrap()`). `tcp_read` returning an
+empty string means EOF. **Plain HTTP only — no TLS/https yet**;
+`resolve` is IPv4 DNS; a non-2xx HTTP status is `Err`, not a body.
+
+| Function | Signature | Notes |
+|---|---|---|
+| `net.tcp_connect` | `(host: String, port: Int) -> Result<TcpStream, String>` | host may be a name or IPv4 literal |
+| `net.tcp_listen` | `(port: Int) -> Result<TcpListener, String>` | port `0` = ephemeral; read it back with `listener_port` |
+| `net.listener_port` | `(listener: TcpListener) -> Int` | actual bound port |
+| `net.tcp_accept` | `(listener: TcpListener) -> Result<TcpStream, String>` | blocks until a client connects |
+| `net.tcp_read` | `(stream: TcpStream, max_bytes: Int) -> Result<String, String>` | empty string = EOF |
+| `net.tcp_write` | `(stream: TcpStream, data: String) -> Result<Int, String>` | bytes written |
+| `net.tcp_close` | `(stream: TcpStream)` | close the stream |
+| `net.listener_close` | `(listener: TcpListener)` | stop listening |
+| `net.tcp_set_timeout` | `(stream: TcpStream, ms: Int) -> Result<Unit, String>` | read/write timeout |
+| `net.udp_bind` | `(port: Int) -> Result<UdpSocket, String>` | port `0` = ephemeral |
+| `net.udp_port` | `(socket: UdpSocket) -> Int` | actual bound port |
+| `net.udp_send` | `(socket: UdpSocket, host: String, port: Int, data: String) -> Result<Int, String>` | bytes sent |
+| `net.udp_recv` | `(socket: UdpSocket, max_bytes: Int) -> Result<String, String>` | one datagram's payload; blocks |
+| `net.udp_close` | `(socket: UdpSocket)` | close the socket |
+| `net.resolve` | `(host: String) -> Result<String, String>` | DNS name → IPv4 address |
+| `net.http_get` | `(url: String) -> Result<String, String>` | plain `http://` only; non-2xx = `Err`; returns body |
+| `net.http_post` | `(url: String, body: String, content_type: String) -> Result<String, String>` | plain `http://` only; non-2xx = `Err`; returns body |
+
+```bone
+import std.net
+
+fn main():
+    let listener = net.tcp_listen(0).unwrap()   // 0 = ephemeral port
+    println("listening on {net.listener_port(listener)}")
+    net.listener_close(listener)
+    println(net.resolve("localhost").unwrap())
+```
+
+See `examples/http_server.bone` and `examples/http_client.bone` for a
+full plain-HTTP request/response pair on localhost.
+
+### std.thread — threads, channels, mutexes, atomics
+
+`import std.thread`, then call `thread.spawn(...)`. Threads are real
+OS threads. The safe ways to share data are channels, mutexes, and
+atomics: **mutating a shared `Vec`/`Map`/`String` from two threads is
+a data race** — there is no borrow checker yet to stop you, and the
+result is undefined. No async.
+
+| Function | Signature | Notes |
+|---|---|---|
+| `thread.spawn` | `(f: fn() -> Unit) -> handle` | start an OS thread running `f`; returns a handle for `join` |
+| `thread.join` | `(handle)` | block until that thread finishes |
+| `thread.sleep_ms` | `(ms: Int)` | sleep the current thread |
+| `thread.yield` | `()` | yield the CPU to another thread |
+| `thread.channel` | `() -> Channel<T>` | create a channel; T inferred from send/recv or annotation `let ch: Channel<Int> = thread.channel()` |
+| `thread.send` | `(ch, value: T)` | send a value (copy) to the channel |
+| `thread.recv` | `(ch: Channel<T>) -> T` | blocks; panics if closed and drained |
+| `thread.try_recv` | `(ch) -> Option<T>` | non-blocking; `None` if nothing is waiting |
+| `thread.channel_close` | `(ch)` | close; receivers drain what remains, then get `None` |
+| `thread.mutex_new` | `() -> mutex` | create a mutex |
+| `thread.lock` | `(mutex)` | block until acquired |
+| `thread.unlock` | `(mutex)` | release |
+| `thread.atomic_new` | `(initial: Int) -> atomic` | create an atomic integer |
+| `thread.atomic_load` | `(atomic) -> Int` | read |
+| `thread.atomic_store` | `(atomic, value: Int)` | write |
+| `thread.atomic_add` | `(atomic, delta: Int) -> Int` | add; returns the new value |
+| `thread.atomic_cas` | `(atomic, expected: Int, value: Int) -> Bool` | compare-and-swap; true if it swapped |
+
+```bone
+import std.thread
+
+fn main():
+    let ch = thread.channel()
+    let worker = || thread.send(ch, 42)   // closure captures ch by value
+    let handle = thread.spawn(worker)
+    println(thread.recv(ch))     // 42
+    thread.join(handle)
+    let counter = thread.atomic_new(0)
+    println(thread.atomic_add(counter, 1))   // 1
+```
+
+See `examples/threads.bone`.
 
 ## 10. Tests in Bone
 
@@ -281,15 +407,22 @@ fn test_add():
 
 Run with `bone test file.bone`.
 
-## 11. Honest limits (v0.1.0 alpha)
+## 11. Honest limits (v0.2.0-alpha)
 
 - `asm!` supports only `asm!("nop")`; other asm is a compile error.
 - `comptime` is a subset: consts + in-function blocks (lets + final value),
   const evaluator covers literals/consts/arithmetic/Vec consts/pure calls.
   Top-level `comptime:` blocks are rejected with guidance.
 - Macros are declarative expression macros only.
-- No dynamic trait objects, async, threads, networking, package manager,
-  language server, or borrow checker/lifetimes in this alpha.
+- No dynamic trait objects, async, language server, or borrow
+  checker/lifetimes in this alpha.
+- Networking: plain HTTP only (**no TLS/https**), IPv4 DNS, no HTTP/2
+  or connection pooling; non-2xx HTTP status is `Err`.
+- Packages: path + git dependencies only (**no central registry**, no
+  version solver); a version-only dependency is an error.
+- Threads: real OS threads, but no borrow checker — mutating a shared
+  Vec/Map/String across threads is a data race. Channels, mutexes,
+  and atomics are the safe paths.
 - Closures capture by value. Map iteration order is hash order.
 - Memory: bump + free-list arena for small allocations (chunks kept until
   exit), dedicated OS mappings returned on free for allocations ≥256 KiB,

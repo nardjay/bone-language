@@ -255,7 +255,7 @@ fn chk_is_numeric(t: String) -> Bool:
     return chk_is_intlike(t) or chk_is_float_ty(t)
 
 fn chk_is_builtin_ty(t: String) -> Bool:
-    return ["Int", "Float", "Bool", "String", "Char", "Byte", "Json", "Unit", "Never", "Unknown", "Range"].contains(t) or chk_is_exact(t)
+    return ["Int", "Float", "Bool", "String", "Char", "Byte", "Json", "Unit", "Never", "Unknown", "Range", "TcpStream", "TcpListener", "UdpSocket", "Thread", "Mutex", "Atomic", "Channel"].contains(t) or chk_is_exact(t)
 
 fn chk_bare_generic(t: String) -> Bool:
     // A bare identifier that is not a builtin type: a generic param.
@@ -551,6 +551,8 @@ impl Chk:
             return self.unify(aa[0], bb[0]) and self.unify(aa[1], bb[1])
         if ha == "Option" and hb == "Option":
             return self.unify(self.elem_of(a), self.elem_of(b))
+        if ha == "Channel" and hb == "Channel":
+            return self.unify(self.elem_of(a), self.elem_of(b))
         if ha == "Result" and hb == "Result":
             let aa = chk_type_args(a)
             let bb = chk_type_args(b)
@@ -595,9 +597,9 @@ impl Chk:
         return false
 
     pub fn elem_of(mut self, t: String) -> String:
-        // Element type of Vec<T> / [T] / [T; N] / Option<T>.
+        // Element type of Vec<T> / [T] / [T; N] / Option<T> / Channel<T>.
         let h = chk_head(t)
-        if h == "Vec" or h == "Option":
+        if h == "Vec" or h == "Option" or h == "Channel":
             let args = chk_type_args(t)
             if args.len() >= 1:
                 return args[0]
@@ -951,9 +953,9 @@ impl Chk:
             return "Unknown"
         let name = self.name_of(idx)
         let ks = self.kids(idx)
-        if chk_is_builtin_ty(name) and name != "Unknown" and name != "Range":
+        if chk_is_builtin_ty(name) and name != "Unknown" and name != "Range" and name != "Channel":
             return name
-        if name == "Vec" or name == "Option":
+        if name == "Vec" or name == "Option" or name == "Channel":
             let inner = "Unknown" if ks.len() < 1 else self.type_of_node(ks[0], from_module, generics)
             return name + "<" + inner + ">"
         if name == "Map" or name == "Result":
@@ -1138,8 +1140,8 @@ impl Chk:
             let segments = chk_split_dots(path)
             if segments.len() >= 2 and segments[0] == "std":
                 let std_name = segments[1]
-                if not ["math", "string", "list", "map", "file", "json", "time", "random", "test", "sys"].contains(std_name):
-                    self.fail(d, "E3002", "unknown standard library module std." + std_name, "available: std.math, std.string, std.list, std.map, std.file, std.json, std.time, std.random, std.test, std.sys")
+                if not ["math", "string", "list", "map", "file", "json", "time", "random", "test", "sys", "net", "thread"].contains(std_name):
+                    self.fail(d, "E3002", "unknown standard library module std." + std_name, "available: std.math, std.string, std.list, std.map, std.file, std.json, std.time, std.random, std.test, std.sys, std.net, std.thread")
                 let qual = alias if alias != "" else std_name
                 self.std_from.push(importer)
                 self.std_alias.push(qual)
@@ -2856,6 +2858,119 @@ impl Chk:
             if tys.len() == 2:
                 self.expect(idx, tys[0], tys[1], "in assert_eq")
             return "Unit"
+        if canon == "net.tcp_connect":
+            self.builtin_args(idx, canon, args, ["String", "Int"])
+            return "Result<TcpStream, String>"
+        if canon == "net.tcp_listen":
+            self.builtin_args(idx, canon, args, ["Int"])
+            return "Result<TcpListener, String>"
+        if canon == "net.listener_port":
+            self.builtin_args(idx, canon, args, ["TcpListener"])
+            return "Int"
+        if canon == "net.tcp_accept":
+            self.builtin_args(idx, canon, args, ["TcpListener"])
+            return "Result<TcpStream, String>"
+        if canon == "net.tcp_read":
+            self.builtin_args(idx, canon, args, ["TcpStream", "Int"])
+            return "Result<String, String>"
+        if canon == "net.tcp_write":
+            self.builtin_args(idx, canon, args, ["TcpStream", "String"])
+            return "Result<Int, String>"
+        if canon == "net.tcp_close":
+            self.builtin_args(idx, canon, args, ["TcpStream"])
+            return "Unit"
+        if canon == "net.listener_close":
+            self.builtin_args(idx, canon, args, ["TcpListener"])
+            return "Unit"
+        if canon == "net.tcp_set_timeout":
+            self.builtin_args(idx, canon, args, ["TcpStream", "Int"])
+            return "Result<Unit, String>"
+        if canon == "net.udp_bind":
+            self.builtin_args(idx, canon, args, ["Int"])
+            return "Result<UdpSocket, String>"
+        if canon == "net.udp_port":
+            self.builtin_args(idx, canon, args, ["UdpSocket"])
+            return "Int"
+        if canon == "net.udp_send":
+            self.builtin_args(idx, canon, args, ["UdpSocket", "String", "Int", "String"])
+            return "Result<Int, String>"
+        if canon == "net.udp_recv":
+            self.builtin_args(idx, canon, args, ["UdpSocket", "Int"])
+            return "Result<String, String>"
+        if canon == "net.udp_close":
+            self.builtin_args(idx, canon, args, ["UdpSocket"])
+            return "Unit"
+        if canon == "net.resolve":
+            self.builtin_args(idx, canon, args, ["String"])
+            return "Result<String, String>"
+        if canon == "net.http_get":
+            self.builtin_args(idx, canon, args, ["String"])
+            return "Result<String, String>"
+        if canon == "net.http_post":
+            if args.len() == 2:
+                self.builtin_args(idx, canon, args, ["String", "String"])
+            else:
+                self.builtin_args(idx, canon, args, ["String", "String", "String"])
+            return "Result<String, String>"
+        if canon == "thread.spawn":
+            self.builtin_args(idx, canon, args, ["fn() -> Unit"])
+            return "Thread"
+        if canon == "thread.join":
+            self.builtin_args(idx, canon, args, ["Thread"])
+            return "Unit"
+        if canon == "thread.sleep_ms":
+            self.builtin_args(idx, canon, args, ["Int"])
+            return "Unit"
+        if canon == "thread.yield":
+            self.builtin_args(idx, canon, args, [])
+            return "Unit"
+        if canon == "thread.channel":
+            self.builtin_args(idx, canon, args, [])
+            if chk_head(expected) == "Channel":
+                return expected
+            return "Channel<Unknown>"
+        if canon == "thread.send":
+            let tys = self.any_args(idx, canon, args, 2)
+            if tys.len() == 2:
+                if chk_head(tys[0]) != "Channel" and tys[0] != "Unknown":
+                    return self.fail(idx, "E3202", canon + " needs a Channel first, found " + chk_display(tys[0]), "")
+                self.expect(self.kid(args[1], 0), self.elem_of(tys[0]), tys[1], "in argument of " + canon)
+            return "Unit"
+        if canon == "thread.recv" or canon == "thread.try_recv" or canon == "thread.channel_close":
+            let tys = self.any_args(idx, canon, args, 1)
+            if tys.len() < 1:
+                return "Unknown"
+            if chk_head(tys[0]) != "Channel" and tys[0] != "Unknown":
+                return self.fail(idx, "E3202", canon + " needs a Channel, found " + chk_display(tys[0]), "")
+            if canon == "thread.recv":
+                return self.elem_of(tys[0])
+            if canon == "thread.try_recv":
+                return "Option<" + self.elem_of(tys[0]) + ">"
+            return "Unit"
+        if canon == "thread.mutex_new":
+            self.builtin_args(idx, canon, args, [])
+            return "Mutex"
+        if canon == "thread.mutex_lock" or canon == "thread.lock":
+            self.builtin_args(idx, canon, args, ["Mutex"])
+            return "Unit"
+        if canon == "thread.mutex_unlock" or canon == "thread.unlock":
+            self.builtin_args(idx, canon, args, ["Mutex"])
+            return "Unit"
+        if canon == "thread.atomic_new":
+            self.builtin_args(idx, canon, args, ["Int"])
+            return "Atomic"
+        if canon == "thread.atomic_load":
+            self.builtin_args(idx, canon, args, ["Atomic"])
+            return "Int"
+        if canon == "thread.atomic_store":
+            self.builtin_args(idx, canon, args, ["Atomic", "Int"])
+            return "Unit"
+        if canon == "thread.atomic_add":
+            self.builtin_args(idx, canon, args, ["Atomic", "Int"])
+            return "Int"
+        if canon == "thread.atomic_cas":
+            self.builtin_args(idx, canon, args, ["Atomic", "Int", "Int"])
+            return "Bool"
         if canon == "sys.exit":
             self.builtin_args(idx, canon, args, ["Int"])
             return "Never"

@@ -159,7 +159,11 @@ the allocator and RNG also initialise lazily, so init is idempotent.
   blocks are returned to the OS immediately (`munmap` /
   `VirtualFree` with `MEM_RELEASE`). Returns 0. Freeing null is a
   no-op. Double-free / foreign pointer is undefined.
-- The runtime is **single-threaded** in v0.1.0-alpha: no locks anywhere.
+- Threading (v0.2.0-alpha): allocator, printing, stdin, and RNG are
+  internally locked; `std.thread` provides spawn/join, channels,
+  mutexes, and atomics; `std.net` provides TCP/UDP/HTTP (plain HTTP,
+  no TLS). Mutating a shared Vec/Map/String across threads is a data
+  race — channel/mutex/atomic are the safe paths.
 
 ### Strings
 

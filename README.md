@@ -5,7 +5,11 @@ in the spirit of Rust, built to compile **directly to native machine
 code** — no bytecode, no VM, no interpreter, no transpiling to another
 language.
 
-> **Status: Bone v0.1.0-alpha, early alpha.** Bone is a young,
+> **Status: Bone v0.2.0-alpha, early alpha.** New in v0.2.0-alpha: a
+> package manager (`bone.toml` + `bone.lock`, path and git dependencies
+> — no central registry yet), `std.net` (TCP/UDP/DNS/plain HTTP — no
+> TLS/https yet), and `std.thread` (OS threads, channels, mutexes,
+> atomics — no async). Bone is a young,
 > experimental compiler project — not production-ready. Syntax, stdlib,
 > and behavior may still change, and some headline features are
 > documented subsets (see [Known limitations](#known-limitations) and
@@ -54,8 +58,10 @@ project.
 
 ## Installation
 
-There is no package-manager release yet: you build the compiler (Stage 0,
-written in Rust) from source.
+There is no prebuilt compiler release yet: you build the compiler
+(Stage 0, written in Rust) from source. (Bone's own package manager
+for Bone projects — `bone init` / `bone add` — is separate; see
+[Packages](#packages) below.)
 
 ### Prerequisites
 
@@ -79,7 +85,7 @@ From the repository root:
 ```sh
 cargo build --release      # produces target/release/bone
 cp target/release/bone ./bone
-./bone --version           # bone 0.1.0-alpha
+./bone --version           # bone 0.2.0-alpha
 ```
 
 Invoke it as `./bone` from the repo root, or use the full path
@@ -116,6 +122,10 @@ bone new myproj            # create a project (main.bone + bone.toml)
 bone run myproj/main.bone  # compile to native code and run
 # Hello from Bone!
 
+bone init                  # same scaffold, in the current directory
+bone add mylib --path ../mylib          # add a path dependency
+bone add other --git https://example.com/other.git --tag v0.1.0
+
 bone build main.bone --target linux     # Linux x86_64 executable
 bone build main.bone --target windows   # cross-compile a Windows .exe
 bone build main.bone --target arm64     # Linux ARM64 executable
@@ -125,6 +135,72 @@ bone fmt main.bone         # official formatting
 bone test main.bone        # run #[test] functions
 bone audit main.bone       # list unsafe / asm / extern sites
 ```
+
+## Packages
+
+A project is a folder with a `bone.toml`:
+
+```toml
+[package]
+name = "myproj"
+version = "0.1.0"
+edition = "2027"
+
+[dependencies]
+mylib = { path = "../mylib" }
+other = { git = "https://example.com/other.git", tag = "v0.1.0" }
+```
+
+- `bone new <name>` / `bone init` scaffold a project;
+  `bone add <name> --path <dir>` or
+  `bone add <name> --git <url> [--rev <sha> | --tag <tag> | --branch <name>]`
+  records a dependency in `bone.toml`.
+- `bone build` / `run` / `check` / `test` resolve dependencies,
+  write a deterministic `bone.lock` (exact revisions + checksums),
+  and cache fetched git dependencies under `~/.cache/bone`.
+- Import a dependency module as `import mylib.greeter`, then call
+  `greeter.greet(...)` — `pub` visibility is enforced as usual.
+- **No central registry yet.** Path and git dependencies only; a
+  version-only dependency (`mylib = "1.0"`) is an honest error, not a
+  silent no-op. Details: `docs/package-manager.md`.
+
+## Networking and threads
+
+`std.net` — TCP, UDP, DNS (IPv4), and plain HTTP. All fallible calls
+return `Result<_, String>`; `tcp_read` returning an empty string means
+EOF; `http_get`/`http_post` treat a non-2xx status as `Err`. **Plain
+HTTP only — no TLS/https yet.**
+
+```bone
+import std.net
+
+fn main():
+    let listener = net.tcp_listen(0).unwrap()   // 0 = ephemeral port
+    println("listening on {net.listener_port(listener)}")
+    net.listener_close(listener)
+    let body = net.http_get("http://127.0.0.1:8080/").unwrap()
+    println(body)
+```
+
+`std.thread` — OS threads with channels, mutexes, and atomics. The
+safe paths are channel/mutex/atomic; mutating a shared
+`Vec`/`Map`/`String` from two threads is a data race (no borrow
+checker yet). No async.
+
+```bone
+import std.thread
+
+fn main():
+    let ch = thread.channel()
+    let worker = || thread.send(ch, 42)
+    let handle = thread.spawn(worker)
+    println(thread.recv(ch))   // 42
+    thread.join(handle)
+```
+
+Full API tables: `LANGUAGE.md` §9. Runnable demos:
+`examples/http_server.bone`, `examples/http_client.bone`,
+`examples/threads.bone`.
 
 ## Architecture
 
@@ -175,7 +251,9 @@ Precisely:
 In `examples/`: `hello`, `player` (struct/enum/match), `calculator`
 (args), `sorting` (closures), `json_demo`, `file_tool`, `text_game`
 (interactive), `madaya` (unsafe/pointers/repr), `modules_main` +
-`greeter` (modules). Run one with `bone run examples/player.bone`.
+`greeter` (modules), `http_server` + `http_client` (`std.net`, plain
+HTTP on localhost), `threads` (`std.thread` channels/atomics). Run one
+with `bone run examples/player.bone`.
 
 ## Documentation
 
@@ -197,8 +275,12 @@ In `examples/`: `hello`, `player` (struct/enum/match), `calculator`
   with evidence (historical snapshot; see its update note).
 - [`docs/github-setup.md`](docs/github-setup.md) — owner steps for repo
   metadata, the CI workflow file, and the alpha release.
-- [`CHANGELOG.md`](CHANGELOG.md) — release notes, starting with the
-  v0.1.0 alpha relabel.
+- [`docs/package-manager.md`](docs/package-manager.md) — `bone.toml`,
+  `bone.lock`, path/git dependencies (no central registry yet).
+- [`docs/production-roadmap.md`](docs/production-roadmap.md) — what
+  production still needs (TLS, registry, async, LSP, Stage 2, CI).
+- [`CHANGELOG.md`](CHANGELOG.md) — release notes (v0.2.0-alpha current;
+  v0.1.0 alpha relabel kept as history).
 - [`REVIEW-FIXES.md`](REVIEW-FIXES.md) — audit/review fix trail.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — how to build, test, and
   contribute.
@@ -211,8 +293,13 @@ Honest alpha limits (full list in `FEATURES.md` / `LANGUAGE.md` §11):
 
 - `asm!` is `asm!("nop")`-only; `comptime` and macros are documented
   subsets; trait dispatch is static only.
-- No borrow checker/lifetimes, async, threads, networking stdlib,
-  package manager, or language server yet.
+- No borrow checker/lifetimes, async, or language server yet.
+- Networking is plain HTTP only — **no TLS/https yet**; DNS resolution
+  is IPv4. The package manager has **no central registry yet** (path
+  and git dependencies only; a version-only dependency is an error).
+- Threads are real OS threads, but there is no borrow checker:
+  mutating a shared `Vec`/`Map`/`String` from two threads is a data
+  race. Use channels, mutexes, or atomics (`std.thread`) instead.
 - Large allocations (≥256 KiB) return to the OS on free; small-object
   arena chunks are kept until exit, so small-allocation spikes are not
   returned.

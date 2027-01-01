@@ -1,0 +1,6 @@
+import greetlib
+import greetlib.shout
+
+fn main():
+    println(greetlib.greet("Elon"))
+    println(shout.loud("bone packages work"))

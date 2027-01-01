@@ -2,21 +2,21 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Learn — Bone</title>
-<meta name="description" content="Learn Bone step by step: hello, variables, functions, structs, match, Option/Result, modules, unsafe, and build targets.">
+<meta name="description" content="Learn Bone step by step: hello, variables, functions, structs, match, Option/Result, modules, unsafe, packages, networking, threads, and build targets.">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/assets/style.css?v=4"></head>
+<link rel="stylesheet" href="/assets/style.css?v=5"></head>
 <body><a class="skip-link" href="#main">Skip to content</a>
 <header class="site-header"><div class="header-inner">
-<a class="brand" href="/" aria-label="Bone — home"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone <span class="brand-version">v0.1.0 alpha</span></a>
+<a class="brand" href="/" aria-label="Bone — home"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone <span class="brand-version">v0.2.0 alpha</span></a>
 <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav"><span class="nav-toggle-icon" aria-hidden="true"></span> Menu</button>
 <nav class="site-nav" id="site-nav" aria-label="Main"><ul class="nav-list"><li><a class="nav-link" href="/">Home</a></li><li><a class="nav-link" href="/download">Download</a></li><li><a class="nav-link" href="/learn">Learn</a></li><li><a class="nav-link" href="/docs">Docs</a></li><li><a class="nav-link" href="/examples">Examples</a></li><li><a class="nav-link" href="https://github.com/nardjay/bone-language">GitHub</a></li></ul></nav>
 </div></header><main id="main"><section class="section"><div class="container docs-layout">
-<aside class="docs-sidebar"><p class="docs-sidebar-title">Learn Bone</p><ul class="docs-nav"><li><a href="#hello">1. Hello, Bone</a></li><li><a href="#variables">2. Variables, constants, types</a></li><li><a href="#functions">3. Functions, closures, generics</a></li><li><a href="#control-flow">4. Control flow</a></li><li><a href="#structs">5. Structs, enums, match</a></li><li><a href="#option-result">6. Option and Result — no null, no exceptions</a></li><li><a href="#collections">7. Vec and Map</a></li><li><a href="#strings">8. Strings</a></li><li><a href="#modules">9. Modules</a></li><li><a href="#unsafe">10. Unsafe — madaya</a></li><li><a href="#stdlib">11. Standard library</a></li><li><a href="#tests">12. Tests</a></li><li><a href="#targets">13. Build targets</a></li></ul></aside>
+<aside class="docs-sidebar"><p class="docs-sidebar-title">Learn Bone</p><ul class="docs-nav"><li><a href="#hello">1. Hello, Bone</a></li><li><a href="#variables">2. Variables, constants, types</a></li><li><a href="#functions">3. Functions, closures, generics</a></li><li><a href="#control-flow">4. Control flow</a></li><li><a href="#structs">5. Structs, enums, match</a></li><li><a href="#option-result">6. Option and Result — no null, no exceptions</a></li><li><a href="#collections">7. Vec and Map</a></li><li><a href="#strings">8. Strings</a></li><li><a href="#modules">9. Modules</a></li><li><a href="#unsafe">10. Unsafe — madaya</a></li><li><a href="#stdlib">11. Standard library</a></li><li><a href="#tests">12. Tests</a></li><li><a href="#packages">13. Packages</a></li><li><a href="#networking">14. Networking</a></li><li><a href="#threads">15. Threads</a></li><li><a href="#targets">16. Build targets</a></li></ul></aside>
 <div class="docs-content prose">
 <p class="eyebrow">Tutorial</p><h1>Learn Bone</h1>
-<p>Thirteen short steps, every snippet verified by actually running it. First <a href="/download">build the compiler</a>, then run any snippet with <code>bone run file.bone</code>.</p>
+<p>Sixteen short steps, every snippet verified by actually running it. First <a href="/download">build the compiler</a>, then run any snippet with <code>bone run file.bone</code>.</p>
 <div class="callout callout-warning"><p class="callout-title">Early alpha — honest warning</p>
-<p>Bone v0.1.0-alpha is experimental and <strong>not production-ready</strong>. Syntax, standard library, and behavior may still change, and some headline features are documented subsets. Build things, break things, report what you find — don’t ship critical software on it yet.</p></div>
+<p>Bone v0.2.0-alpha is experimental and <strong>not production-ready</strong>. Syntax, standard library, and behavior may still change, and some headline features are documented subsets. Build things, break things, report what you find — don’t ship critical software on it yet.</p></div>
 <section class="doc-section" id="hello"><h2>1. Hello, Bone</h2><p>Every program starts at <code>fn main():</code>. A colon opens a block, 4-space indent is the block, dedent closes it. No braces, no semicolons. <code>"{hp}"</code> inside a string interpolates a variable.</p><div class="code-block"><div class="code-header"><span class="code-title">hello.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">fn main():
     let mut hp = 100
     hp = hp - 35
@@ -204,7 +204,7 @@ fn main():
 9999
 42
 42</code></pre></div></section><section class="doc-section" id="stdlib"><h2>11. Standard library</h2>
-<p>Import only what you use: <code>import std.math</code>, then call <code>math.max(3, 9)</code>. Modules: <code>std.math</code>, <code>std.string</code>, <code>std.list</code>, <code>std.map</code>, <code>std.file</code>, <code>std.json</code>, <code>std.time</code>, <code>std.random</code>, <code>std.test</code>, <code>std.sys</code>. Seeded random is deterministic. <code>sys.platform()</code> / <code>sys.arch()</code> reflect the build target — shown here for Linux x86_64.</p>
+<p>Import only what you use: <code>import std.math</code>, then call <code>math.max(3, 9)</code>. Modules: <code>std.math</code>, <code>std.string</code>, <code>std.list</code>, <code>std.map</code>, <code>std.file</code>, <code>std.json</code>, <code>std.time</code>, <code>std.random</code>, <code>std.test</code>, <code>std.sys</code>, <code>std.net</code>, <code>std.thread</code>. Seeded random is deterministic. <code>sys.platform()</code> / <code>sys.arch()</code> reflect the build target — shown here for Linux x86_64.</p>
 <div class="code-block"><div class="code-header"><span class="code-title">stdlib.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">import std.math
 import std.random
 import std.sys
@@ -232,7 +232,49 @@ fn test_add():
 fn main():
     println(add(2, 3))</code></pre></div>
 <div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">ok test_add
-1 test(s) passed</code></pre></div></section><section class="doc-section" id="targets"><h2>13. Build targets</h2>
+1 test(s) passed</code></pre></div></section><section class="doc-section" id="packages"><h2>13. Packages</h2>
+<p>A project is a folder with a <code>bone.toml</code>. Dependencies are path or git only — <strong>no central registry yet</strong>, and a version-only dependency is an honest error. <code>bone build</code>/<code>run</code>/<code>check</code>/<code>test</code> resolve dependencies, write a deterministic <code>bone.lock</code> (exact revisions + checksums), and cache git dependencies in <code>~/.cache/bone</code>. Import a dependency module as <code>import depname.module</code>.</p>
+<div class="code-block install-cmd"><div class="code-header"><span class="code-title">Terminal</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text"><span class="prompt">$ </span>bone new myproj
+$ cd myproj
+$ bone add mylib --path ../mylib
+$ bone add other --git https://example.com/other.git --tag v0.1.0
+$ bone run main.bone</code></pre></div>
+<div class="code-block"><div class="code-header"><span class="code-title">bone.toml</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">[package]
+name = "myproj"
+version = "0.1.0"
+edition = "2027"
+
+[dependencies]
+mylib = { path = "../mylib" }
+other = { git = "https://example.com/other.git", tag = "v0.1.0" }</code></pre></div>
+<div class="code-block"><div class="code-header"><span class="code-title">main.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">import mylib.greeter
+
+fn main():
+    println(greeter.greet("Elon"))</code></pre></div></section><section class="doc-section" id="networking"><h2>14. Networking</h2>
+<p><code>std.net</code> gives TCP, UDP, IPv4 DNS, and plain HTTP. Fallible calls return <code>Result&lt;_, String&gt;</code>; <code>tcp_read</code> returning an empty string means EOF; a non-2xx HTTP status is <code>Err</code>. <strong>Plain HTTP only — no TLS/https yet.</strong> Port <code>0</code> asks the OS for an ephemeral port.</p>
+<div class="code-block"><div class="code-header"><span class="code-title">net.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">import std.net
+
+fn main():
+    let listener = net.tcp_listen(0).unwrap()
+    println("listening on {net.listener_port(listener)}")
+    net.listener_close(listener)
+    println(net.resolve("localhost").unwrap())</code></pre></div>
+<div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">listening on &lt;ephemeral port&gt;
+127.0.0.1</code></pre></div>
+<p>Full request/response pair: <a href="/examples#http_server-bone">http_server.bone</a> + <a href="/examples#http_client-bone">http_client.bone</a>. UDP (<code>udp_bind</code>/<code>udp_send</code>/<code>udp_recv</code>) and <code>http_post</code> are in the <a href="/docs#stdlib">reference</a>.</p></section><section class="doc-section" id="threads"><h2>15. Threads</h2>
+<p><code>std.thread</code> runs real OS threads. Share data through typed channels, mutexes, or atomics — mutating a shared <code>Vec</code>/<code>Map</code>/<code>String</code> from two threads is a data race, and there is no borrow checker yet to stop you. No async. <code>recv</code> blocks; <code>try_recv</code> does not.</p>
+<div class="code-block"><div class="code-header"><span class="code-title">threads.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">import std.thread
+
+fn main():
+    let ch = thread.channel()
+    let worker = || thread.send(ch, 42)
+    let handle = thread.spawn(worker)
+    println(thread.recv(ch))
+    thread.join(handle)
+    let counter = thread.atomic_new(0)
+    println(thread.atomic_add(counter, 1))</code></pre></div>
+<div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">42
+1</code></pre></div></section><section class="doc-section" id="targets"><h2>16. Build targets</h2>
 <p>One command cross-compiles a standalone native executable. No VM, no runtime to install next to it.</p>
 <div class="code-block install-cmd"><div class="code-header"><span class="code-title">Terminal</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text"><span class="prompt">$ </span>bone build main.bone --target linux
 $ bone build main.bone --target windows
@@ -248,10 +290,10 @@ $ bone audit main.bone</code></pre></div>
 <tr><td><code>--target arm64</code> (Linux ARM64)</td><td>ELF, static PIE, stripped</td><td><strong>Locally under QEMU only</strong></td><td><strong>Not verified</strong> on real ARM64 hardware</td><td>Not run</td></tr>
 </tbody></table></div>
 <p class="text-muted">Linux x86_64 is the only natively verified target. Wine is a compatibility layer, not Windows; QEMU is an emulator, not ARM64 hardware. GitHub CI is not operational yet: the workflow is implemented locally only, not committed to GitHub, and has never been executed there. The compiler itself is only verified on Linux x86_64.</p>
-<p>That’s the tour. Next: <a href="/examples">real examples from the repo</a> and <a href="/docs">the reference</a>. Every snippet on this page was compiled and run with Bone v0.1.0-alpha; outputs are exact captures.</p></section>
+<p>That’s the tour. Next: <a href="/examples">real examples from the repo</a> and <a href="/docs">the reference</a>. Every snippet on this page was compiled and run with Bone v0.2.0-alpha; outputs are exact captures.</p></section>
 </div></div></section></main><footer class="site-footer"><div class="footer-inner">
 <div><p class="footer-brand"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone</p>
-<p class="footer-note">A statically typed language that compiles straight to native machine code. Currently v0.1.0 alpha — experimental, not production-ready.</p></div>
+<p class="footer-note">A statically typed language that compiles straight to native machine code. Currently v0.2.0 alpha — experimental, not production-ready.</p></div>
 <nav aria-label="Footer"><ul class="footer-links"><li><a href="/">Home</a></li><li><a href="/download">Download</a></li><li><a href="/learn">Learn</a></li><li><a href="/docs">Docs</a></li><li><a href="/examples">Examples</a></li><li><a href="https://github.com/nardjay/bone-language">GitHub</a></li></ul></nav></div>
 <div class="container"><p class="footer-legal">Bone is an independent open-source project. MIT, as declared in Cargo.toml. Note: an older “Bone Lisp” exists, so publishing or selling as just “Bone” may conflict; personal use is fine.</p></div></footer>
-<script src="/assets/app.js?v=4" defer></script></body></html>
+<script src="/assets/app.js?v=5" defer></script></body></html>

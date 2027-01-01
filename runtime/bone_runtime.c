@@ -33,7 +33,15 @@
  *     `svc 0`). No libc, no dynamic loader requirement (static link).
  *   - Windows: kernel32 only, declared by hand below (no windows.h).
  *
- * The runtime is single-threaded in v0.1.0-alpha: no locks anywhere.
+ * Threading (std.thread): real OS threads (Linux clone+futex,
+ * Windows CreateThread). The allocator, printing, stdin and the RNG
+ * are internally locked; channels/mutexes/atomics are the safe
+ * sharing paths. Mutating a shared Vec/Map/String from two threads
+ * is a data race (no borrow checker yet) and is undefined.
+ * Networking (std.net): IPv4 TCP/UDP + plain HTTP (no TLS). Linux
+ * uses socket syscalls and a minimal built-in DNS resolver; Windows
+ * loads ws2_32 dynamically at first use (see the dynamic-resolution
+ * section: the import library only contains kernel32 basics).
  */
 
 #include <stdint.h>
@@ -236,6 +244,52 @@ int64_t  bone_rt_math_log(int64_t bits);
 
 int64_t  bone_rt_getenv(int64_t name, int64_t found_ptr);
 
+/* Call-depth guard: per-thread counter (see codegen depth_enter). */
+int64_t  bone_rt_depth_enter(void);
+int64_t  bone_rt_depth_exit(void);
+
+/* std.net. Result ABI: return 0 ok / 1 err; *out_ptr receives the Ok
+ * payload on success and an error String on failure. Handles are
+ * opaque heap pointers (TcpStream/TcpListener/UdpSocket). */
+int64_t  bone_rt_net_tcp_connect(int64_t host, int64_t port, int64_t out_ptr);
+int64_t  bone_rt_net_tcp_listen(int64_t port, int64_t out_ptr);
+int64_t  bone_rt_net_listener_port(int64_t listener);
+int64_t  bone_rt_net_tcp_accept(int64_t listener, int64_t out_ptr);
+int64_t  bone_rt_net_tcp_read(int64_t stream, int64_t max, int64_t out_ptr);
+int64_t  bone_rt_net_tcp_write(int64_t stream, int64_t data, int64_t out_ptr);
+int64_t  bone_rt_net_tcp_close(int64_t stream);
+int64_t  bone_rt_net_listener_close(int64_t listener);
+int64_t  bone_rt_net_tcp_set_timeout(int64_t stream, int64_t ms, int64_t out_ptr);
+int64_t  bone_rt_net_udp_bind(int64_t port, int64_t out_ptr);
+int64_t  bone_rt_net_udp_port(int64_t socket);
+int64_t  bone_rt_net_udp_send(int64_t socket, int64_t host, int64_t port,
+                              int64_t data, int64_t out_ptr);
+int64_t  bone_rt_net_udp_recv(int64_t socket, int64_t max, int64_t out_ptr);
+int64_t  bone_rt_net_udp_close(int64_t socket);
+int64_t  bone_rt_net_resolve(int64_t host, int64_t out_ptr);
+int64_t  bone_rt_net_http_get(int64_t url, int64_t out_ptr);
+int64_t  bone_rt_net_http_post(int64_t url, int64_t body,
+                               int64_t content_type, int64_t out_ptr);
+
+/* std.thread. Handles are opaque heap pointers. A closure value is
+ * { fn_ptr, captures... }; spawn calls fn_ptr(closure). */
+int64_t  bone_rt_thread_spawn(int64_t closure);
+int64_t  bone_rt_thread_join(int64_t thread);
+int64_t  bone_rt_thread_yield(void);
+int64_t  bone_rt_channel_new(void);
+int64_t  bone_rt_channel_send(int64_t channel, int64_t value);
+int64_t  bone_rt_channel_recv(int64_t channel);
+int64_t  bone_rt_channel_try_recv(int64_t channel, int64_t found_ptr);
+int64_t  bone_rt_channel_close(int64_t channel);
+int64_t  bone_rt_mutex_new(void);
+int64_t  bone_rt_mutex_lock(int64_t mutex);
+int64_t  bone_rt_mutex_unlock(int64_t mutex);
+int64_t  bone_rt_atomic_new(int64_t value);
+int64_t  bone_rt_atomic_load(int64_t atomic);
+int64_t  bone_rt_atomic_store(int64_t atomic, int64_t value);
+int64_t  bone_rt_atomic_add(int64_t atomic, int64_t delta);
+int64_t  bone_rt_atomic_cas(int64_t atomic, int64_t expected, int64_t value);
+
 /* Standard memory functions, provided under their exact names so that
  * compiler-generated calls (struct copies, zeroing, etc.) resolve
  * without libc. */
@@ -348,6 +402,24 @@ static rt_handle rt_handle_for(int which) { /* 0 in, 1 out, 2 err */
 #  define SYS_unlink        87
 #  define SYS_clock_gettime 228
 #  define SYS_getrandom     318
+#  define SYS_poll          7
+#  define SYS_fcntl         72
+#  define SYS_clone         56
+#  define SYS_futex         202
+#  define SYS_sched_yield   24
+#  define SYS_exit_group    231
+#  define SYS_gettid        186
+#  define SYS_socket        41
+#  define SYS_connect       42
+#  define SYS_accept        43
+#  define SYS_sendto        44
+#  define SYS_recvfrom      45
+#  define SYS_shutdown      48
+#  define SYS_bind          49
+#  define SYS_listen        50
+#  define SYS_getsockname   51
+#  define SYS_setsockopt    54
+#  define SYS_getsockopt    55
 #elif defined(__aarch64__)
 #  define SYS_read          63
 #  define SYS_write         64
@@ -361,6 +433,24 @@ static rt_handle rt_handle_for(int which) { /* 0 in, 1 out, 2 err */
 #  define SYS_unlinkat      35
 #  define SYS_clock_gettime 113
 #  define SYS_getrandom     278
+#  define SYS_ppoll         73
+#  define SYS_fcntl         25
+#  define SYS_clone         220
+#  define SYS_futex         98
+#  define SYS_sched_yield   124
+#  define SYS_exit_group    94
+#  define SYS_gettid        178
+#  define SYS_socket        198
+#  define SYS_bind          200
+#  define SYS_listen        201
+#  define SYS_accept        202
+#  define SYS_connect       203
+#  define SYS_getsockname   204
+#  define SYS_sendto        206
+#  define SYS_recvfrom      207
+#  define SYS_setsockopt    208
+#  define SYS_getsockopt    209
+#  define SYS_shutdown      210
 #endif
 
 #define RT_AT_FDCWD (-100)
@@ -458,7 +548,9 @@ static int64_t rt_os_read_stdin(void *buf, int64_t len) {
 
 BONE_NORETURN static void rt_os_exit(int64_t code) {
 #if defined(BONE_LINUX)
-    rt_syscall1(SYS_exit, code);
+    /* exit_group, not exit: a panic/exit in any thread stops the
+     * whole process, it does not leave sibling threads running. */
+    rt_syscall1(SYS_exit_group, code);
     __builtin_unreachable();
 #else
     ExitProcess((rt_dword)code);
@@ -496,6 +588,222 @@ static void rt_os_free_chunk(void *base, int64_t size) {
 #endif
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Locks, thread identity, call-depth guard                            */
+/* ------------------------------------------------------------------ */
+/*
+ * One small lock type backs every internal lock (allocator, print,
+ * stdin, RNG) and the user Mutex. Linux: a futex mutex with the
+ * classic 0/1/2 states (unlocked / locked / locked-with-waiters).
+ * Windows: an atomic spinlock with Sleep backoff -- Sleep is already
+ * in the kernel32 import list, so internal locks never depend on
+ * the dynamic API resolution below (only std.thread/std.net do).
+ * Locks are NOT recursive; internal callers are structured so no
+ * path re-enters a lock it already holds.
+ */
+
+typedef struct RtLock {
+    volatile int32_t state;
+} RtLock;
+
+static RtLock g_alloc_lock;
+static RtLock g_print_lock;
+static RtLock g_stdin_lock;
+static RtLock g_rng_lock;
+
+static int rt_lock_try(RtLock *lock) {
+    int32_t expected = 0;
+    return __atomic_compare_exchange_n(&lock->state, &expected, 1, 0,
+                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+#if defined(BONE_LINUX)
+static void rt_futex_wait(volatile int32_t *addr, int32_t value) {
+    /* FUTEX_WAIT = 0. Spurious wakeups and EAGAIN are fine: callers
+     * always re-check their condition in a loop. */
+    rt_syscall6(SYS_futex, (int64_t)(intptr_t)addr, 0, value, 0, 0, 0);
+}
+static void rt_futex_wake(volatile int32_t *addr, int64_t count) {
+    /* FUTEX_WAKE = 1. */
+    rt_syscall6(SYS_futex, (int64_t)(intptr_t)addr, 1, count, 0, 0, 0);
+}
+#endif
+
+static void rt_lock(RtLock *lock) {
+#if defined(BONE_LINUX)
+    int32_t c = 0;
+    if (__atomic_compare_exchange_n(&lock->state, &c, 1, 0,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return;
+    for (;;) {
+        /* Mark "waiters present" (2) unless already marked, then
+         * sleep while the state is still 2. */
+        if (__atomic_exchange_n(&lock->state, 2, __ATOMIC_ACQUIRE) == 0)
+            return; /* was unlocked: we hold it, state stays 2 */
+        rt_futex_wait(&lock->state, 2);
+    }
+#else
+    int spins = 0;
+    while (!rt_lock_try(lock)) {
+        spins++;
+        if (spins < 64) {
+            /* brief spin: the holder is usually about to release */
+        } else if (spins < 128) {
+            Sleep(0); /* yield the rest of the timeslice */
+        } else {
+            Sleep(1);
+        }
+    }
+#endif
+}
+
+static void rt_unlock(RtLock *lock) {
+#if defined(BONE_LINUX)
+    if (__atomic_exchange_n(&lock->state, 0, __ATOMIC_RELEASE) == 2)
+        rt_futex_wake(&lock->state, 1);
+#else
+    __atomic_store_n(&lock->state, 0, __ATOMIC_RELEASE);
+#endif
+}
+
+/* Identity of the calling thread for owner/self checks: the kernel
+ * tid on Linux, the TEB pointer on Windows. Never 0. */
+static int64_t rt_current_thread_key(void) {
+#if defined(BONE_LINUX)
+    return rt_syscall1(SYS_gettid, 0);
+#else
+    int64_t teb;
+    __asm__ volatile("mov %%gs:0x30, %0" : "=r"(teb));
+    return teb;
+#endif
+}
+
+/*
+ * Call-depth guard, per thread.
+ *
+ * Codegen calls bone_rt_depth_enter/exit around every counted
+ * function/closure. Before the first spawn only the main thread
+ * exists, so a plain counter is used (zero synchronisation cost for
+ * single-threaded programs). Spawning registers the new thread in
+ * the table below and seeds the main slot from the plain counter;
+ * from then on each thread has its own slot, found by stack range
+ * (Linux: the spawn stack is a known mmap range) or TEB pointer
+ * (Windows). Slots are reused after join. At most
+ * RT_MAX_THREADS-1 spawned threads may be alive at once; spawning
+ * beyond that panics like an allocation failure.
+ */
+#define RT_MAX_THREADS 512
+
+typedef struct RtDepthSlot {
+    volatile int64_t lo;    /* Linux stack range [lo, hi) */
+    volatile int64_t hi;
+    volatile int64_t key;   /* Windows TEB pointer        */
+    volatile int64_t depth;
+    volatile int32_t state; /* 0 empty, 1 active, 2 free  */
+} RtDepthSlot;
+
+static RtDepthSlot   g_depth_slots[RT_MAX_THREADS]; /* slot 0 = main */
+static volatile int32_t g_depth_slots_used = 1; /* high-water mark */
+static volatile int32_t g_threads_started;
+static int64_t       g_depth_plain; /* main depth before any spawn */
+static RtLock        g_thread_reg_lock;
+
+static RtDepthSlot *rt_depth_slot_for_current(void) {
+#if defined(BONE_LINUX)
+    char marker;
+    int64_t sp = (int64_t)(intptr_t)&marker;
+    int used = __atomic_load_n(&g_depth_slots_used, __ATOMIC_ACQUIRE);
+    for (int i = 1; i < used; i++) {
+        RtDepthSlot *s = &g_depth_slots[i];
+        if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == 1 &&
+            sp >= s->lo && sp < s->hi)
+            return s;
+    }
+#else
+    int64_t teb = rt_current_thread_key();
+    int used = __atomic_load_n(&g_depth_slots_used, __ATOMIC_ACQUIRE);
+    for (int i = 1; i < used; i++) {
+        RtDepthSlot *s = &g_depth_slots[i];
+        if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == 1 &&
+            s->key == teb)
+            return s;
+    }
+#endif
+    return &g_depth_slots[0];
+}
+
+int64_t bone_rt_depth_enter(void) {
+    if (!__atomic_load_n(&g_threads_started, __ATOMIC_ACQUIRE))
+        return ++g_depth_plain;
+    RtDepthSlot *s = rt_depth_slot_for_current();
+    return __atomic_add_fetch(&s->depth, 1, __ATOMIC_RELAXED);
+}
+
+int64_t bone_rt_depth_exit(void) {
+    if (!__atomic_load_n(&g_threads_started, __ATOMIC_ACQUIRE)) {
+        g_depth_plain--;
+        return 0;
+    }
+    RtDepthSlot *s = rt_depth_slot_for_current();
+    __atomic_sub_fetch(&s->depth, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+/* Register a spawned thread before it runs user code. Returns the
+ * slot index, or -1 when the table is full. On Linux lo/hi is the
+ * thread stack range; on Windows the trampoline fills in key (TEB)
+ * via rt_thread_register_key before calling the closure. */
+static int rt_thread_register(int64_t lo, int64_t hi) {
+    rt_lock(&g_thread_reg_lock);
+    if (!g_threads_started) {
+        /* Seed the main slot so frames entered before the spawn
+         * (counted in g_depth_plain) exit against the same total. */
+        g_depth_slots[0].depth = g_depth_plain;
+        g_depth_slots[0].state = 1;
+        __atomic_store_n(&g_threads_started, 1, __ATOMIC_RELEASE);
+    }
+    int idx = -1;
+    for (int i = 1; i < RT_MAX_THREADS; i++) {
+        if (g_depth_slots[i].state != 1) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx >= 0) {
+        g_depth_slots[idx].lo = lo;
+        g_depth_slots[idx].hi = hi;
+        g_depth_slots[idx].key = 0;
+        g_depth_slots[idx].depth = 0;
+        __atomic_store_n(&g_depth_slots[idx].state, 1, __ATOMIC_RELEASE);
+        if (idx + 1 > g_depth_slots_used)
+            __atomic_store_n(&g_depth_slots_used, idx + 1,
+                             __ATOMIC_RELEASE);
+    }
+    rt_unlock(&g_thread_reg_lock);
+    return idx;
+}
+
+#if defined(BONE_WINDOWS)
+static void rt_thread_register_key(int idx, int64_t key) {
+    if (idx > 0 && idx < RT_MAX_THREADS)
+        __atomic_store_n(&g_depth_slots[idx].key, key, __ATOMIC_RELEASE);
+}
+#endif
+
+/* After join: the thread is finished, its depth must be back to 0
+ * (a panic would have exited the whole process). */
+static void rt_thread_unregister(int idx) {
+    if (idx <= 0 || idx >= RT_MAX_THREADS) return;
+    rt_lock(&g_thread_reg_lock);
+    g_depth_slots[idx].depth = 0;
+    g_depth_slots[idx].lo = 0;
+    g_depth_slots[idx].hi = 0;
+    g_depth_slots[idx].key = 0;
+    __atomic_store_n(&g_depth_slots[idx].state, 2, __ATOMIC_RELEASE);
+    rt_unlock(&g_thread_reg_lock);
+}
+
 /* ------------------------------------------------------------------ */
 /* Panic                                                               */
 /* ------------------------------------------------------------------ */
@@ -517,6 +825,10 @@ static void rt_write_i64_stderr(int64_t v) {
 }
 
 BONE_NORETURN void bone_rt_panic_cstr(const char *msg) {
+    /* Best effort: keep the message whole against concurrent prints.
+     * Try-lock only -- the panicking thread may itself hold the lock
+     * (or another thread may be mid-print and never release). */
+    (void)rt_lock_try(&g_print_lock);
     rt_write_cstr(2, "panic: ");
     rt_write_cstr(2, msg ? msg : "(null)");
     rt_write_cstr(2, "\n");
@@ -524,6 +836,7 @@ BONE_NORETURN void bone_rt_panic_cstr(const char *msg) {
 }
 
 BONE_NORETURN void bone_rt_panic(int64_t msg, int64_t file, int64_t line) {
+    (void)rt_lock_try(&g_print_lock);
     BoneString *m = (BoneString *)(intptr_t)msg;
     BoneString *f = (BoneString *)(intptr_t)file;
     rt_write_cstr(2, "panic: ");
@@ -539,6 +852,7 @@ BONE_NORETURN void bone_rt_panic(int64_t msg, int64_t file, int64_t line) {
 }
 
 BONE_NORETURN static void rt_panic_index(int64_t idx, int64_t len) {
+    (void)rt_lock_try(&g_print_lock);
     rt_write_cstr(2, "panic: index out of bounds: index ");
     rt_write_i64_stderr(idx);
     rt_write_cstr(2, ", length ");
@@ -608,7 +922,7 @@ static void    *g_free_list; /* block headers, aux = next */
 
 static int64_t rt_align16(int64_t n) { return (n + 15) & ~(int64_t)15; }
 
-int64_t bone_rt_alloc(int64_t size) {
+static int64_t rt_alloc_inner(int64_t size) {
     if (size < 0) bone_rt_panic_cstr("allocation size is negative");
     if (size > (int64_t)1 << 62) bone_rt_panic_cstr("allocation too large");
     int64_t need = rt_align16(size + RT_HDR_SIZE);
@@ -688,7 +1002,7 @@ int64_t bone_rt_alloc(int64_t size) {
     return (int64_t)(intptr_t)payload;
 }
 
-int64_t bone_rt_free(int64_t ptr) {
+static int64_t rt_free_inner(int64_t ptr) {
     if (!ptr) return 0;
     int64_t *hdr = (int64_t *)(intptr_t)(ptr - RT_HDR_SIZE);
     if (hdr[0] & RT_LARGE_FLAG) {
@@ -702,6 +1016,24 @@ int64_t bone_rt_free(int64_t ptr) {
     hdr[1] = (int64_t)(intptr_t)g_free_list;
     g_free_list = hdr;
     return 0;
+}
+
+/* The allocator is thread-safe: one lock around the arena/free
+ * list. Large-block OS mapping also happens under the lock; that
+ * serialises big allocations but keeps the bookkeeping simple and
+ * correct (documented trade-off). */
+int64_t bone_rt_alloc(int64_t size) {
+    rt_lock(&g_alloc_lock);
+    int64_t out = rt_alloc_inner(size);
+    rt_unlock(&g_alloc_lock);
+    return out;
+}
+int64_t bone_rt_free(int64_t ptr) {
+    if (!ptr) return 0;
+    rt_lock(&g_alloc_lock);
+    int64_t out = rt_free_inner(ptr);
+    rt_unlock(&g_alloc_lock);
+    return out;
 }
 
 /* Allocate `count` int64 slots, zeroed. */
@@ -2096,19 +2428,28 @@ int64_t bone_rt_float_to_string(int64_t bits) {
  * Input goes through one shared buffer so read_line and
  * read_all_stdin compose correctly. */
 
+/* Printing is locked so one print/println/eprintln call is never
+ * interleaved byte-wise with another thread's output. */
 int64_t bone_rt_print_str(int64_t s) {
     BoneString *str = rt_as_str(s);
+    rt_lock(&g_print_lock);
     if (str) rt_write_all(1, str->data, str->len);
+    rt_unlock(&g_print_lock);
     return 0;
 }
 int64_t bone_rt_println_str(int64_t s) {
-    bone_rt_print_str(s);
+    BoneString *str = rt_as_str(s);
+    rt_lock(&g_print_lock);
+    if (str) rt_write_all(1, str->data, str->len);
     rt_write_all(1, "\n", 1);
+    rt_unlock(&g_print_lock);
     return 0;
 }
 int64_t bone_rt_eprint_str(int64_t s) {
     BoneString *str = rt_as_str(s);
+    rt_lock(&g_print_lock);
     if (str) rt_write_all(2, str->data, str->len);
+    rt_unlock(&g_print_lock);
     return 0;
 }
 
@@ -2137,7 +2478,7 @@ static int rt_stdin_getc(void) {
  * stripped). A final line with no newline is returned as-is.
  * At EOF with nothing read, returns "" — callers cannot distinguish
  * EOF from an empty line through this function alone (documented). */
-int64_t bone_rt_read_line(void) {
+static int64_t rt_read_line_inner(void) {
     RtStrBuf sb = {0, 0, 0};
     int c;
     while ((c = rt_stdin_getc()) >= 0) {
@@ -2149,7 +2490,7 @@ int64_t bone_rt_read_line(void) {
 }
 
 /* Everything left on stdin, including anything already buffered. */
-int64_t bone_rt_read_all_stdin(void) {
+static int64_t rt_read_all_stdin_inner(void) {
     RtStrBuf sb = {0, 0, 0};
     if (g_stdin_pos < g_stdin_len) {
         rt_sb_putn(&sb, g_stdin_buf + g_stdin_pos,
@@ -2166,6 +2507,21 @@ int64_t bone_rt_read_all_stdin(void) {
         sb.len += n;
     }
     return rt_sb_finish(&sb);
+}
+
+/* One shared stdin buffer: a whole line (or read-all) is atomic
+ * against other threads reading stdin. */
+int64_t bone_rt_read_line(void) {
+    rt_lock(&g_stdin_lock);
+    int64_t out = rt_read_line_inner();
+    rt_unlock(&g_stdin_lock);
+    return out;
+}
+int64_t bone_rt_read_all_stdin(void) {
+    rt_lock(&g_stdin_lock);
+    int64_t out = rt_read_all_stdin_inner();
+    rt_unlock(&g_stdin_lock);
+    return out;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2352,6 +2708,2554 @@ int64_t bone_rt_file_delete(int64_t path) {
 #else
     return DeleteFileA(cpath) ? 0 : 1;
 #endif
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Windows dynamic API resolution                                      */
+/* ------------------------------------------------------------------ */
+/*
+ * The Windows link only provides a small kernel32 import library
+ * (file/console/memory basics; see the linker setup in the
+ * compiler). std.thread and std.net need more: CreateThread,
+ * semaphores, and all of ws2_32. Rather than grow the import list,
+ * the runtime resolves those APIs at first use:
+ *
+ *   1. Walk the PEB loader list to find kernel32.dll's base.
+ *   2. Parse its PE export table for LoadLibraryA/GetProcAddress,
+ *      following forwarded exports (e.g. into kernelbase.dll, found
+ *      in the same loader list) by hand.
+ *   3. Use GetProcAddress for the remaining kernel32 functions and
+ *      LoadLibraryA("ws2_32.dll") + GetProcAddress for Winsock.
+ *
+ * Internal locks/allocator/printing never touch this: only
+ * thread.spawn/join/yield, channels (semaphore), and net calls do.
+ * Failure is reported as an Err (net) or a panic with the reason
+ * (thread), never a crash through a null pointer.
+ */
+#if defined(BONE_WINDOWS)
+
+typedef void *(*RtLoadLibraryA)(const char *name);
+typedef void *(*RtGetProcAddress)(void *module, const char *name);
+typedef rt_handle (__stdcall *RtCreateThread)(void *security, size_t stack_size,
+                                              void *start, void *param,
+                                              rt_dword flags, rt_dword *tid);
+typedef rt_dword (__stdcall *RtWaitForSingleObject)(rt_handle h, rt_dword ms);
+typedef rt_handle (__stdcall *RtCreateSemaphoreA)(void *security, int32_t initial,
+                                                  int32_t max, const char *name);
+typedef rt_bool (__stdcall *RtReleaseSemaphore)(rt_handle h, int32_t count,
+                                                int32_t *previous);
+typedef rt_bool (__stdcall *RtSwitchToThread)(void);
+
+static RtLoadLibraryA      p_LoadLibraryA;
+static RtGetProcAddress    p_GetProcAddress;
+static RtCreateThread      p_CreateThread;
+static RtWaitForSingleObject p_WaitForSingleObject;
+static RtCreateSemaphoreA  p_CreateSemaphoreA;
+static RtReleaseSemaphore  p_ReleaseSemaphore;
+static RtSwitchToThread    p_SwitchToThread;
+
+static volatile int32_t g_win_state; /* 0 new, 1 resolving, 2 ready, 3 failed */
+static const char      *g_win_err;
+
+static int rt_ascii_ieq(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a, cb = *b;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+/* Find a loaded module by base name (e.g. "kernel32.dll") in the PEB
+ * loader list. Returns its base address or NULL. */
+static void *rt_find_module(const char *want) {
+    int64_t peb;
+    __asm__ volatile("mov %%gs:0x60, %0" : "=r"(peb));
+    if (!peb) return 0;
+    /* PEB.Ldr at +0x18; LDR.InMemoryOrderModuleList at +0x20. */
+    char *ldr = *(char **)(intptr_t)(peb + 0x18);
+    if (!ldr) return 0;
+    char *head = ldr + 0x20;
+    char *link = *(char **)head;
+    for (int guard = 0; link && link != head && guard < 1024; guard++) {
+        /* link is InMemoryOrderLinks; the entry starts 0x10 earlier.
+         * DllBase at entry+0x30, BaseDllName (UNICODE_STRING) at
+         * entry+0x58: u16 length in bytes, buffer at +0x60. */
+        char *entry = link - 0x10;
+        void *base = *(void **)(entry + 0x30);
+        uint16_t name_len = *(uint16_t *)(entry + 0x58);
+        uint16_t *name_buf = *(uint16_t **)(entry + 0x60);
+        if (base && name_buf && name_len > 0) {
+            char name[128];
+            int64_t n = name_len / 2;
+            if (n > 120) n = 120;
+            for (int64_t i = 0; i < n; i++)
+                name[i] = name_buf[i] < 128 ? (char)name_buf[i] : '?';
+            name[n] = '\0';
+            if (rt_ascii_ieq(name, want)) return base;
+        }
+        link = *(char **)link;
+    }
+    return 0;
+}
+
+/* Resolve one export by name from a module base, following forwarded
+ * exports ("KERNELBASE.CreateThread") through the loader list (or
+ * LoadLibraryA once that itself is resolved). */
+static void *rt_export(void *base, const char *name, int depth) {
+    if (!base || depth > 4) return 0;
+    char *b = (char *)base;
+    if (b[0] != 'M' || b[1] != 'Z') return 0;
+    int32_t lfanew = *(int32_t *)(b + 0x3c);
+    char *nt = b + lfanew;
+    if (nt[0] != 'P' || nt[1] != 'E' || nt[2] != 0 || nt[3] != 0) return 0;
+    /* Optional header (PE32+) starts at nt+24; DataDirectory at +112;
+     * entry 0 is the export directory { RVA, size }. */
+    uint32_t export_rva = *(uint32_t *)(nt + 24 + 112);
+    uint32_t export_size = *(uint32_t *)(nt + 24 + 116);
+    if (!export_rva) return 0;
+    char *dir = b + export_rva;
+    uint32_t n_names = *(uint32_t *)(dir + 24);
+    uint32_t *functions = (uint32_t *)(intptr_t)(b + *(uint32_t *)(dir + 28));
+    uint32_t *names = (uint32_t *)(intptr_t)(b + *(uint32_t *)(dir + 32));
+    uint16_t *ordinals = (uint16_t *)(intptr_t)(b + *(uint32_t *)(dir + 36));
+    for (uint32_t i = 0; i < n_names; i++) {
+        const char *candidate = b + names[i];
+        int64_t j = 0;
+        while (candidate[j] && name[j] && candidate[j] == name[j]) j++;
+        if (candidate[j] != '\0' || name[j] != '\0') continue;
+        uint32_t rva = functions[ordinals[i]];
+        if (rva >= export_rva && rva < export_rva + export_size) {
+            /* Forwarded export: "MODULE.Function" (or "MODULE.#n",
+             * which we do not support). */
+            const char *fwd = b + rva;
+            char module[128];
+            int64_t k = 0;
+            while (fwd[k] && fwd[k] != '.' && k < 110) {
+                module[k] = fwd[k];
+                k++;
+            }
+            if (fwd[k] != '.' || fwd[k + 1] == '#' || fwd[k + 1] == '\0')
+                return 0;
+            const char *target = fwd + k + 1;
+            /* Append .dll if the forwarder module has no extension. */
+            int has_dot = 0;
+            for (int64_t m = 0; m < k; m++)
+                if (module[m] == '.') has_dot = 1;
+            if (!has_dot) {
+                module[k++] = '.';
+                module[k++] = 'd';
+                module[k++] = 'l';
+                module[k++] = 'l';
+            }
+            module[k] = '\0';
+            void *mod_base = rt_find_module(module);
+            if (!mod_base && p_LoadLibraryA)
+                mod_base = p_LoadLibraryA(module);
+            if (!mod_base) return 0;
+            if (p_GetProcAddress)
+                return p_GetProcAddress(mod_base, target);
+            return rt_export(mod_base, target, depth + 1);
+        }
+        return b + rva;
+    }
+    return 0;
+}
+
+/* Resolve the kernel32 thread/semaphore APIs. Returns 0 on success
+ * or a static error message. Safe to call from any thread. */
+static const char *rt_win_ensure(void) {
+    int32_t state = __atomic_load_n(&g_win_state, __ATOMIC_ACQUIRE);
+    if (state == 2) return 0;
+    if (state == 3) return g_win_err;
+    int32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&g_win_state, &expected, 1, 0,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        while ((state = __atomic_load_n(&g_win_state, __ATOMIC_ACQUIRE)) == 1)
+            Sleep(1);
+        return state == 2 ? 0 : g_win_err;
+    }
+    const char *err = 0;
+    void *kernel32 = rt_find_module("kernel32.dll");
+    if (!kernel32) {
+        err = "kernel32.dll not found in the loader list";
+    } else {
+        p_LoadLibraryA = (RtLoadLibraryA)rt_export(kernel32, "LoadLibraryA", 0);
+        p_GetProcAddress =
+            (RtGetProcAddress)rt_export(kernel32, "GetProcAddress", 0);
+        if (!p_LoadLibraryA || !p_GetProcAddress) {
+            err = "LoadLibraryA/GetProcAddress could not be resolved";
+        } else {
+            p_CreateThread =
+                (RtCreateThread)p_GetProcAddress(kernel32, "CreateThread");
+            p_WaitForSingleObject = (RtWaitForSingleObject)p_GetProcAddress(
+                kernel32, "WaitForSingleObject");
+            p_CreateSemaphoreA = (RtCreateSemaphoreA)p_GetProcAddress(
+                kernel32, "CreateSemaphoreA");
+            p_ReleaseSemaphore = (RtReleaseSemaphore)p_GetProcAddress(
+                kernel32, "ReleaseSemaphore");
+            p_SwitchToThread =
+                (RtSwitchToThread)p_GetProcAddress(kernel32, "SwitchToThread");
+            if (!p_CreateThread || !p_WaitForSingleObject ||
+                !p_CreateSemaphoreA || !p_ReleaseSemaphore)
+                err = "kernel32 thread APIs could not be resolved";
+        }
+    }
+    g_win_err = err;
+    __atomic_store_n(&g_win_state, err ? 3 : 2, __ATOMIC_RELEASE);
+    return err;
+}
+
+#endif /* BONE_WINDOWS */
+
+
+/* ------------------------------------------------------------------ */
+/* std.thread: spawn/join, channels, mutexes, atomics                  */
+/* ------------------------------------------------------------------ */
+/*
+ * Semantics (also in LANGUAGE.md):
+ * - spawn(f) runs the closure f (captures by value, as everywhere in
+ *   Bone) on a new OS thread and returns a Thread handle. join(t)
+ *   blocks until it finishes; joining twice is a no-op; a thread
+ *   joining itself panics. Threads that are never joined keep
+ *   running until the process exits (main returning, exit(), or a
+ *   panic in any thread exits the whole process).
+ * - A panic in any thread prints and exits the process with code
+ *   101, exactly like a panic on the main thread.
+ * - channel() is unbounded. send copies the value slot (pointers are
+ *   shared: sending a Vec shares the Vec). recv blocks; recv on a
+ *   closed, drained channel panics; try_recv returns None when the
+ *   channel is empty or closed-and-drained; send on a closed channel
+ *   panics; channel_close is idempotent and wakes all receivers.
+ * - Mutex is not recursive: locking twice from one thread panics
+ *   instead of deadlocking, as does unlocking a mutex the caller
+ *   does not hold.
+ * - Atomic is a sequentially-consistent Int cell.
+ * - Handles are never freed (join/close are idempotent); the small
+ *   handle allocation is kept until exit, like arena memory.
+ * - At most 511 spawned threads may be alive at once.
+ * - Sharing: channels/mutexes/atomics are safe. Mutating a shared
+ *   Vec/Map/String from two threads is a data race (undefined);
+ *   the allocator/printing/stdin/RNG are internally locked.
+ */
+
+#define RT_KIND_THREAD  0xB07E1001LL
+#define RT_KIND_CHANNEL 0xB07E1002LL
+#define RT_KIND_MUTEX   0xB07E1003LL
+#define RT_KIND_ATOMIC  0xB07E1004LL
+
+typedef struct RtThread {
+    int64_t kind;
+    int64_t closure;
+    volatile int32_t cleartid; /* Linux: kernel clears + futex-wakes */
+    int32_t joined;
+    int     depth_idx;
+    int64_t tid_key;           /* Linux tid; Windows: TEB pointer    */
+    void   *stack_base;        /* Linux spawn stack mapping          */
+    int64_t stack_size;
+    void   *win_handle;        /* Windows thread HANDLE              */
+} RtThread;
+
+static int64_t rt_thread_trampoline(int64_t thread_ptr) {
+    RtThread *t = (RtThread *)(intptr_t)thread_ptr;
+#if defined(BONE_WINDOWS)
+    t->tid_key = rt_current_thread_key();
+    rt_thread_register_key(t->depth_idx, t->tid_key);
+#endif
+    int64_t closure = t->closure;
+    int64_t fn_ptr = *(int64_t *)(intptr_t)closure;
+    typedef int64_t (*RtClosureFn)(int64_t env);
+    return ((RtClosureFn)(intptr_t)fn_ptr)(closure);
+}
+
+#if defined(BONE_LINUX)
+/* clone(2) child entry. The parent stores fn/arg at the top of the
+ * child stack; the child pops them and calls fn(arg), then exits
+ * just itself (SYS_exit, not exit_group). Returns the tid in the
+ * parent or a negative errno. See the syscall argument-order notes:
+ * x86_64 clone(flags, stack, parent_tid, child_tid, tls);
+ * aarch64 clone(flags, stack, parent_tid, tls, child_tid). */
+int64_t bone_rt_clone_thread(int64_t flags, int64_t stack, int64_t ctid,
+                             int64_t fn, int64_t arg);
+#if defined(__x86_64__)
+__asm__(
+    ".text\n"
+    ".globl bone_rt_clone_thread\n"
+    ".type bone_rt_clone_thread,@function\n"
+    "bone_rt_clone_thread:\n"
+    "    mov %rcx, -16(%rsi)\n"   /* fn  */
+    "    mov %r8, -8(%rsi)\n"     /* arg */
+    "    lea -16(%rsi), %rsi\n"  /* child stack */
+    "    mov %rdx, %r10\n"        /* child_tidptr */
+    "    xor %edx, %edx\n"        /* parent_tidptr = NULL */
+    "    xor %r8, %r8\n"          /* tls = NULL */
+    "    mov $56, %eax\n"         /* SYS_clone */
+    "    syscall\n"
+    "    test %rax, %rax\n"
+    "    jnz 1f\n"                /* parent */
+    "    pop %rax\n"              /* fn */
+    "    pop %rdi\n"              /* arg */
+    "    call *%rax\n"
+    "    mov $60, %eax\n"         /* SYS_exit (this thread only) */
+    "    xor %edi, %edi\n"
+    "    syscall\n"
+    "    hlt\n"
+    "1:\n"
+    "    ret\n"
+    ".size bone_rt_clone_thread, .-bone_rt_clone_thread\n"
+);
+#elif defined(__aarch64__)
+__asm__(
+    ".text\n"
+    ".globl bone_rt_clone_thread\n"
+    ".type bone_rt_clone_thread,%function\n"
+    "bone_rt_clone_thread:\n"
+    "    stp x3, x4, [x1, #-16]!\n" /* fn, arg; x1 = child stack */
+    "    mov x4, x2\n"              /* child_tidptr */
+    "    mov x2, #0\n"              /* parent_tidptr = NULL */
+    "    mov x3, #0\n"              /* tls = NULL */
+    "    mov x8, #220\n"            /* SYS_clone */
+    "    svc 0\n"
+    "    cbnz x0, 1f\n"             /* parent */
+    "    ldp x9, x0, [sp], #16\n"  /* fn, arg */
+    "    blr x9\n"
+    "    mov x8, #93\n"             /* SYS_exit (this thread only) */
+    "    mov x0, #0\n"
+    "    svc 0\n"
+    "    brk #0\n"
+    "1:\n"
+    "    ret\n"
+    ".size bone_rt_clone_thread, .-bone_rt_clone_thread\n"
+);
+#endif
+
+#define SYS_mprotect_x64 10
+#define SYS_mprotect_arm 226
+#endif /* BONE_LINUX */
+
+int64_t bone_rt_thread_spawn(int64_t closure) {
+    if (!closure || !*(int64_t *)(intptr_t)closure)
+        bone_rt_panic_cstr("thread.spawn needs a function");
+    RtThread *t = (RtThread *)(intptr_t)bone_rt_alloc(sizeof(RtThread));
+    t->kind = RT_KIND_THREAD;
+    t->closure = closure;
+    t->depth_idx = -1;
+#if defined(BONE_LINUX)
+    /* 8 MiB stack + one guard page at the bottom (PROT_NONE), so a
+     * native overflow faults instead of corrupting the heap; the
+     * depth guard normally panics long before that. */
+    int64_t stack_size = 8 * 1024 * 1024 + 4096;
+    int64_t base = rt_syscall6(SYS_mmap, 0, stack_size, 0 /* PROT_NONE */,
+                               0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+    if (base < 0 && base >= -4095)
+        bone_rt_panic_cstr("thread.spawn: cannot allocate thread stack");
+    int64_t mprotect_nr =
+#if defined(__x86_64__)
+        SYS_mprotect_x64;
+#else
+        SYS_mprotect_arm;
+#endif
+    if (rt_syscall3(mprotect_nr, base + 4096, stack_size - 4096,
+                    3 /* PROT_READ|PROT_WRITE */) != 0)
+        bone_rt_panic_cstr("thread.spawn: cannot allocate thread stack");
+    t->stack_base = (void *)(intptr_t)base;
+    t->stack_size = stack_size;
+    /* -1 until the kernel writes the tid (CLONE_CHILD_SETTID); it
+     * writes 0 on exit (CLONE_CHILD_CLEARTID). Starting at 0 would
+     * let a fast join() mistake 'not started yet' for 'finished'. */
+    t->cleartid = -1;
+    t->depth_idx = rt_thread_register(base + 4096, base + stack_size);
+    if (t->depth_idx < 0) {
+        rt_syscall3(SYS_munmap, base, stack_size, 0);
+        bone_rt_panic_cstr("thread.spawn: too many live threads (max 511)");
+    }
+    int64_t flags = 0x100 /* CLONE_VM */ | 0x200 /* CLONE_FS */ |
+                    0x400 /* CLONE_FILES */ | 0x800 /* CLONE_SIGHAND */ |
+                    0x10000 /* CLONE_THREAD */ | 0x40000 /* CLONE_SYSVSEM */ |
+                    0x01000000 /* CLONE_CHILD_SETTID */ |
+                    0x00200000 /* CLONE_CHILD_CLEARTID */;
+    int64_t tid = bone_rt_clone_thread(
+        flags, base + stack_size,
+        (int64_t)(intptr_t)&t->cleartid,
+        (int64_t)(intptr_t)&rt_thread_trampoline, (int64_t)(intptr_t)t);
+    if (tid < 0) {
+        rt_thread_unregister(t->depth_idx);
+        rt_syscall3(SYS_munmap, base, stack_size, 0);
+        bone_rt_panic_cstr("thread.spawn failed (clone error)");
+    }
+    t->tid_key = tid;
+#else
+    const char *err = rt_win_ensure();
+    if (err) {
+        RtStrBuf sb = {0, 0, 0};
+        rt_sb_put_cstr(&sb, "thread.spawn unavailable: ");
+        rt_sb_put_cstr(&sb, err);
+        int64_t msg = rt_sb_finish(&sb);
+        bone_rt_panic(msg, bone_rt_str_from_cstr("std.thread"), 0);
+    }
+    t->depth_idx = rt_thread_register(0, 0);
+    if (t->depth_idx < 0)
+        bone_rt_panic_cstr("thread.spawn: too many live threads (max 511)");
+    /* 8 MiB reserved stack, like the Linux spawn stack.
+     * STACK_SIZE_PARAM_IS_A_RESERVATION = 0x10000. */
+    rt_handle h = p_CreateThread(0, 8 * 1024 * 1024,
+                                 (void *)(intptr_t)&rt_thread_trampoline,
+                                 t, 0x10000, 0);
+    if (!h) {
+        rt_thread_unregister(t->depth_idx);
+        bone_rt_panic_cstr("thread.spawn failed (CreateThread error)");
+    }
+    t->win_handle = h;
+#endif
+    return (int64_t)(intptr_t)t;
+}
+
+int64_t bone_rt_thread_join(int64_t thread) {
+    RtThread *t = (RtThread *)(intptr_t)thread;
+    if (!t || t->kind != RT_KIND_THREAD)
+        bone_rt_panic_cstr("thread.join needs a Thread from thread.spawn");
+    if (t->joined) return 0;
+    if (t->tid_key != 0 && t->tid_key == rt_current_thread_key())
+        bone_rt_panic_cstr("a thread cannot join itself");
+#if defined(BONE_LINUX)
+    for (;;) {
+        int32_t v = __atomic_load_n(&t->cleartid, __ATOMIC_ACQUIRE);
+        if (v == 0) break;
+        rt_futex_wait(&t->cleartid, v);
+    }
+    if (t->stack_base) {
+        rt_syscall3(SYS_munmap, (int64_t)(intptr_t)t->stack_base,
+                    t->stack_size, 0);
+        t->stack_base = 0;
+    }
+#else
+    const char *err = rt_win_ensure();
+    if (err) bone_rt_panic_cstr("thread.join unavailable on this system");
+    p_WaitForSingleObject(t->win_handle, 0xffffffffu /* INFINITE */);
+    CloseHandle(t->win_handle);
+    t->win_handle = 0;
+#endif
+    rt_thread_unregister(t->depth_idx);
+    t->depth_idx = -1;
+    t->joined = 1;
+    return 0;
+}
+
+int64_t bone_rt_thread_yield(void) {
+#if defined(BONE_LINUX)
+    rt_syscall1(SYS_sched_yield, 0);
+#else
+    if (rt_win_ensure() == 0 && p_SwitchToThread)
+        p_SwitchToThread();
+    else
+        Sleep(0);
+#endif
+    return 0;
+}
+
+/* ---- channels ---- */
+
+typedef struct RtChannel {
+    int64_t kind;
+    RtLock  lock;
+    int64_t *items;      /* ring buffer */
+    int64_t head;
+    int64_t len;
+    int64_t cap;
+    int32_t closed;
+    volatile int32_t seq; /* Linux futex word: bumped on send/close */
+    int64_t waiters;
+    void   *win_sem;      /* Windows wakeup semaphore (lazy) */
+} RtChannel;
+
+static RtChannel *rt_as_channel(int64_t v, const char *what) {
+    RtChannel *ch = (RtChannel *)(intptr_t)v;
+    if (!ch || ch->kind != RT_KIND_CHANNEL) {
+        RtStrBuf sb = {0, 0, 0};
+        rt_sb_put_cstr(&sb, what);
+        rt_sb_put_cstr(&sb, " needs a Channel from thread.channel");
+        int64_t msg = rt_sb_finish(&sb);
+        bone_rt_panic(msg, bone_rt_str_from_cstr("std.thread"), 0);
+    }
+    return ch;
+}
+
+int64_t bone_rt_channel_new(void) {
+    RtChannel *ch = (RtChannel *)(intptr_t)bone_rt_alloc(sizeof(RtChannel));
+    ch->kind = RT_KIND_CHANNEL;
+    return (int64_t)(intptr_t)ch;
+}
+
+#if defined(BONE_WINDOWS)
+/* Create the wakeup semaphore on first blocking use. Caller holds
+ * the channel lock. Panics (with the reason) if unavailable. */
+static void rt_channel_ensure_sem(RtChannel *ch) {
+    if (ch->win_sem) return;
+    const char *err = rt_win_ensure();
+    if (err) {
+        RtStrBuf sb = {0, 0, 0};
+        rt_sb_put_cstr(&sb, "channel unavailable: ");
+        rt_sb_put_cstr(&sb, err);
+        int64_t msg = rt_sb_finish(&sb);
+        bone_rt_panic(msg, bone_rt_str_from_cstr("std.thread"), 0);
+    }
+    ch->win_sem = p_CreateSemaphoreA(0, 0, 0x7fffffff, 0);
+    if (!ch->win_sem)
+        bone_rt_panic_cstr("channel unavailable: CreateSemaphore failed");
+}
+#endif
+
+static void rt_channel_wake(RtChannel *ch, int64_t waiters, int all) {
+    if (waiters <= 0) return;
+#if defined(BONE_LINUX)
+    rt_futex_wake(&ch->seq, all ? 0x7fffffff : 1);
+#else
+    if (ch->win_sem)
+        p_ReleaseSemaphore(ch->win_sem,
+                           (int32_t)(all ? waiters : 1), 0);
+#endif
+}
+
+int64_t bone_rt_channel_send(int64_t channel, int64_t value) {
+    RtChannel *ch = rt_as_channel(channel, "thread.send");
+    rt_lock(&ch->lock);
+    if (ch->closed) {
+        rt_unlock(&ch->lock);
+        bone_rt_panic_cstr("send on closed channel");
+    }
+    if (ch->len == ch->cap) {
+        int64_t new_cap = ch->cap ? ch->cap * 2 : 16;
+        int64_t *items =
+            (int64_t *)(intptr_t)bone_rt_alloc(new_cap * 8);
+        for (int64_t i = 0; i < ch->len; i++)
+            items[i] = ch->items[(ch->head + i) % ch->cap];
+        if (ch->items) bone_rt_free((int64_t)(intptr_t)ch->items);
+        ch->items = items;
+        ch->head = 0;
+        ch->cap = new_cap;
+    }
+    ch->items[(ch->head + ch->len) % ch->cap] = value;
+    ch->len++;
+    __atomic_add_fetch(&ch->seq, 1, __ATOMIC_RELEASE);
+    int64_t waiters = ch->waiters;
+#if defined(BONE_WINDOWS)
+    if (waiters > 0) rt_channel_ensure_sem(ch);
+#endif
+    rt_unlock(&ch->lock);
+    rt_channel_wake(ch, waiters, 0);
+    return 0;
+}
+
+static int rt_channel_pop_locked(RtChannel *ch, int64_t *out) {
+    if (ch->len == 0) return 0;
+    *out = ch->items[ch->head];
+    ch->head = (ch->head + 1) % ch->cap;
+    ch->len--;
+    if (ch->len == 0) ch->head = 0;
+    return 1;
+}
+
+int64_t bone_rt_channel_recv(int64_t channel) {
+    RtChannel *ch = rt_as_channel(channel, "thread.recv");
+    for (;;) {
+        rt_lock(&ch->lock);
+        int64_t value;
+        if (rt_channel_pop_locked(ch, &value)) {
+            rt_unlock(&ch->lock);
+            return value;
+        }
+        if (ch->closed) {
+            rt_unlock(&ch->lock);
+            bone_rt_panic_cstr("recv on closed channel (closed and drained)");
+        }
+        ch->waiters++;
+        int32_t seq = __atomic_load_n(&ch->seq, __ATOMIC_ACQUIRE);
+        (void)seq; /* Windows waits on the semaphore instead */
+#if defined(BONE_WINDOWS)
+        rt_channel_ensure_sem(ch);
+        void *sem = ch->win_sem;
+#endif
+        rt_unlock(&ch->lock);
+#if defined(BONE_LINUX)
+        rt_futex_wait(&ch->seq, seq);
+#else
+        p_WaitForSingleObject(sem, 0xffffffffu /* INFINITE */);
+#endif
+        rt_lock(&ch->lock);
+        ch->waiters--;
+        rt_unlock(&ch->lock);
+    }
+}
+
+int64_t bone_rt_channel_try_recv(int64_t channel, int64_t found_ptr) {
+    RtChannel *ch = rt_as_channel(channel, "thread.try_recv");
+    rt_lock(&ch->lock);
+    int64_t value = 0;
+    int found = rt_channel_pop_locked(ch, &value);
+    rt_unlock(&ch->lock);
+    if (found_ptr) *(int64_t *)(intptr_t)found_ptr = found ? 1 : 0;
+    return value;
+}
+
+int64_t bone_rt_channel_close(int64_t channel) {
+    RtChannel *ch = rt_as_channel(channel, "thread.channel_close");
+    rt_lock(&ch->lock);
+    if (ch->closed) {
+        rt_unlock(&ch->lock);
+        return 0;
+    }
+    ch->closed = 1;
+    __atomic_add_fetch(&ch->seq, 1, __ATOMIC_RELEASE);
+    int64_t waiters = ch->waiters;
+#if defined(BONE_WINDOWS)
+    if (waiters > 0) rt_channel_ensure_sem(ch);
+#endif
+    rt_unlock(&ch->lock);
+    rt_channel_wake(ch, waiters, 1);
+    return 0;
+}
+
+/* ---- mutexes ---- */
+
+typedef struct RtMutex {
+    int64_t kind;
+    RtLock  lock;
+    volatile int64_t owner; /* thread key of the holder, 0 = free */
+} RtMutex;
+
+static RtMutex *rt_as_mutex(int64_t v, const char *what) {
+    RtMutex *m = (RtMutex *)(intptr_t)v;
+    if (!m || m->kind != RT_KIND_MUTEX) {
+        RtStrBuf sb = {0, 0, 0};
+        rt_sb_put_cstr(&sb, what);
+        rt_sb_put_cstr(&sb, " needs a Mutex from thread.mutex_new");
+        int64_t msg = rt_sb_finish(&sb);
+        bone_rt_panic(msg, bone_rt_str_from_cstr("std.thread"), 0);
+    }
+    return m;
+}
+
+int64_t bone_rt_mutex_new(void) {
+    RtMutex *m = (RtMutex *)(intptr_t)bone_rt_alloc(sizeof(RtMutex));
+    m->kind = RT_KIND_MUTEX;
+    return (int64_t)(intptr_t)m;
+}
+
+int64_t bone_rt_mutex_lock(int64_t mutex) {
+    RtMutex *m = rt_as_mutex(mutex, "thread.mutex_lock");
+    int64_t self = rt_current_thread_key();
+    if (__atomic_load_n(&m->owner, __ATOMIC_ACQUIRE) == self)
+        bone_rt_panic_cstr(
+            "mutex locked twice by the same thread (Mutex is not recursive)");
+    rt_lock(&m->lock);
+    __atomic_store_n(&m->owner, self, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int64_t bone_rt_mutex_unlock(int64_t mutex) {
+    RtMutex *m = rt_as_mutex(mutex, "thread.mutex_unlock");
+    int64_t self = rt_current_thread_key();
+    if (__atomic_load_n(&m->owner, __ATOMIC_ACQUIRE) != self)
+        bone_rt_panic_cstr("mutex_unlock by a thread that does not hold it");
+    __atomic_store_n(&m->owner, 0, __ATOMIC_RELEASE);
+    rt_unlock(&m->lock);
+    return 0;
+}
+
+/* ---- atomics ---- */
+
+typedef struct RtAtomic {
+    int64_t kind;
+    volatile int64_t value;
+} RtAtomic;
+
+static RtAtomic *rt_as_atomic(int64_t v, const char *what) {
+    RtAtomic *a = (RtAtomic *)(intptr_t)v;
+    if (!a || a->kind != RT_KIND_ATOMIC) {
+        RtStrBuf sb = {0, 0, 0};
+        rt_sb_put_cstr(&sb, what);
+        rt_sb_put_cstr(&sb, " needs an Atomic from thread.atomic_new");
+        int64_t msg = rt_sb_finish(&sb);
+        bone_rt_panic(msg, bone_rt_str_from_cstr("std.thread"), 0);
+    }
+    return a;
+}
+
+int64_t bone_rt_atomic_new(int64_t value) {
+    RtAtomic *a = (RtAtomic *)(intptr_t)bone_rt_alloc(sizeof(RtAtomic));
+    a->kind = RT_KIND_ATOMIC;
+    a->value = value;
+    return (int64_t)(intptr_t)a;
+}
+
+int64_t bone_rt_atomic_load(int64_t atomic) {
+    RtAtomic *a = rt_as_atomic(atomic, "thread.atomic_load");
+    return __atomic_load_n(&a->value, __ATOMIC_SEQ_CST);
+}
+
+int64_t bone_rt_atomic_store(int64_t atomic, int64_t value) {
+    RtAtomic *a = rt_as_atomic(atomic, "thread.atomic_store");
+    __atomic_store_n(&a->value, value, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+int64_t bone_rt_atomic_add(int64_t atomic, int64_t delta) {
+    RtAtomic *a = rt_as_atomic(atomic, "thread.atomic_add");
+    return __atomic_add_fetch(&a->value, delta, __ATOMIC_SEQ_CST);
+}
+
+int64_t bone_rt_atomic_cas(int64_t atomic, int64_t expected, int64_t value) {
+    RtAtomic *a = rt_as_atomic(atomic, "thread.atomic_cas");
+    int64_t exp = expected;
+    int ok = __atomic_compare_exchange_n(&a->value, &exp, value, 0,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return ok ? 1 : 0;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* std.net: TCP, UDP, DNS, plain HTTP                                  */
+/* ------------------------------------------------------------------ */
+/*
+ * Semantics (also in LANGUAGE.md):
+ * - IPv4 only. Hosts may be dotted-quad, "localhost", /etc/hosts
+ *   names, or DNS names (Linux: a minimal built-in resolver reading
+ *   /etc/resolv.conf; Windows: getaddrinfo from ws2_32).
+ * - Every fallible call returns Result<_, String>: network failure
+ *   is an Err with a human-readable message, never a panic. Invalid
+ *   arguments (bad port, closed/invalid handle, bad host) are Err
+ *   too. Close calls are idempotent no-ops on a closed handle.
+ * - tcp_read returns up to `max` bytes (fewer is normal); an empty
+ *   String means the peer closed (EOF). tcp_write writes all bytes
+ *   or returns Err. tcp_set_timeout(ms) bounds later reads/writes;
+ *   ms <= 0 clears the timeout (block forever). Connect is bounded
+ *   at 10s; accept blocks until a client arrives.
+ * - http_get/http_post speak plain HTTP/1.1 only: https is an Err
+ *   ("https not supported yet (no TLS)"). Redirects (301/302/303/
+ *   307/308) are followed up to 5 times; Content-Length and chunked
+ *   bodies are decoded; non-2xx is an Err containing the status.
+ *   Responses are capped at 64 MiB.
+ * - Handles are never freed (close is idempotent); closing a handle
+ *   another thread is actively reading/writing is a data race.
+ */
+
+#define RT_KIND_TCP_STREAM   0xB07E2001LL
+#define RT_KIND_TCP_LISTENER 0xB07E2002LL
+#define RT_KIND_UDP_SOCKET   0xB07E2003LL
+
+typedef struct RtSock {
+    int64_t kind;
+    int64_t handle; /* Linux fd; Windows SOCKET */
+    int64_t port;   /* bound local port (listener/udp), else 0 */
+    volatile int32_t closed;
+} RtSock;
+
+static int64_t rt_ok_out(int64_t out_ptr, int64_t value) {
+    if (out_ptr) *(int64_t *)(intptr_t)out_ptr = value;
+    return 0;
+}
+static int64_t rt_err_out(int64_t out_ptr, int64_t err_string) {
+    if (out_ptr) *(int64_t *)(intptr_t)out_ptr = err_string;
+    return 1;
+}
+static int64_t rt_err_str(const char *ctx, const char *detail) {
+    RtStrBuf sb = {0, 0, 0};
+    rt_sb_put_cstr(&sb, ctx);
+    rt_sb_put_cstr(&sb, ": ");
+    rt_sb_put_cstr(&sb, detail);
+    return rt_sb_finish(&sb);
+}
+
+/* Human-readable text for an OS socket error code (Linux errno or
+ * Windows WSA error). Unknown codes keep their number. */
+static int64_t rt_err_os(const char *ctx, int64_t code) {
+    const char *detail = 0;
+    switch (code) {
+    case 111: case 10061: detail = "connection refused"; break;
+    case 110: case 10060: detail = "connection timed out"; break;
+    case 11:  case 10035: detail = "timed out"; break;
+    case 104: case 10054: detail = "connection reset by peer"; break;
+    case 103: case 10053: detail = "connection aborted"; break;
+    case 32:              detail = "broken pipe (peer closed)"; break;
+    case 98:  case 10048: detail = "address already in use"; break;
+    case 99:  case 10049: detail = "cannot assign requested address"; break;
+    case 101: case 10051: detail = "network unreachable"; break;
+    case 113: case 10065: detail = "host unreachable"; break;
+    case 107: case 10057: detail = "not connected"; break;
+    case 9:   case 10038: detail = "invalid socket"; break;
+    case 22:  case 10022: detail = "invalid argument"; break;
+    case 13:  case 10013: detail = "permission denied"; break;
+    case 1:               detail = "operation not permitted"; break;
+    case 24:  case 10024: detail = "too many open sockets"; break;
+    case 90:  case 10040: detail = "message too large"; break;
+    case 11001:           detail = "host not found"; break;
+    case 1000001:         detail = "Winsock (ws2_32) unavailable"; break;
+    default: break;
+    }
+    RtStrBuf sb = {0, 0, 0};
+    rt_sb_put_cstr(&sb, ctx);
+    rt_sb_put_cstr(&sb, ": ");
+    if (detail) {
+        rt_sb_put_cstr(&sb, detail);
+    } else {
+        rt_sb_put_cstr(&sb, "socket error ");
+        int64_t s = bone_rt_int_to_string(code);
+        rt_sb_put_str(&sb, rt_as_str(s));
+    }
+    return rt_sb_finish(&sb);
+}
+
+static uint16_t rt_swap16(uint16_t v) {
+    return (uint16_t)((v << 8) | (v >> 8));
+}
+static uint32_t rt_swap32(uint32_t v) {
+    return ((v & 0x000000ffu) << 24) | ((v & 0x0000ff00u) << 8) |
+           ((v & 0x00ff0000u) >> 8) | ((v & 0xff000000u) >> 24);
+}
+
+/* sockaddr_in, identical layout on Linux and Windows. ip is host
+ * order (a<<24|b<<16|c<<8|d for a.b.c.d). */
+typedef struct RtSockaddrIn {
+    uint16_t family; /* AF_INET = 2 */
+    uint16_t port_be;
+    uint32_t addr_be;
+    char     zero[8];
+} RtSockaddrIn;
+
+static void rt_sockaddr(RtSockaddrIn *sa, uint32_t ip, int64_t port) {
+    memset(sa, 0, sizeof(*sa));
+    sa->family = 2;
+    sa->port_be = rt_swap16((uint16_t)port);
+    sa->addr_be = rt_swap32(ip);
+}
+
+/* ---- Winsock dynamic table (Windows only) ---- */
+#if defined(BONE_WINDOWS)
+typedef uintptr_t RtSocket;
+typedef int (__stdcall *RtWSAStartup)(uint16_t version, void *data);
+typedef int (__stdcall *RtWSAGetLastError)(void);
+typedef RtSocket (__stdcall *RtWsSocket)(int af, int type, int protocol);
+typedef int (__stdcall *RtWsConnect)(RtSocket s, const RtSockaddrIn *addr,
+                                     int len);
+typedef int (__stdcall *RtWsBind)(RtSocket s, const RtSockaddrIn *addr,
+                                  int len);
+typedef int (__stdcall *RtWsListen)(RtSocket s, int backlog);
+typedef RtSocket (__stdcall *RtWsAccept)(RtSocket s, void *addr, int *len);
+typedef int (__stdcall *RtWsSend)(RtSocket s, const char *buf, int len,
+                                  int flags);
+typedef int (__stdcall *RtWsRecv)(RtSocket s, char *buf, int len, int flags);
+typedef int (__stdcall *RtWsSendTo)(RtSocket s, const char *buf, int len,
+                                    int flags, const RtSockaddrIn *addr,
+                                    int addr_len);
+typedef int (__stdcall *RtWsRecvFrom)(RtSocket s, char *buf, int len,
+                                      int flags, void *addr, int *addr_len);
+typedef int (__stdcall *RtWsCloseSocket)(RtSocket s);
+typedef int (__stdcall *RtWsSetSockOpt)(RtSocket s, int level, int opt,
+                                        const char *value, int len);
+typedef int (__stdcall *RtWsGetSockOpt)(RtSocket s, int level, int opt,
+                                        char *value, int *len);
+typedef int (__stdcall *RtWsGetSockName)(RtSocket s, RtSockaddrIn *addr,
+                                         int *len);
+typedef int (__stdcall *RtWsIoctlSocket)(RtSocket s, int64_t cmd,
+                                         uint32_t *arg);
+typedef int (__stdcall *RtWsSelect)(int nfds, void *read_fds, void *write_fds,
+                                    void *except_fds, const void *timeout);
+typedef int (__stdcall *RtWsGetAddrInfo)(const char *node, const char *service,
+                                         const void *hints, void **result);
+typedef void (__stdcall *RtWsFreeAddrInfo)(void *info);
+
+static RtWSAGetLastError p_WSAGetLastError;
+static RtWsSocket        p_ws_socket;
+static RtWsConnect       p_ws_connect;
+static RtWsBind          p_ws_bind;
+static RtWsListen        p_ws_listen;
+static RtWsAccept        p_ws_accept;
+static RtWsSend          p_ws_send;
+static RtWsRecv          p_ws_recv;
+static RtWsSendTo        p_ws_sendto;
+static RtWsRecvFrom      p_ws_recvfrom;
+static RtWsCloseSocket   p_ws_closesocket;
+static RtWsSetSockOpt    p_ws_setsockopt;
+static RtWsGetSockOpt    p_ws_getsockopt;
+static RtWsGetSockName   p_ws_getsockname;
+static RtWsIoctlSocket   p_ws_ioctlsocket;
+static RtWsSelect        p_ws_select;
+static RtWsGetAddrInfo   p_ws_getaddrinfo;
+static RtWsFreeAddrInfo  p_ws_freeaddrinfo;
+
+static volatile int32_t g_ws2_state; /* 0 new, 1 loading, 2 ready, 3 failed */
+
+/* Load ws2_32.dll and WSAStartup. Returns 0 ok, or an error code
+ * for rt_err_os. Safe to call from any thread, on every net call. */
+static int64_t rt_ws2_ensure(void) {
+    int32_t state = __atomic_load_n(&g_ws2_state, __ATOMIC_ACQUIRE);
+    if (state == 2) return 0;
+    if (state == 3) return 1000001;
+    int32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&g_ws2_state, &expected, 1, 0,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        while ((state = __atomic_load_n(&g_ws2_state, __ATOMIC_ACQUIRE)) == 1)
+            Sleep(1);
+        return state == 2 ? 0 : 1000001;
+    }
+    int64_t err = 1000001;
+    if (rt_win_ensure() == 0) {
+        void *ws2 = p_LoadLibraryA("ws2_32.dll");
+        if (ws2) {
+            RtWSAStartup startup =
+                (RtWSAStartup)p_GetProcAddress(ws2, "WSAStartup");
+            p_WSAGetLastError =
+                (RtWSAGetLastError)p_GetProcAddress(ws2, "WSAGetLastError");
+            p_ws_socket = (RtWsSocket)p_GetProcAddress(ws2, "socket");
+            p_ws_connect = (RtWsConnect)p_GetProcAddress(ws2, "connect");
+            p_ws_bind = (RtWsBind)p_GetProcAddress(ws2, "bind");
+            p_ws_listen = (RtWsListen)p_GetProcAddress(ws2, "listen");
+            p_ws_accept = (RtWsAccept)p_GetProcAddress(ws2, "accept");
+            p_ws_send = (RtWsSend)p_GetProcAddress(ws2, "send");
+            p_ws_recv = (RtWsRecv)p_GetProcAddress(ws2, "recv");
+            p_ws_sendto = (RtWsSendTo)p_GetProcAddress(ws2, "sendto");
+            p_ws_recvfrom = (RtWsRecvFrom)p_GetProcAddress(ws2, "recvfrom");
+            p_ws_closesocket =
+                (RtWsCloseSocket)p_GetProcAddress(ws2, "closesocket");
+            p_ws_setsockopt =
+                (RtWsSetSockOpt)p_GetProcAddress(ws2, "setsockopt");
+            p_ws_getsockopt =
+                (RtWsGetSockOpt)p_GetProcAddress(ws2, "getsockopt");
+            p_ws_getsockname =
+                (RtWsGetSockName)p_GetProcAddress(ws2, "getsockname");
+            p_ws_ioctlsocket =
+                (RtWsIoctlSocket)p_GetProcAddress(ws2, "ioctlsocket");
+            p_ws_select = (RtWsSelect)p_GetProcAddress(ws2, "select");
+            p_ws_getaddrinfo =
+                (RtWsGetAddrInfo)p_GetProcAddress(ws2, "getaddrinfo");
+            p_ws_freeaddrinfo =
+                (RtWsFreeAddrInfo)p_GetProcAddress(ws2, "freeaddrinfo");
+            if (startup && p_WSAGetLastError && p_ws_socket && p_ws_connect &&
+                p_ws_bind && p_ws_listen && p_ws_accept && p_ws_send &&
+                p_ws_recv && p_ws_sendto && p_ws_recvfrom &&
+                p_ws_closesocket && p_ws_setsockopt && p_ws_getsockopt &&
+                p_ws_getsockname && p_ws_ioctlsocket && p_ws_select &&
+                p_ws_getaddrinfo && p_ws_freeaddrinfo) {
+                char wsadata[512];
+                memset(wsadata, 0, sizeof(wsadata));
+                if (startup(0x0202, wsadata) == 0) err = 0;
+            }
+        }
+    }
+    __atomic_store_n(&g_ws2_state, err ? 3 : 2, __ATOMIC_RELEASE);
+    return err;
+}
+#endif /* BONE_WINDOWS */
+
+/* ---- OS socket layer: return 0 ok or a positive error code ---- */
+
+#define RT_SOCK_TCP 1
+#define RT_SOCK_UDP 2
+
+static int64_t rt_os_socket(int kind, int64_t *out_handle) {
+#if defined(BONE_LINUX)
+    int64_t type = (kind == RT_SOCK_TCP ? 1 /* SOCK_STREAM */
+                                        : 2 /* SOCK_DGRAM */) |
+                   0x80000 /* SOCK_CLOEXEC */;
+    int64_t fd = rt_syscall3(SYS_socket, 2 /* AF_INET */, type, 0);
+    if (fd < 0) return -fd;
+    *out_handle = fd;
+    return 0;
+#else
+    int64_t err = rt_ws2_ensure();
+    if (err) return err;
+    RtSocket s = p_ws_socket(2, kind == RT_SOCK_TCP ? 1 : 2, 0);
+    if (s == ~(RtSocket)0) return p_WSAGetLastError();
+    *out_handle = (int64_t)s;
+    return 0;
+#endif
+}
+
+static void rt_os_close_socket(int64_t handle) {
+#if defined(BONE_LINUX)
+    rt_syscall1(SYS_close, handle);
+#else
+    if (rt_ws2_ensure() == 0) p_ws_closesocket((RtSocket)handle);
+#endif
+}
+
+static int64_t rt_os_setsockopt_int(int64_t handle, int level, int opt,
+                                    int value) {
+#if defined(BONE_LINUX)
+    int64_t r = rt_syscall6(SYS_setsockopt, handle, level, opt,
+                            (int64_t)(intptr_t)&value, 4, 0);
+    return r < 0 ? -r : 0;
+#else
+    if (p_ws_setsockopt((RtSocket)handle, level, opt,
+                        (const char *)&value, 4) != 0)
+        return p_WSAGetLastError();
+    return 0;
+#endif
+}
+
+/* Read/write timeout; ms <= 0 clears it. */
+static int64_t rt_os_set_timeout(int64_t handle, int64_t ms) {
+    if (ms > 2147483647LL) ms = 2147483647LL;
+#if defined(BONE_LINUX)
+    int64_t tv[2];
+    tv[0] = ms > 0 ? ms / 1000 : 0;
+    tv[1] = ms > 0 ? (ms % 1000) * 1000 : 0;
+    int64_t r = rt_syscall6(SYS_setsockopt, handle, 1 /* SOL_SOCKET */,
+                            20 /* SO_RCVTIMEO */, (int64_t)(intptr_t)tv,
+                            16, 0);
+    if (r < 0) return -r;
+    r = rt_syscall6(SYS_setsockopt, handle, 1, 21 /* SO_SNDTIMEO */,
+                    (int64_t)(intptr_t)tv, 16, 0);
+    return r < 0 ? -r : 0;
+#else
+    rt_dword v = ms > 0 ? (rt_dword)ms : 0;
+    if (p_ws_setsockopt((RtSocket)handle, 0xffff /* SOL_SOCKET */,
+                        0x1006 /* SO_RCVTIMEO */, (const char *)&v, 4) != 0)
+        return p_WSAGetLastError();
+    if (p_ws_setsockopt((RtSocket)handle, 0xffff, 0x1005 /* SO_SNDTIMEO */,
+                        (const char *)&v, 4) != 0)
+        return p_WSAGetLastError();
+    return 0;
+#endif
+}
+
+static void rt_os_set_nodelay(int64_t handle) {
+    /* Best effort: small request/response latency over throughput. */
+    (void)rt_os_setsockopt_int(handle, 6 /* IPPROTO_TCP */, 1 /* TCP_NODELAY */,
+                               1);
+}
+
+static int64_t rt_os_bound_port(int64_t handle) {
+    RtSockaddrIn sa;
+    memset(&sa, 0, sizeof(sa));
+#if defined(BONE_LINUX)
+    int64_t len = sizeof(sa);
+    int64_t r = rt_syscall3(SYS_getsockname, handle,
+                            (int64_t)(intptr_t)&sa,
+                            (int64_t)(intptr_t)&len);
+    if (r < 0) return 0;
+#else
+    int len = sizeof(sa);
+    if (p_ws_getsockname((RtSocket)handle, &sa, &len) != 0) return 0;
+#endif
+    return rt_swap16(sa.port_be);
+}
+
+/* Connect with a bounded wait (10s), so an unreachable host is an
+ * Err in reasonable time instead of hanging for minutes. */
+static int64_t rt_os_connect(int64_t handle, uint32_t ip, int64_t port) {
+    RtSockaddrIn sa;
+    rt_sockaddr(&sa, ip, port);
+#if defined(BONE_LINUX)
+    int64_t flags = rt_syscall3(SYS_fcntl, handle, 3 /* F_GETFL */, 0);
+    if (flags < 0) flags = 0;
+    rt_syscall3(SYS_fcntl, handle, 4 /* F_SETFL */, flags | 2048 /* O_NONBLOCK */);
+    int64_t r = rt_syscall3(SYS_connect, handle, (int64_t)(intptr_t)&sa,
+                            sizeof(sa));
+    int64_t err = 0;
+    if (r < 0 && r != -115 /* EINPROGRESS */) {
+        err = -r;
+    } else if (r < 0) {
+        /* ppoll for writability, 10s. */
+        struct { int32_t fd; int16_t events; int16_t revents; } pfd;
+        pfd.fd = (int32_t)handle;
+        pfd.events = 4; /* POLLOUT */
+        pfd.revents = 0;
+        int64_t pr;
+#if defined(__x86_64__)
+        pr = rt_syscall3(SYS_poll, (int64_t)(intptr_t)&pfd, 1, 10000);
+#else
+        int64_t timeout[2] = {10, 0};
+        pr = rt_syscall6(SYS_ppoll, (int64_t)(intptr_t)&pfd, 1,
+                         (int64_t)(intptr_t)timeout, 0, 0, 0);
+#endif
+        if (pr == 0) {
+            err = 110; /* ETIMEDOUT */
+        } else if (pr < 0) {
+            err = -pr;
+        } else {
+            int so_error = 0;
+            int64_t len = 4;
+            rt_syscall6(SYS_getsockopt, handle, 1, 4 /* SO_ERROR */,
+                        (int64_t)(intptr_t)&so_error,
+                        (int64_t)(intptr_t)&len, 0);
+            err = so_error;
+        }
+    }
+    rt_syscall3(SYS_fcntl, handle, 4 /* F_SETFL */, flags);
+    return err;
+#else
+    uint32_t nonblock = 1;
+    p_ws_ioctlsocket((RtSocket)handle, (int64_t)0x8004667eLL /* FIONBIO */,
+                     &nonblock);
+    int64_t err = 0;
+    if (p_ws_connect((RtSocket)handle, &sa, sizeof(sa)) != 0) {
+        int code = p_WSAGetLastError();
+        if (code != 10035 /* WSAEWOULDBLOCK */) {
+            err = code;
+        } else {
+            /* fd_set { u_int count; SOCKET fd_array[64]; } */
+            char write_set[4 + 64 * 8];
+            char except_set[4 + 64 * 8];
+            memset(write_set, 0, sizeof(write_set));
+            memset(except_set, 0, sizeof(except_set));
+            *(uint32_t *)write_set = 1;
+            *(RtSocket *)(write_set + 8) = (RtSocket)handle;
+            *(uint32_t *)except_set = 1;
+            *(RtSocket *)(except_set + 8) = (RtSocket)handle;
+            int64_t timeout[2] = {10, 0}; /* timeval sec/usec */
+            int sr = p_ws_select(0, 0, write_set, except_set, timeout);
+            if (sr == 0) {
+                err = 10060; /* WSAETIMEDOUT */
+            } else if (sr < 0) {
+                err = p_WSAGetLastError();
+            } else {
+                int so_error = 0;
+                int len = 4;
+                p_ws_getsockopt((RtSocket)handle, 0xffff, 0x1007 /* SO_ERROR */,
+                                (char *)&so_error, &len);
+                err = so_error;
+            }
+        }
+    }
+    nonblock = 0;
+    p_ws_ioctlsocket((RtSocket)handle, (int64_t)0x8004667eLL, &nonblock);
+    return err;
+#endif
+}
+
+static int64_t rt_os_bind(int64_t handle, int64_t port, int reuse) {
+    if (reuse) {
+#if defined(BONE_LINUX)
+        (void)rt_os_setsockopt_int(handle, 1, 2 /* SO_REUSEADDR */, 1);
+#else
+        (void)rt_os_setsockopt_int(handle, 0xffff, 0x0004 /* SO_REUSEADDR */, 1);
+#endif
+    }
+    RtSockaddrIn sa;
+    rt_sockaddr(&sa, 0 /* INADDR_ANY */, port);
+#if defined(BONE_LINUX)
+    int64_t r = rt_syscall3(SYS_bind, handle, (int64_t)(intptr_t)&sa,
+                            sizeof(sa));
+    return r < 0 ? -r : 0;
+#else
+    if (p_ws_bind((RtSocket)handle, &sa, sizeof(sa)) != 0)
+        return p_WSAGetLastError();
+    return 0;
+#endif
+}
+
+static int64_t rt_os_listen(int64_t handle) {
+#if defined(BONE_LINUX)
+    int64_t r = rt_syscall3(SYS_listen, handle, 128, 0);
+    return r < 0 ? -r : 0;
+#else
+    if (p_ws_listen((RtSocket)handle, 128) != 0)
+        return p_WSAGetLastError();
+    return 0;
+#endif
+}
+
+static int64_t rt_os_accept(int64_t handle, int64_t *out_handle) {
+#if defined(BONE_LINUX)
+    for (;;) {
+        int64_t fd = rt_syscall3(SYS_accept, handle, 0, 0);
+        if (fd >= 0) {
+            *out_handle = fd;
+            return 0;
+        }
+        if (fd != -4 /* EINTR */) return -fd;
+    }
+#else
+    RtSocket s = p_ws_accept((RtSocket)handle, 0, 0);
+    if (s == ~(RtSocket)0) return p_WSAGetLastError();
+    *out_handle = (int64_t)s;
+    return 0;
+#endif
+}
+
+/* One recv: returns bytes read (>= 0, 0 = EOF) or a negative error
+ * code. Callers loop on EINTR-equivalents via rt_os_recv_retry. */
+static int64_t rt_os_recv(int64_t handle, char *buf, int64_t len) {
+#if defined(BONE_LINUX)
+    return rt_syscall6(SYS_recvfrom, handle, (int64_t)(intptr_t)buf, len,
+                       0, 0, 0);
+#else
+    int want = len > 0x40000000 ? 0x40000000 : (int)len;
+    int n = p_ws_recv((RtSocket)handle, buf, want, 0);
+    if (n < 0) return -(int64_t)p_WSAGetLastError();
+    return n;
+#endif
+}
+
+static int64_t rt_os_send(int64_t handle, const char *buf, int64_t len) {
+#if defined(BONE_LINUX)
+    /* MSG_NOSIGNAL: writing to a closed peer is an Err, not SIGPIPE
+     * killing the process. */
+    return rt_syscall6(SYS_sendto, handle, (int64_t)(intptr_t)buf, len,
+                       0x4000 /* MSG_NOSIGNAL */, 0, 0);
+#else
+    int want = len > 0x40000000 ? 0x40000000 : (int)len;
+    int n = p_ws_send((RtSocket)handle, buf, want, 0);
+    if (n < 0) return -(int64_t)p_WSAGetLastError();
+    return n;
+#endif
+}
+
+static int64_t rt_os_sendto(int64_t handle, const char *buf, int64_t len,
+                            uint32_t ip, int64_t port) {
+    RtSockaddrIn sa;
+    rt_sockaddr(&sa, ip, port);
+#if defined(BONE_LINUX)
+    /* No MSG_NOSIGNAL here: it is only valid on stream sockets. */
+    int64_t r = rt_syscall6(SYS_sendto, handle, (int64_t)(intptr_t)buf,
+                            len, 0, (int64_t)(intptr_t)&sa, sizeof(sa));
+    if (r == -1 /* EPERM */) {
+        /* Some sandboxed environments block unconnected UDP sendto
+         * but allow connected UDP. Fall back to connect+send to the
+         * same destination. Note this leaves the socket connected
+         * to that peer (later recvs only accept its datagrams) in
+         * such environments; on a normal system sendto succeeds
+         * above and the socket stays unconnected. */
+        int64_t c = rt_syscall3(SYS_connect, handle,
+                                (int64_t)(intptr_t)&sa, sizeof(sa));
+        if (c == 0)
+            return rt_syscall6(SYS_sendto, handle,
+                               (int64_t)(intptr_t)buf, len, 0, 0, 0);
+    }
+    return r;
+#else
+    int want = len > 0x40000000 ? 0x40000000 : (int)len;
+    int n = p_ws_sendto((RtSocket)handle, buf, want, 0, &sa, sizeof(sa));
+    if (n < 0) {
+        int code = p_WSAGetLastError();
+        if (code == 10013 /* WSAEACCES */) {
+            /* Same sandboxed-UDP fallback as Linux (seen under
+             * Wine): connect, then send to the same destination. */
+            if (p_ws_connect((RtSocket)handle, &sa, sizeof(sa)) == 0) {
+                n = p_ws_send((RtSocket)handle, buf, want, 0);
+                if (n >= 0) return n;
+                return -(int64_t)p_WSAGetLastError();
+            }
+        }
+        return -(int64_t)code;
+    }
+    return n;
+#endif
+}
+
+static int64_t rt_os_recvfrom(int64_t handle, char *buf, int64_t len) {
+#if defined(BONE_LINUX)
+    return rt_syscall6(SYS_recvfrom, handle, (int64_t)(intptr_t)buf, len,
+                       0, 0, 0);
+#else
+    int want = len > 0x40000000 ? 0x40000000 : (int)len;
+    int n = p_ws_recvfrom((RtSocket)handle, buf, want, 0, 0, 0);
+    if (n < 0) return -(int64_t)p_WSAGetLastError();
+    return n;
+#endif
+}
+
+/* ---- host resolution ---- */
+
+static int rt_parse_ipv4(const char *s, int64_t len, uint32_t *out) {
+    uint32_t parts[4];
+    int64_t i = 0;
+    for (int p = 0; p < 4; p++) {
+        if (i >= len || s[i] < '0' || s[i] > '9') return 0;
+        int64_t value = 0;
+        int digits = 0;
+        while (i < len && s[i] >= '0' && s[i] <= '9') {
+            value = value * 10 + (s[i] - '0');
+            if (value > 255) return 0;
+            i++;
+            digits++;
+        }
+        if (digits > 3) return 0;
+        /* Reject leading zeros ("010.0.0.1" is octal to some tools). */
+        if (digits > 1 && s[i - digits] == '0') return 0;
+        parts[p] = (uint32_t)value;
+        if (p < 3) {
+            if (i >= len || s[i] != '.') return 0;
+            i++;
+        }
+    }
+    if (i != len) return 0;
+    *out = (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
+    return 1;
+}
+
+static void rt_format_ipv4(uint32_t ip, char out[16]) {
+    int pos = 0;
+    for (int p = 3; p >= 0; p--) {
+        int value = (int)((ip >> (p * 8)) & 0xff);
+        char tmp[4];
+        int n = 0;
+        if (value == 0) tmp[n++] = '0';
+        char rev[4];
+        int r = 0;
+        while (value) {
+            rev[r++] = (char)('0' + value % 10);
+            value /= 10;
+        }
+        while (r) tmp[n++] = rev[--r];
+        for (int k = 0; k < n; k++) out[pos++] = tmp[k];
+        if (p) out[pos++] = '.';
+    }
+    out[pos] = '\0';
+}
+
+/* Validate a host string from Bone code. Returns its length, or -1
+ * with *err set. `host` must be NUL-terminated Bone string data. */
+static int64_t rt_check_host(BoneString *host, const char *ctx,
+                             int64_t *err) {
+    if (!host || host->len == 0) {
+        *err = rt_err_str(ctx, "host is empty");
+        return -1;
+    }
+    if ((int64_t)strlen(host->data) != host->len) {
+        *err = rt_err_str(ctx, "host contains a NUL byte");
+        return -1;
+    }
+    int64_t len = host->len;
+    if (len > 1 && host->data[len - 1] == '.') len--; /* trailing dot */
+    if (len > 253) {
+        *err = rt_err_str(ctx, "host name is too long");
+        return -1;
+    }
+    for (int64_t i = 0; i < len; i++) {
+        char c = host->data[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_';
+        if (!ok) {
+            if (c == ':')
+                *err = rt_err_str(ctx, "IPv6 is not supported yet");
+            else
+                *err = rt_err_str(ctx, "invalid character in host name");
+            return -1;
+        }
+    }
+    return len;
+}
+
+#if defined(BONE_LINUX)
+/* Read a whole small config file (/etc/hosts, /etc/resolv.conf).
+ * Returns a Bone String slot or 0. */
+static int64_t rt_read_config(const char *path) {
+    int64_t out = 0;
+    int64_t path_str = bone_rt_str_from_cstr(path);
+    if (bone_rt_file_read(path_str, (int64_t)(intptr_t)&out) != 0)
+        return 0;
+    return out;
+}
+
+static int rt_hosts_lookup(const char *host, int64_t host_len,
+                           uint32_t *out_ip) {
+    int64_t content = rt_read_config("/etc/hosts");
+    if (!content) return 0;
+    BoneString *text = rt_as_str(content);
+    int64_t i = 0;
+    while (i < text->len) {
+        int64_t line_start = i;
+        while (i < text->len && text->data[i] != '\n') i++;
+        int64_t line_end = i;
+        i++; /* skip newline */
+        /* Tokenise the line: first token IP, rest names; # comments. */
+        int64_t p = line_start;
+        uint32_t ip = 0;
+        int have_ip = 0;
+        while (p < line_end) {
+            while (p < line_end &&
+                   (text->data[p] == ' ' || text->data[p] == '\t' ||
+                    text->data[p] == '\r'))
+                p++;
+            if (p >= line_end || text->data[p] == '#') break;
+            int64_t tok_start = p;
+            while (p < line_end && text->data[p] != ' ' &&
+                   text->data[p] != '\t' && text->data[p] != '\r' &&
+                   text->data[p] != '#')
+                p++;
+            int64_t tok_len = p - tok_start;
+            if (!have_ip) {
+                if (!rt_parse_ipv4(text->data + tok_start, tok_len, &ip))
+                    break; /* not an IPv4 line */
+                have_ip = 1;
+            } else if (tok_len == host_len) {
+                int same = 1;
+                for (int64_t k = 0; k < tok_len; k++) {
+                    char a = text->data[tok_start + k];
+                    char b = host[k];
+                    if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+                    if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+                    if (a != b) same = 0;
+                }
+                if (same) {
+                    *out_ip = ip;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* Nameservers from /etc/resolv.conf (up to 3). Returns the count;
+ * falls back to 1.1.1.1 when the file has none. Search domains are
+ * not applied (documented). */
+static int rt_nameservers(uint32_t servers[3]) {
+    int count = 0;
+    int64_t content = rt_read_config("/etc/resolv.conf");
+    if (content) {
+        BoneString *text = rt_as_str(content);
+        int64_t i = 0;
+        while (i < text->len && count < 3) {
+            int64_t line_start = i;
+            while (i < text->len && text->data[i] != '\n') i++;
+            int64_t line_end = i;
+            i++;
+            int64_t p = line_start;
+            while (p < line_end &&
+                   (text->data[p] == ' ' || text->data[p] == '\t'))
+                p++;
+            const char *kw = "nameserver";
+            int match = 1;
+            for (int k = 0; k < 10; k++)
+                if (p + k >= line_end || text->data[p + k] != kw[k])
+                    match = 0;
+            if (!match) continue;
+            p += 10;
+            while (p < line_end &&
+                   (text->data[p] == ' ' || text->data[p] == '\t'))
+                p++;
+            int64_t tok_start = p;
+            while (p < line_end && text->data[p] != ' ' &&
+                   text->data[p] != '\t' && text->data[p] != '\r' &&
+                   text->data[p] != '#' && text->data[p] != ';')
+                p++;
+            uint32_t ip;
+            if (rt_parse_ipv4(text->data + tok_start, p - tok_start, &ip))
+                servers[count++] = ip;
+        }
+    }
+    if (count == 0) servers[count++] = (1u << 24) | (1u << 16) | (1u << 8) | 1u;
+    return count;
+}
+
+/* Decode a possibly-compressed DNS name at `pos`. Writes the dotted
+ * name (no trailing dot) into out[256] and returns the offset just
+ * past the name in the original stream, or -1 on malformed input. */
+static int64_t rt_dns_name(const unsigned char *msg, int64_t msg_len,
+                           int64_t pos, char out[256]) {
+    int64_t out_len = 0;
+    int64_t next = -1;
+    int jumps = 0;
+    for (;;) {
+        if (pos < 0 || pos >= msg_len) return -1;
+        unsigned char label_len = msg[pos];
+        if (label_len == 0) {
+            if (next < 0) next = pos + 1;
+            break;
+        }
+        if ((label_len & 0xc0) == 0xc0) {
+            if (pos + 1 >= msg_len) return -1;
+            int64_t target = ((label_len & 0x3f) << 8) | msg[pos + 1];
+            if (next < 0) next = pos + 2;
+            if (++jumps > 16) return -1;
+            pos = target;
+            continue;
+        }
+        if (label_len & 0xc0) return -1;
+        if (pos + 1 + label_len > msg_len) return -1;
+        if (out_len > 0) {
+            if (out_len + 1 >= 255) return -1;
+            out[out_len++] = '.';
+        }
+        if (out_len + label_len >= 255) return -1;
+        memcpy(out + out_len, msg + pos + 1, label_len);
+        out_len += label_len;
+        pos += 1 + label_len;
+    }
+    out[out_len] = '\0';
+    return next;
+}
+
+/* One DNS A query to one server. Returns 1 with *out_ip, 2 with a
+ * CNAME target in cname_out, 0 for no usable answer, -1 on error. */
+static int rt_dns_query(uint32_t server, const char *host, int64_t host_len,
+                        uint32_t *out_ip, char cname_out[256]) {
+    unsigned char query[512];
+    uint16_t txid = (uint16_t)(bone_rt_random_next() & 0xffff);
+    memset(query, 0, 12);
+    query[0] = (unsigned char)(txid >> 8);
+    query[1] = (unsigned char)txid;
+    query[2] = 0x01; /* RD */
+    query[5] = 1;    /* QDCOUNT */
+    int64_t pos = 12;
+    int64_t label_start = 0;
+    for (int64_t i = 0; i <= host_len; i++) {
+        if (i == host_len || host[i] == '.') {
+            int64_t label_len = i - label_start;
+            if (label_len == 0 || label_len > 63) return -1;
+            if (pos + 1 + label_len + 5 > (int64_t)sizeof(query)) return -1;
+            query[pos++] = (unsigned char)label_len;
+            memcpy(query + pos, host + label_start, (size_t)label_len);
+            pos += label_len;
+            label_start = i + 1;
+        }
+    }
+    query[pos++] = 0;
+    query[pos++] = 0; query[pos++] = 1; /* QTYPE A */
+    query[pos++] = 0; query[pos++] = 1; /* QCLASS IN */
+
+    int64_t handle;
+    if (rt_os_socket(RT_SOCK_UDP, &handle) != 0) return -1;
+    rt_os_set_timeout(handle, 2000);
+    /* Connected UDP: replies are peer-filtered by the kernel, and
+     * this also works in sandboxes that block unconnected sendto. */
+    RtSockaddrIn server_addr;
+    rt_sockaddr(&server_addr, server, 53);
+    if (rt_syscall3(SYS_connect, handle,
+                    (int64_t)(intptr_t)&server_addr,
+                    sizeof(server_addr)) != 0) {
+        rt_os_close_socket(handle);
+        return -1;
+    }
+    int64_t sent = rt_os_send(handle, (const char *)query, pos);
+    if (sent < 0) {
+        rt_os_close_socket(handle);
+        return -1;
+    }
+    unsigned char response[2048];
+    int64_t n = rt_os_recvfrom(handle, (char *)response, sizeof(response));
+    rt_os_close_socket(handle);
+    if (n < 12) return -1;
+    uint16_t resp_id = (uint16_t)((response[0] << 8) | response[1]);
+    if (resp_id != txid) return -1;
+    if (!(response[2] & 0x80)) return -1;      /* QR */
+    if (response[3] & 0x0f) return 0;          /* RCODE != 0 */
+    int64_t qd = (response[4] << 8) | response[5];
+    int64_t an = (response[6] << 8) | response[7];
+    int64_t p = 12;
+    char name[256];
+    for (int64_t q = 0; q < qd; q++) {
+        p = rt_dns_name(response, n, p, name);
+        if (p < 0 || p + 4 > n) return -1;
+        p += 4;
+    }
+    int found_cname = 0;
+    for (int64_t a = 0; a < an; a++) {
+        p = rt_dns_name(response, n, p, name);
+        if (p < 0 || p + 10 > n) return -1;
+        int64_t type = (response[p] << 8) | response[p + 1];
+        int64_t rdlen = (response[p + 8] << 8) | response[p + 9];
+        p += 10;
+        if (p + rdlen > n) return -1;
+        if (type == 1 /* A */ && rdlen == 4) {
+            *out_ip = ((uint32_t)response[p] << 24) |
+                      ((uint32_t)response[p + 1] << 16) |
+                      ((uint32_t)response[p + 2] << 8) |
+                      (uint32_t)response[p + 3];
+            return 1;
+        }
+        if (type == 5 /* CNAME */ && !found_cname) {
+            if (rt_dns_name(response, n, p, cname_out) >= 0)
+                found_cname = 1;
+        }
+        p += rdlen;
+    }
+    return found_cname ? 2 : 0;
+}
+
+static int rt_dns_lookup(const char *host, int64_t host_len,
+                         uint32_t *out_ip) {
+    uint32_t servers[3];
+    int n_servers = rt_nameservers(servers);
+    char current[256];
+    int64_t current_len = host_len;
+    if (current_len > 253) return 0;
+    memcpy(current, host, (size_t)current_len);
+    current[current_len] = '\0';
+    for (int chase = 0; chase < 4; chase++) {
+        int got_cname = 0;
+        char cname[256];
+        for (int s = 0; s < n_servers; s++) {
+            int r = rt_dns_query(servers[s], current, current_len,
+                                 out_ip, cname);
+            if (r == 1) return 1;
+            if (r == 2) {
+                got_cname = 1;
+                break;
+            }
+        }
+        if (!got_cname) return 0;
+        current_len = (int64_t)strlen(cname);
+        if (current_len == 0 || current_len > 253) return 0;
+        memcpy(current, cname, (size_t)current_len + 1);
+    }
+    return 0;
+}
+#endif /* BONE_LINUX */
+
+/* Resolve a validated host to an IPv4 address. Returns 0 ok, or an
+ * error String slot in *err. */
+static int rt_resolve_ipv4(BoneString *host, const char *ctx,
+                           uint32_t *out_ip, int64_t *err) {
+    int64_t len = rt_check_host(host, ctx, err);
+    if (len < 0) return -1;
+    const char *name = host->data;
+    if (rt_parse_ipv4(name, len, out_ip)) return 0;
+    /* All-numeric dotted forms that are not valid quads are errors,
+     * not DNS names ("127.1", "999.1.1.1"). */
+    int numeric = 1;
+    for (int64_t i = 0; i < len; i++)
+        if (!((name[i] >= '0' && name[i] <= '9') || name[i] == '.'))
+            numeric = 0;
+    if (numeric) {
+        *err = rt_err_str(ctx, "invalid IPv4 address");
+        return -1;
+    }
+    if (len == 9) {
+        const char *lh = "localhost";
+        int same = 1;
+        for (int i = 0; i < 9; i++) {
+            char c = name[i];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            if (c != lh[i]) same = 0;
+        }
+        if (same) {
+            *out_ip = (127u << 24) | 1u;
+            return 0;
+        }
+    }
+#if defined(BONE_LINUX)
+    if (rt_hosts_lookup(name, len, out_ip)) return 0;
+    if (rt_dns_lookup(name, len, out_ip)) return 0;
+#else
+    int64_t ws_err = rt_ws2_ensure();
+    if (ws_err) {
+        *err = rt_err_os(ctx, ws_err);
+        return -1;
+    }
+    /* getaddrinfo with a NUL-terminated copy of the (possibly
+     * trailing-dot-trimmed) name. Windows addrinfo layout:
+     * flags, family, socktype, protocol, addrlen, canonname, addr,
+     * next. */
+    char name_buf[256];
+    memcpy(name_buf, name, (size_t)len);
+    name_buf[len] = '\0';
+    struct {
+        int32_t flags;
+        int32_t family;
+        int32_t socktype;
+        int32_t protocol;
+        size_t addrlen;
+        char *canonname;
+        RtSockaddrIn *addr;
+        void *next;
+    } hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.family = 2;     /* AF_INET */
+    hints.socktype = 1;   /* SOCK_STREAM */
+    void *result = 0;
+    if (p_ws_getaddrinfo(name_buf, 0, &hints, &result) == 0 && result) {
+        /* Same layout as hints; ai_addr at the addr field offset. */
+        RtSockaddrIn *addr = *(RtSockaddrIn **)((char *)result +
+                                                offsetof(typeof(hints), addr));
+        int ok = 0;
+        if (addr && addr->family == 2) {
+            *out_ip = rt_swap32(addr->addr_be);
+            ok = 1;
+        }
+        p_ws_freeaddrinfo(result);
+        if (ok) return 0;
+    }
+#endif
+    RtStrBuf sb = {0, 0, 0};
+    rt_sb_put_cstr(&sb, ctx);
+    rt_sb_put_cstr(&sb, ": cannot resolve host '");
+    rt_sb_putn(&sb, name, len);
+    rt_sb_put_cstr(&sb, "'");
+    *err = rt_sb_finish(&sb);
+    return -1;
+}
+
+
+/* ---- public std.net API ---- */
+
+static RtSock *rt_sock_new(int64_t kind, int64_t handle, int64_t port) {
+    RtSock *s = (RtSock *)(intptr_t)bone_rt_alloc(sizeof(RtSock));
+    s->kind = kind;
+    s->handle = handle;
+    s->port = port;
+    return s;
+}
+
+/* Validate a handle argument. On failure returns NULL with *err set
+ * (an Err String); close calls pass ctx=NULL to stay silent. */
+static RtSock *rt_sock_check(int64_t v, int64_t kind, const char *ctx,
+                             const char *type_name, int64_t *err) {
+    RtSock *s = (RtSock *)(intptr_t)v;
+    if (!s || s->kind != kind) {
+        if (ctx) {
+            RtStrBuf sb = {0, 0, 0};
+            rt_sb_put_cstr(&sb, ctx);
+            rt_sb_put_cstr(&sb, ": invalid ");
+            rt_sb_put_cstr(&sb, type_name);
+            *err = rt_sb_finish(&sb);
+        }
+        return 0;
+    }
+    if (__atomic_load_n(&s->closed, __ATOMIC_ACQUIRE)) {
+        if (ctx) {
+            RtStrBuf sb = {0, 0, 0};
+            rt_sb_put_cstr(&sb, ctx);
+            rt_sb_put_cstr(&sb, ": ");
+            rt_sb_put_cstr(&sb, type_name);
+            rt_sb_put_cstr(&sb, " is closed");
+            *err = rt_sb_finish(&sb);
+        }
+        return 0;
+    }
+    return s;
+}
+
+static int rt_check_port(int64_t port, int allow_zero, const char *ctx,
+                         int64_t *err) {
+    if (port < (allow_zero ? 0 : 1) || port > 65535) {
+        *err = rt_err_str(ctx, allow_zero
+                                   ? "port must be between 0 and 65535"
+                                   : "port must be between 1 and 65535");
+        return -1;
+    }
+    return 0;
+}
+
+int64_t bone_rt_net_tcp_connect(int64_t host, int64_t port, int64_t out_ptr) {
+    const char *ctx = "net.tcp_connect";
+    int64_t err = 0;
+    if (rt_check_port(port, 0, ctx, &err) != 0)
+        return rt_err_out(out_ptr, err);
+    uint32_t ip;
+    if (rt_resolve_ipv4(rt_as_str(host), ctx, &ip, &err) != 0)
+        return rt_err_out(out_ptr, err);
+    int64_t handle;
+    int64_t code = rt_os_socket(RT_SOCK_TCP, &handle);
+    if (code) return rt_err_out(out_ptr, rt_err_os(ctx, code));
+    code = rt_os_connect(handle, ip, port);
+    if (code) {
+        rt_os_close_socket(handle);
+        return rt_err_out(out_ptr, rt_err_os(ctx, code));
+    }
+    rt_os_set_nodelay(handle);
+    RtSock *s = rt_sock_new(RT_KIND_TCP_STREAM, handle, 0);
+    return rt_ok_out(out_ptr, (int64_t)(intptr_t)s);
+}
+
+int64_t bone_rt_net_tcp_listen(int64_t port, int64_t out_ptr) {
+    const char *ctx = "net.tcp_listen";
+    int64_t err = 0;
+    if (rt_check_port(port, 1, ctx, &err) != 0)
+        return rt_err_out(out_ptr, err);
+    int64_t handle;
+    int64_t code = rt_os_socket(RT_SOCK_TCP, &handle);
+    if (code) return rt_err_out(out_ptr, rt_err_os(ctx, code));
+    code = rt_os_bind(handle, port, 1);
+    if (!code) code = rt_os_listen(handle);
+    if (code) {
+        rt_os_close_socket(handle);
+        return rt_err_out(out_ptr, rt_err_os(ctx, code));
+    }
+    RtSock *s = rt_sock_new(RT_KIND_TCP_LISTENER, handle,
+                            rt_os_bound_port(handle));
+    return rt_ok_out(out_ptr, (int64_t)(intptr_t)s);
+}
+
+int64_t bone_rt_net_listener_port(int64_t listener) {
+    RtSock *s = (RtSock *)(intptr_t)listener;
+    if (!s || s->kind != RT_KIND_TCP_LISTENER) return 0;
+    return s->port;
+}
+
+int64_t bone_rt_net_tcp_accept(int64_t listener, int64_t out_ptr) {
+    const char *ctx = "net.tcp_accept";
+    int64_t err = 0;
+    RtSock *l = rt_sock_check(listener, RT_KIND_TCP_LISTENER, ctx,
+                              "TcpListener", &err);
+    if (!l) return rt_err_out(out_ptr, err);
+    int64_t handle;
+    int64_t code = rt_os_accept(l->handle, &handle);
+    if (code) return rt_err_out(out_ptr, rt_err_os(ctx, code));
+    rt_os_set_nodelay(handle);
+    RtSock *s = rt_sock_new(RT_KIND_TCP_STREAM, handle, 0);
+    return rt_ok_out(out_ptr, (int64_t)(intptr_t)s);
+}
+
+int64_t bone_rt_net_tcp_read(int64_t stream, int64_t max, int64_t out_ptr) {
+    const char *ctx = "net.tcp_read";
+    int64_t err = 0;
+    RtSock *s = rt_sock_check(stream, RT_KIND_TCP_STREAM, ctx,
+                              "TcpStream", &err);
+    if (!s) return rt_err_out(out_ptr, err);
+    if (max <= 0)
+        return rt_err_out(out_ptr,
+                          rt_err_str(ctx, "max must be positive"));
+    /* One read returns at most 1 MiB however large max is; callers
+     * loop for more. This bounds the allocation. */
+    int64_t want = max > 1048576 ? 1048576 : max;
+    char *buf = (char *)(intptr_t)bone_rt_alloc(want);
+    int64_t n;
+    for (;;) {
+        n = rt_os_recv(s->handle, buf, want);
+        if (n != -4 /* EINTR */) break;
+    }
+    if (n < 0) {
+        bone_rt_free((int64_t)(intptr_t)buf);
+        return rt_err_out(out_ptr, rt_err_os(ctx, -n));
+    }
+    int64_t out = bone_rt_str_from_bytes((int64_t)(intptr_t)buf, n);
+    bone_rt_free((int64_t)(intptr_t)buf);
+    return rt_ok_out(out_ptr, out);
+}
+
+int64_t bone_rt_net_tcp_write(int64_t stream, int64_t data, int64_t out_ptr) {
+    const char *ctx = "net.tcp_write";
+    int64_t err = 0;
+    RtSock *s = rt_sock_check(stream, RT_KIND_TCP_STREAM, ctx,
+                              "TcpStream", &err);
+    if (!s) return rt_err_out(out_ptr, err);
+    BoneString *d = rt_as_str(data);
+    const char *bytes = d ? d->data : "";
+    int64_t len = d ? d->len : 0;
+    int64_t sent = 0;
+    while (sent < len) {
+        int64_t n = rt_os_send(s->handle, bytes + sent, len - sent);
+        if (n == -4) continue; /* EINTR */
+        if (n < 0) return rt_err_out(out_ptr, rt_err_os(ctx, -n));
+        if (n == 0)
+            return rt_err_out(out_ptr,
+                              rt_err_str(ctx, "connection closed"));
+        sent += n;
+    }
+    return rt_ok_out(out_ptr, sent);
+}
+
+static int64_t rt_sock_close(int64_t v, int64_t kind) {
+    RtSock *s = (RtSock *)(intptr_t)v;
+    if (!s || s->kind != kind) return 0; /* silent no-op */
+    int32_t expected = 0;
+    if (__atomic_compare_exchange_n(&s->closed, &expected, 1, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        rt_os_close_socket(s->handle);
+    return 0;
+}
+
+int64_t bone_rt_net_tcp_close(int64_t stream) {
+    return rt_sock_close(stream, RT_KIND_TCP_STREAM);
+}
+int64_t bone_rt_net_listener_close(int64_t listener) {
+    return rt_sock_close(listener, RT_KIND_TCP_LISTENER);
+}
+int64_t bone_rt_net_udp_close(int64_t socket) {
+    return rt_sock_close(socket, RT_KIND_UDP_SOCKET);
+}
+
+int64_t bone_rt_net_tcp_set_timeout(int64_t stream, int64_t ms,
+                                    int64_t out_ptr) {
+    const char *ctx = "net.tcp_set_timeout";
+    int64_t err = 0;
+    RtSock *s = rt_sock_check(stream, RT_KIND_TCP_STREAM, ctx,
+                              "TcpStream", &err);
+    if (!s) return rt_err_out(out_ptr, err);
+    int64_t code = rt_os_set_timeout(s->handle, ms);
+    if (code) return rt_err_out(out_ptr, rt_err_os(ctx, code));
+    return rt_ok_out(out_ptr, 0);
+}
+
+int64_t bone_rt_net_udp_bind(int64_t port, int64_t out_ptr) {
+    const char *ctx = "net.udp_bind";
+    int64_t err = 0;
+    if (rt_check_port(port, 1, ctx, &err) != 0)
+        return rt_err_out(out_ptr, err);
+    int64_t handle;
+    int64_t code = rt_os_socket(RT_SOCK_UDP, &handle);
+    if (code) return rt_err_out(out_ptr, rt_err_os(ctx, code));
+    code = rt_os_bind(handle, port, 0);
+    if (code) {
+        rt_os_close_socket(handle);
+        return rt_err_out(out_ptr, rt_err_os(ctx, code));
+    }
+    RtSock *s = rt_sock_new(RT_KIND_UDP_SOCKET, handle,
+                            rt_os_bound_port(handle));
+    return rt_ok_out(out_ptr, (int64_t)(intptr_t)s);
+}
+
+int64_t bone_rt_net_udp_port(int64_t socket) {
+    RtSock *s = (RtSock *)(intptr_t)socket;
+    if (!s || s->kind != RT_KIND_UDP_SOCKET) return 0;
+    return s->port;
+}
+
+int64_t bone_rt_net_udp_send(int64_t socket, int64_t host, int64_t port,
+                             int64_t data, int64_t out_ptr) {
+    const char *ctx = "net.udp_send";
+    int64_t err = 0;
+    RtSock *s = rt_sock_check(socket, RT_KIND_UDP_SOCKET, ctx,
+                              "UdpSocket", &err);
+    if (!s) return rt_err_out(out_ptr, err);
+    if (rt_check_port(port, 0, ctx, &err) != 0)
+        return rt_err_out(out_ptr, err);
+    uint32_t ip;
+    if (rt_resolve_ipv4(rt_as_str(host), ctx, &ip, &err) != 0)
+        return rt_err_out(out_ptr, err);
+    BoneString *d = rt_as_str(data);
+    const char *bytes = d ? d->data : "";
+    int64_t len = d ? d->len : 0;
+    if (len > 65507)
+        return rt_err_out(
+            out_ptr, rt_err_str(ctx, "datagram too large (max 65507 bytes)"));
+    int64_t n;
+    for (;;) {
+        n = rt_os_sendto(s->handle, bytes, len, ip, port);
+        if (n != -4) break;
+    }
+    if (n < 0) return rt_err_out(out_ptr, rt_err_os(ctx, -n));
+    return rt_ok_out(out_ptr, n);
+}
+
+int64_t bone_rt_net_udp_recv(int64_t socket, int64_t max, int64_t out_ptr) {
+    const char *ctx = "net.udp_recv";
+    int64_t err = 0;
+    RtSock *s = rt_sock_check(socket, RT_KIND_UDP_SOCKET, ctx,
+                              "UdpSocket", &err);
+    if (!s) return rt_err_out(out_ptr, err);
+    if (max <= 0)
+        return rt_err_out(out_ptr,
+                          rt_err_str(ctx, "max must be positive"));
+    int64_t want = max > 65536 ? 65536 : max;
+    char *buf = (char *)(intptr_t)bone_rt_alloc(want);
+    int64_t n;
+    for (;;) {
+        n = rt_os_recvfrom(s->handle, buf, want);
+        if (n != -4) break;
+    }
+    if (n < 0) {
+        bone_rt_free((int64_t)(intptr_t)buf);
+        return rt_err_out(out_ptr, rt_err_os(ctx, -n));
+    }
+    int64_t out = bone_rt_str_from_bytes((int64_t)(intptr_t)buf, n);
+    bone_rt_free((int64_t)(intptr_t)buf);
+    return rt_ok_out(out_ptr, out);
+}
+
+int64_t bone_rt_net_resolve(int64_t host, int64_t out_ptr) {
+    uint32_t ip;
+    int64_t err = 0;
+    if (rt_resolve_ipv4(rt_as_str(host), "net.resolve", &ip, &err) != 0)
+        return rt_err_out(out_ptr, err);
+    char buf[16];
+    rt_format_ipv4(ip, buf);
+    return rt_ok_out(out_ptr, bone_rt_str_from_cstr(buf));
+}
+
+/* ---- plain HTTP client ---- */
+
+typedef struct RtUrl {
+    char host[256];
+    int64_t host_len;
+    int64_t port;
+    int port_explicit;
+    RtStrBuf path; /* path + optional ?query, always starts with / */
+} RtUrl;
+
+static int rt_ci_starts_with(const char *s, int64_t len, const char *prefix) {
+    int64_t plen = (int64_t)strlen(prefix);
+    if (len < plen) return 0;
+    for (int64_t i = 0; i < plen; i++) {
+        char a = s[i], b = prefix[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+/* Parse an http:// URL. Returns 0 ok or an error String in *err.
+ * https gets the exact documented message. */
+static int rt_parse_url(const char *url, int64_t len, const char *ctx,
+                        RtUrl *out, int64_t *err) {
+    memset(out, 0, sizeof(*out));
+    out->port = 80;
+    if (rt_ci_starts_with(url, len, "https://")) {
+        *err = bone_rt_str_from_cstr("https not supported yet (no TLS)");
+        return -1;
+    }
+    if (!rt_ci_starts_with(url, len, "http://")) {
+        *err = rt_err_str(ctx, "URL must start with http://");
+        return -1;
+    }
+    for (int64_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)url[i];
+        if (c <= ' ' || c == 0x7f) {
+            *err = rt_err_str(ctx, "invalid character in URL");
+            return -1;
+        }
+    }
+    int64_t pos = 7;
+    int64_t auth_start = pos;
+    while (pos < len && url[pos] != '/' && url[pos] != '?' &&
+           url[pos] != '#')
+        pos++;
+    int64_t auth_end = pos;
+    /* Strip any userinfo (user@host): credentials are not sent. */
+    for (int64_t i = auth_start; i < auth_end; i++)
+        if (url[i] == '@') auth_start = i + 1;
+    if (auth_start < auth_end && url[auth_start] == '[') {
+        *err = rt_err_str(ctx, "IPv6 is not supported yet");
+        return -1;
+    }
+    int64_t colon = -1;
+    for (int64_t i = auth_start; i < auth_end; i++)
+        if (url[i] == ':') colon = i;
+    int64_t host_end = colon >= 0 ? colon : auth_end;
+    out->host_len = host_end - auth_start;
+    if (out->host_len == 0 || out->host_len > 253) {
+        *err = rt_err_str(ctx, "URL has no valid host");
+        return -1;
+    }
+    memcpy(out->host, url + auth_start, (size_t)out->host_len);
+    out->host[out->host_len] = '\0';
+    if (colon >= 0) {
+        if (colon + 1 >= auth_end) {
+            *err = rt_err_str(ctx, "URL has an empty port");
+            return -1;
+        }
+        int64_t port = 0;
+        for (int64_t i = colon + 1; i < auth_end; i++) {
+            if (url[i] < '0' || url[i] > '9') {
+                *err = rt_err_str(ctx, "URL has an invalid port");
+                return -1;
+            }
+            port = port * 10 + (url[i] - '0');
+            if (port > 65535) {
+                *err = rt_err_str(ctx, "URL port out of range");
+                return -1;
+            }
+        }
+        if (port == 0) {
+            *err = rt_err_str(ctx, "URL port out of range");
+            return -1;
+        }
+        out->port = port;
+        out->port_explicit = 1;
+    }
+    /* Path (fragment is dropped, never sent). */
+    int64_t path_end = len;
+    for (int64_t i = pos; i < len; i++)
+        if (url[i] == '#') {
+            path_end = i;
+            break;
+        }
+    if (pos >= path_end) {
+        rt_sb_put_cstr(&out->path, "/");
+    } else if (url[pos] == '?') {
+        rt_sb_put_cstr(&out->path, "/");
+        rt_sb_putn(&out->path, url + pos, path_end - pos);
+    } else {
+        rt_sb_putn(&out->path, url + pos, path_end - pos);
+    }
+    return 0;
+}
+
+static void rt_url_free(RtUrl *u) {
+    if (u->path.buf) bone_rt_free((int64_t)(intptr_t)u->path.buf);
+    u->path.buf = 0;
+    u->path.len = u->path.cap = 0;
+}
+
+/* Find the end of the header block: offset just past the blank line,
+ * or -1 if not complete yet. Accepts CRLF or bare LF endings. */
+static int64_t rt_http_header_end(const char *data, int64_t len) {
+    for (int64_t i = 0; i + 1 < len; i++) {
+        if (data[i] == '\n' && data[i + 1] == '\n') return i + 2;
+        if (i + 3 < len && data[i] == '\r' && data[i + 1] == '\n' &&
+            data[i + 2] == '\r' && data[i + 3] == '\n')
+            return i + 4;
+    }
+    return -1;
+}
+
+/* Case-insensitive header lookup in [headers, headers+len). On a
+ * match, value/value_len point at the trimmed value. */
+static int rt_http_header(const char *headers, int64_t len, const char *name,
+                          const char **value, int64_t *value_len) {
+    int64_t name_len = (int64_t)strlen(name);
+    int64_t i = 0;
+    /* Skip the status line. */
+    while (i < len && headers[i] != '\n') i++;
+    if (i < len) i++;
+    while (i < len) {
+        int64_t line_start = i;
+        while (i < len && headers[i] != '\n') i++;
+        int64_t line_end = i;
+        if (i < len) i++;
+        if (line_end > line_start && headers[line_end - 1] == '\r')
+            line_end--;
+        if (line_end == line_start) break;
+        int64_t colon = -1;
+        for (int64_t k = line_start; k < line_end; k++)
+            if (headers[k] == ':') {
+                colon = k;
+                break;
+            }
+        if (colon < 0) continue;
+        if (colon - line_start != name_len) continue;
+        int same = 1;
+        for (int64_t k = 0; k < name_len; k++) {
+            char a = headers[line_start + k], b = name[k];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) same = 0;
+        }
+        if (!same) continue;
+        int64_t v_start = colon + 1;
+        while (v_start < line_end &&
+               (headers[v_start] == ' ' || headers[v_start] == '\t'))
+            v_start++;
+        int64_t v_end = line_end;
+        while (v_end > v_start &&
+               (headers[v_end - 1] == ' ' || headers[v_end - 1] == '\t'))
+            v_end--;
+        *value = headers + v_start;
+        *value_len = v_end - v_start;
+        return 1;
+    }
+    return 0;
+}
+
+static int rt_http_value_contains_ci(const char *value, int64_t len,
+                                     const char *needle) {
+    int64_t nlen = (int64_t)strlen(needle);
+    for (int64_t i = 0; i + nlen <= len; i++) {
+        int same = 1;
+        for (int64_t k = 0; k < nlen; k++) {
+            char a = value[i + k], b = needle[k];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) same = 0;
+        }
+        if (same) return 1;
+    }
+    return 0;
+}
+
+/* Decode a chunked body. Returns 1 when the terminal chunk is
+ * complete (body in *out), 0 when more data is needed, -1 when the
+ * encoding is malformed. */
+static int rt_http_decode_chunked(const char *data, int64_t len,
+                                  RtStrBuf *out) {
+    int64_t pos = 0;
+    for (;;) {
+        /* Chunk-size line. */
+        int64_t line_end = -1;
+        for (int64_t i = pos; i < len; i++)
+            if (data[i] == '\n') {
+                line_end = i;
+                break;
+            }
+        if (line_end < 0) return 0;
+        int64_t size = 0;
+        int digits = 0;
+        for (int64_t i = pos; i < line_end; i++) {
+            char c = data[i];
+            if (c == ';' || c == '\r' || c == ' ' || c == '\t') break;
+            int digit;
+            if (c >= '0' && c <= '9') digit = c - '0';
+            else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+            else return -1;
+            size = size * 16 + digit;
+            if (size > (int64_t)64 * 1024 * 1024) return -1;
+            digits++;
+        }
+        if (!digits) return -1;
+        pos = line_end + 1;
+        if (size == 0) {
+            /* Trailer headers end with a blank line; a lone CRLF
+             * (the common case) completes immediately. */
+            if (pos >= len) return 0;
+            if (data[pos] == '\n') return 1;
+            if (pos + 1 < len && data[pos] == '\r' && data[pos + 1] == '\n')
+                return 1;
+            /* Trailers present: need the final blank line. */
+            return rt_http_header_end(data + pos - 1, len - pos + 1) >= 0
+                       ? 1
+                       : 0;
+        }
+        if (pos + size > len) return 0;
+        if (out) rt_sb_putn(out, data + pos, size);
+        pos += size;
+        /* Chunk data is followed by CRLF (or bare LF). */
+        if (pos < len && data[pos] == '\r') pos++;
+        if (pos >= len) return 0;
+        if (data[pos] != '\n') return -1;
+        pos++;
+    }
+}
+
+/* One HTTP request (no redirect following). On success returns 0
+ * with *status, the raw response in *response (headers+body) and
+ * *header_end set; on failure returns an error String. */
+static int64_t rt_http_once(const char *method, RtUrl *url,
+                            const char *body, int64_t body_len,
+                            const char *content_type, const char *ctx,
+                            int64_t *status, RtStrBuf *response,
+                            int64_t *header_end) {
+    int64_t host_slot = bone_rt_str_from_bytes(
+        (int64_t)(intptr_t)url->host, url->host_len);
+    uint32_t ip;
+    int64_t err = 0;
+    if (rt_resolve_ipv4(rt_as_str(host_slot), ctx, &ip, &err) != 0)
+        return err;
+    int64_t handle;
+    int64_t code = rt_os_socket(RT_SOCK_TCP, &handle);
+    if (code) return rt_err_os(ctx, code);
+    code = rt_os_connect(handle, ip, url->port);
+    if (code) {
+        rt_os_close_socket(handle);
+        return rt_err_os(ctx, code);
+    }
+    rt_os_set_nodelay(handle);
+    rt_os_set_timeout(handle, 30000);
+
+    RtStrBuf req = {0, 0, 0};
+    rt_sb_put_cstr(&req, method);
+    rt_sb_put_cstr(&req, " ");
+    rt_sb_putn(&req, url->path.buf, url->path.len);
+    rt_sb_put_cstr(&req, " HTTP/1.1\r\nHost: ");
+    rt_sb_putn(&req, url->host, url->host_len);
+    if (url->port != 80) {
+        rt_sb_put_cstr(&req, ":");
+        int64_t p = bone_rt_int_to_string(url->port);
+        rt_sb_put_str(&req, rt_as_str(p));
+    }
+    rt_sb_put_cstr(&req, "\r\nUser-Agent: Bone\r\nAccept: */*\r\n");
+    if (body) {
+        rt_sb_put_cstr(&req, "Content-Type: ");
+        rt_sb_put_cstr(&req, content_type);
+        rt_sb_put_cstr(&req, "\r\nContent-Length: ");
+        int64_t n = bone_rt_int_to_string(body_len);
+        rt_sb_put_str(&req, rt_as_str(n));
+        rt_sb_put_cstr(&req, "\r\n");
+    }
+    rt_sb_put_cstr(&req, "Connection: close\r\n\r\n");
+    if (body && body_len > 0) rt_sb_putn(&req, body, body_len);
+
+    int64_t sent = 0;
+    while (sent < req.len) {
+        int64_t n = rt_os_send(handle, req.buf + sent, req.len - sent);
+        if (n == -4) continue;
+        if (n <= 0) {
+            int64_t e = n < 0 ? rt_err_os(ctx, -n)
+                              : rt_err_str(ctx, "connection closed");
+            if (req.buf) bone_rt_free((int64_t)(intptr_t)req.buf);
+            rt_os_close_socket(handle);
+            return e;
+        }
+        sent += n;
+    }
+    if (req.buf) bone_rt_free((int64_t)(intptr_t)req.buf);
+
+    /* Read until the body is complete by its framing, or EOF. */
+    int64_t cap = (int64_t)64 * 1024 * 1024;
+    int64_t content_length = -1;
+    int chunked = 0;
+    *header_end = -1;
+    for (;;) {
+        if (*header_end >= 0) {
+            int64_t body_have = response->len - *header_end;
+            if (chunked) {
+                /* Probe without copying: chunk data is skipped by
+                 * size, so this stays cheap on large bodies. */
+                int done = rt_http_decode_chunked(
+                    response->buf + *header_end, body_have, 0);
+                if (done != 0) break;
+            } else if (content_length >= 0 && body_have >= content_length) {
+                break;
+            }
+        }
+        if (response->len > cap) {
+            rt_os_close_socket(handle);
+            return rt_err_str(ctx, "response too large (over 64 MiB)");
+        }
+        rt_sb_reserve(response, 16384);
+        int64_t n = rt_os_recv(handle, response->buf + response->len, 16384);
+        if (n == -4) continue;
+        if (n < 0) {
+            rt_os_close_socket(handle);
+            return rt_err_os(ctx, -n);
+        }
+        if (n == 0) break; /* EOF */
+        response->len += n;
+        if (*header_end < 0) {
+            *header_end = rt_http_header_end(response->buf, response->len);
+            if (*header_end >= 0) {
+                const char *value;
+                int64_t value_len;
+                if (rt_http_header(response->buf, *header_end,
+                                   "Content-Length", &value, &value_len)) {
+                    int64_t parsed = 0;
+                    int ok = value_len > 0;
+                    for (int64_t i = 0; i < value_len; i++) {
+                        if (value[i] < '0' || value[i] > '9') ok = 0;
+                        else {
+                            parsed = parsed * 10 + (value[i] - '0');
+                            if (parsed > cap) ok = 0;
+                        }
+                    }
+                    if (ok) content_length = parsed;
+                }
+                if (rt_http_header(response->buf, *header_end,
+                                   "Transfer-Encoding", &value, &value_len) &&
+                    rt_http_value_contains_ci(value, value_len, "chunked"))
+                    chunked = 1;
+            }
+        }
+    }
+    rt_os_close_socket(handle);
+
+    if (*header_end < 0)
+        return rt_err_str(ctx, "invalid HTTP response (no headers)");
+    /* Status line: HTTP/x.y NNN ... */
+    const char *data = response->buf;
+    if (!rt_ci_starts_with(data, response->len, "HTTP/"))
+        return rt_err_str(ctx, "invalid HTTP response (bad status line)");
+    int64_t i = 0;
+    while (i < *header_end && data[i] != ' ') i++;
+    while (i < *header_end && data[i] == ' ') i++;
+    int64_t code_value = 0;
+    int digits = 0;
+    while (i < *header_end && data[i] >= '0' && data[i] <= '9') {
+        code_value = code_value * 10 + (data[i] - '0');
+        i++;
+        digits++;
+    }
+    if (digits != 3)
+        return rt_err_str(ctx, "invalid HTTP response (bad status code)");
+    *status = code_value;
+    /* Remember framing for the caller via file-scope-free encoding:
+     * chunked/content-length are re-derived there from headers. */
+    (void)chunked;
+    (void)content_length;
+    return 0;
+}
+
+/* Resolve a redirect Location against the current URL, returning a
+ * new URL string slot. */
+static int64_t rt_http_redirect_url(RtUrl *current, const char *location,
+                                    int64_t location_len) {
+    RtStrBuf sb = {0, 0, 0};
+    if (rt_ci_starts_with(location, location_len, "http://") ||
+        rt_ci_starts_with(location, location_len, "https://")) {
+        rt_sb_putn(&sb, location, location_len);
+    } else if (location_len >= 2 && location[0] == '/' &&
+               location[1] == '/') {
+        rt_sb_put_cstr(&sb, "http:");
+        rt_sb_putn(&sb, location, location_len);
+    } else {
+        rt_sb_put_cstr(&sb, "http://");
+        rt_sb_putn(&sb, current->host, current->host_len);
+        if (current->port_explicit) {
+            rt_sb_put_cstr(&sb, ":");
+            int64_t p = bone_rt_int_to_string(current->port);
+            rt_sb_put_str(&sb, rt_as_str(p));
+        }
+        if (location_len > 0 && location[0] == '/') {
+            rt_sb_putn(&sb, location, location_len);
+        } else if (location_len > 0 && location[0] == '?') {
+            /* Query-only: keep the path, replace the query. */
+            int64_t path_len = current->path.len;
+            for (int64_t i = 0; i < current->path.len; i++)
+                if (current->path.buf[i] == '?') {
+                    path_len = i;
+                    break;
+                }
+            rt_sb_putn(&sb, current->path.buf, path_len);
+            rt_sb_putn(&sb, location, location_len);
+        } else {
+            /* Relative to the current path's directory. */
+            int64_t dir_len = 1;
+            for (int64_t i = 0; i < current->path.len; i++) {
+                if (current->path.buf[i] == '?') break;
+                if (current->path.buf[i] == '/') dir_len = i + 1;
+            }
+            rt_sb_putn(&sb, current->path.buf, dir_len);
+            rt_sb_putn(&sb, location, location_len);
+        }
+    }
+    return rt_sb_finish(&sb);
+}
+
+static int64_t rt_http_request(const char *method_in, int64_t url_slot,
+                               const char *body, int64_t body_len,
+                               const char *content_type, const char *ctx,
+                               int64_t out_ptr) {
+    BoneString *url_str = rt_as_str(url_slot);
+    if (!url_str || (int64_t)strlen(url_str->data) != url_str->len)
+        return rt_err_out(out_ptr, rt_err_str(ctx, "invalid URL"));
+    /* Current URL text (owned slot; replaced on redirect). */
+    int64_t current_url = url_slot;
+    const char *method = method_in;
+    const char *send_body = body;
+    int64_t send_len = body_len;
+    for (int redirect = 0;; redirect++) {
+        BoneString *cur = rt_as_str(current_url);
+        RtUrl url;
+        int64_t err = 0;
+        if (rt_parse_url(cur->data, cur->len, ctx, &url, &err) != 0)
+            return rt_err_out(out_ptr, err);
+        RtStrBuf response = {0, 0, 0};
+        int64_t status = 0;
+        int64_t header_end = -1;
+        int64_t failure = rt_http_once(method, &url, send_body, send_len,
+                                       content_type, ctx, &status,
+                                       &response, &header_end);
+        if (failure) {
+            if (response.buf)
+                bone_rt_free((int64_t)(intptr_t)response.buf);
+            rt_url_free(&url);
+            return rt_err_out(out_ptr, failure);
+        }
+        int is_redirect = status == 301 || status == 302 ||
+                          status == 303 || status == 307 || status == 308;
+        const char *location;
+        int64_t location_len;
+        if (is_redirect &&
+            rt_http_header(response.buf, header_end, "Location",
+                           &location, &location_len) &&
+            location_len > 0) {
+            if (redirect >= 5) {
+                if (response.buf)
+                    bone_rt_free((int64_t)(intptr_t)response.buf);
+                rt_url_free(&url);
+                return rt_err_out(
+                    out_ptr, rt_err_str(ctx, "too many redirects (over 5)"));
+            }
+            int64_t next_url =
+                rt_http_redirect_url(&url, location, location_len);
+            if (response.buf)
+                bone_rt_free((int64_t)(intptr_t)response.buf);
+            rt_url_free(&url);
+            current_url = next_url;
+            /* 303 always becomes GET; 301/302 turn POST into GET
+             * (browser behaviour); 307/308 keep method and body. */
+            if (status == 303 ||
+                ((status == 301 || status == 302) &&
+                 method[0] == 'P')) {
+                method = "GET";
+                send_body = 0;
+                send_len = 0;
+            }
+            continue;
+        }
+        if (status < 200 || status > 299) {
+            /* Err containing the status, with the reason phrase. */
+            RtStrBuf sb = {0, 0, 0};
+            rt_sb_put_cstr(&sb, "HTTP ");
+            int64_t line_end = 0;
+            while (line_end < header_end &&
+                   response.buf[line_end] != '\n')
+                line_end++;
+            int64_t i = 0;
+            while (i < line_end && response.buf[i] != ' ') i++;
+            while (i < line_end && response.buf[i] == ' ') i++;
+            int64_t phrase_end = line_end;
+            if (phrase_end > i && response.buf[phrase_end - 1] == '\r')
+                phrase_end--;
+            rt_sb_putn(&sb, response.buf + i, phrase_end - i);
+            int64_t msg = rt_sb_finish(&sb);
+            if (response.buf)
+                bone_rt_free((int64_t)(intptr_t)response.buf);
+            rt_url_free(&url);
+            return rt_err_out(out_ptr, msg);
+        }
+        /* Success: extract the body by its framing. */
+        const char *raw_body = response.buf + header_end;
+        int64_t raw_len = response.len - header_end;
+        const char *value;
+        int64_t value_len;
+        int chunked =
+            rt_http_header(response.buf, header_end, "Transfer-Encoding",
+                           &value, &value_len) &&
+            rt_http_value_contains_ci(value, value_len, "chunked");
+        int64_t result;
+        if (chunked) {
+            RtStrBuf decoded = {0, 0, 0};
+            int done = rt_http_decode_chunked(raw_body, raw_len, &decoded);
+            if (done != 1) {
+                if (decoded.buf)
+                    bone_rt_free((int64_t)(intptr_t)decoded.buf);
+                if (response.buf)
+                    bone_rt_free((int64_t)(intptr_t)response.buf);
+                rt_url_free(&url);
+                return rt_err_out(
+                    out_ptr,
+                    rt_err_str(ctx, done < 0
+                                        ? "malformed chunked response body"
+                                        : "incomplete chunked response body"));
+            }
+            result = rt_sb_finish(&decoded);
+        } else if (rt_http_header(response.buf, header_end,
+                                  "Content-Length", &value, &value_len)) {
+            int64_t want = 0;
+            int ok = value_len > 0;
+            for (int64_t i = 0; i < value_len; i++) {
+                if (value[i] < '0' || value[i] > '9') ok = 0;
+                else want = want * 10 + (value[i] - '0');
+            }
+            if (!ok || want > raw_len) {
+                if (response.buf)
+                    bone_rt_free((int64_t)(intptr_t)response.buf);
+                rt_url_free(&url);
+                return rt_err_out(
+                    out_ptr,
+                    rt_err_str(ctx, ok ? "incomplete response body"
+                                       : "invalid Content-Length"));
+            }
+            result = bone_rt_str_from_bytes((int64_t)(intptr_t)raw_body,
+                                            want);
+        } else {
+            result = bone_rt_str_from_bytes((int64_t)(intptr_t)raw_body,
+                                            raw_len);
+        }
+        if (response.buf) bone_rt_free((int64_t)(intptr_t)response.buf);
+        rt_url_free(&url);
+        return rt_ok_out(out_ptr, result);
+    }
+}
+
+int64_t bone_rt_net_http_get(int64_t url, int64_t out_ptr) {
+    return rt_http_request("GET", url, 0, 0, 0, "net.http_get", out_ptr);
+}
+
+int64_t bone_rt_net_http_post(int64_t url, int64_t body,
+                              int64_t content_type, int64_t out_ptr) {
+    const char *ctx = "net.http_post";
+    BoneString *ct = rt_as_str(content_type);
+    if (!ct || ct->len == 0 ||
+        (int64_t)strlen(ct->data) != ct->len)
+        return rt_err_out(out_ptr,
+                          rt_err_str(ctx, "invalid content type"));
+    for (int64_t i = 0; i < ct->len; i++)
+        if (ct->data[i] == '\r' || ct->data[i] == '\n')
+            return rt_err_out(out_ptr,
+                              rt_err_str(ctx, "invalid content type"));
+    BoneString *b = rt_as_str(body);
+    return rt_http_request("POST", url, b ? b->data : "",
+                           b ? b->len : 0, ct->data, ctx, out_ptr);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3027,17 +5931,21 @@ static uint64_t rt_rng_system_seed(void) {
 }
 
 int64_t bone_rt_random_seed(int64_t seed) {
+    rt_lock(&g_rng_lock);
     g_rng_state = seed == 0 ? 0 : (uint64_t)seed;
+    rt_unlock(&g_rng_lock);
     return 0;
 }
 
 int64_t bone_rt_random_next(void) {
+    rt_lock(&g_rng_lock);
     if (g_rng_state == 0) g_rng_state = rt_rng_system_seed();
     uint64_t x = g_rng_state;
     x ^= x >> 12;
     x ^= x << 25;
     x ^= x >> 27;
     g_rng_state = x;
+    rt_unlock(&g_rng_lock);
     return (int64_t)(x * 2685821657736338717ull);
 }
 
@@ -3541,7 +6449,7 @@ __asm__(
     "    and $-16, %rsp\n"         /* align for the call */
     "    call bone_rt_start_linux\n"
     "    mov %eax, %edi\n"         /* exit code */
-    "    mov $60, %eax\n"          /* SYS_exit */
+    "    mov $231, %eax\n"         /* SYS_exit_group */
     "    syscall\n"
     "    hlt\n"
     ".size _start, .-_start\n"
@@ -3647,7 +6555,7 @@ __asm__(
     "    and x9, x9, #-16\n"       /* align stack */
     "    mov sp, x9\n"
     "    bl bone_rt_start_linux\n"
-    "    mov x8, #93\n"            /* SYS_exit */
+    "    mov x8, #94\n"            /* SYS_exit_group */
     "    svc 0\n"
     "    brk #0\n"
     ".size _start, .-_start\n"

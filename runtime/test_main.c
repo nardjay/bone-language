@@ -7,10 +7,11 @@
  *
  * Build & run (Linux x86_64):
  *   clang --target=x86_64-unknown-linux-gnu -ffreestanding -nostdlib \
- *         -fno-stack-protector -O2 -c bone_runtime.c -o bone_runtime.o
+ *         -fno-stack-protector -O2 -fPIE -c bone_runtime.c -o bone_runtime.o
  *   clang --target=x86_64-unknown-linux-gnu -ffreestanding -nostdlib \
- *         -fno-stack-protector -O2 -c test_main.c -o test_main.o
- *   ld.lld -static bone_runtime.o test_main.o -o bone_rt_test
+ *         -fno-stack-protector -O2 -fPIE -c test_main.c -o test_main.o
+ *   ld.lld -pie --no-dynamic-linker -z noexecstack -z relro -z now \
+ *         bone_runtime.o test_main.o -o bone_rt_test
  *   printf 'hello line\nrest\n' | BONE_RT_TEST_ENV=hello \
  *       BONE_RT_TEST_STDIN=1 ./bone_rt_test arg1 "arg 2"
  *
@@ -117,6 +118,36 @@ int64_t bone_rt_math_round(int64_t bits);
 int64_t bone_rt_math_exp(int64_t bits);
 int64_t bone_rt_math_log(int64_t bits);
 int64_t bone_rt_getenv(int64_t name, int64_t found_ptr);
+int64_t bone_rt_net_tcp_connect(int64_t host, int64_t port, int64_t out_ptr);
+int64_t bone_rt_net_tcp_listen(int64_t port, int64_t out_ptr);
+int64_t bone_rt_net_listener_port(int64_t listener);
+int64_t bone_rt_net_tcp_accept(int64_t listener, int64_t out_ptr);
+int64_t bone_rt_net_tcp_read(int64_t stream, int64_t max, int64_t out_ptr);
+int64_t bone_rt_net_tcp_write(int64_t stream, int64_t data, int64_t out_ptr);
+int64_t bone_rt_net_tcp_close(int64_t stream);
+int64_t bone_rt_net_listener_close(int64_t listener);
+int64_t bone_rt_net_udp_bind(int64_t port, int64_t out_ptr);
+int64_t bone_rt_net_udp_port(int64_t socket);
+int64_t bone_rt_net_udp_send(int64_t socket, int64_t host, int64_t port,
+                             int64_t data, int64_t out_ptr);
+int64_t bone_rt_net_udp_recv(int64_t socket, int64_t max, int64_t out_ptr);
+int64_t bone_rt_net_udp_close(int64_t socket);
+int64_t bone_rt_net_resolve(int64_t host, int64_t out_ptr);
+int64_t bone_rt_net_http_get(int64_t url, int64_t out_ptr);
+int64_t bone_rt_thread_spawn(int64_t closure);
+int64_t bone_rt_thread_join(int64_t thread);
+int64_t bone_rt_channel_new(void);
+int64_t bone_rt_channel_send(int64_t channel, int64_t value);
+int64_t bone_rt_channel_recv(int64_t channel);
+int64_t bone_rt_channel_try_recv(int64_t channel, int64_t found_ptr);
+int64_t bone_rt_channel_close(int64_t channel);
+int64_t bone_rt_mutex_new(void);
+int64_t bone_rt_mutex_lock(int64_t mutex);
+int64_t bone_rt_mutex_unlock(int64_t mutex);
+int64_t bone_rt_atomic_new(int64_t value);
+int64_t bone_rt_atomic_load(int64_t atomic);
+int64_t bone_rt_atomic_add(int64_t atomic, int64_t delta);
+int64_t bone_rt_atomic_cas(int64_t atomic, int64_t expected, int64_t value);
 
 static int64_t S(const char *cstr) { return bone_rt_str_from_cstr(cstr); }
 static int64_t bits_of(double d) {
@@ -181,6 +212,33 @@ static int64_t rss_kb(void) {
         return digits ? value : -1;
     }
     return -1;
+}
+
+/* Fake Bone closures for spawn: env = { fn_ptr, capture0, ... }. */
+static int64_t test_send_closure(int64_t env) {
+    int64_t *slots = (int64_t *)(intptr_t)env;
+    bone_rt_channel_send(slots[1], slots[2]);
+    return 0;
+}
+static int64_t test_echo_closure(int64_t env) {
+    int64_t *slots = (int64_t *)(intptr_t)env;
+    int64_t conn = 0, data = 0, written = 0;
+    if (bone_rt_net_tcp_accept(slots[1],
+                               (int64_t)(intptr_t)&conn) != 0)
+        return 0;
+    if (bone_rt_net_tcp_read(conn, 1024, (int64_t)(intptr_t)&data) == 0)
+        bone_rt_net_tcp_write(conn, bone_rt_str_concat(S("echo:"), data),
+                              (int64_t)(intptr_t)&written);
+    bone_rt_net_tcp_close(conn);
+    return 0;
+}
+static int64_t make_closure(int64_t fn, int64_t capture0, int64_t capture1) {
+    int64_t env = bone_rt_alloc(24);
+    int64_t *slots = (int64_t *)(intptr_t)env;
+    slots[0] = fn;
+    slots[1] = capture0;
+    slots[2] = capture1;
+    return env;
 }
 
 int64_t bone_main_wants_args = 1;
@@ -645,6 +703,81 @@ int64_t bone_main_args(int64_t args) {
         show("read_line: ", line);
         check(str_is(line, "hello line"), "read_line");
     }
+
+    /* ---- threads: atomic / mutex / channel / spawn ---- */
+    int64_t atomic = bone_rt_atomic_new(10);
+    check(bone_rt_atomic_add(atomic, 5) == 15, "atomic_add returns new");
+    check(bone_rt_atomic_cas(atomic, 15, 99) == 1, "atomic_cas success");
+    check(bone_rt_atomic_cas(atomic, 15, 1) == 0, "atomic_cas failure");
+    check(bone_rt_atomic_load(atomic) == 99, "atomic_load");
+    int64_t mutex = bone_rt_mutex_new();
+    bone_rt_mutex_lock(mutex);
+    bone_rt_mutex_unlock(mutex);
+    check(1, "mutex lock/unlock");
+    int64_t channel = bone_rt_channel_new();
+    found = -1;
+    check(bone_rt_channel_try_recv(channel,
+                                   (int64_t)(intptr_t)&found) == 0 &&
+              found == 0,
+          "channel try_recv empty");
+    int64_t worker = bone_rt_thread_spawn(make_closure(
+        (int64_t)(intptr_t)&test_send_closure, channel, 42));
+    check(bone_rt_channel_recv(channel) == 42, "spawn closure channel");
+    bone_rt_thread_join(worker);
+    bone_rt_thread_join(worker); /* joining twice is a no-op */
+    check(1, "thread join twice");
+    bone_rt_channel_close(channel);
+    check(bone_rt_channel_try_recv(channel,
+                                   (int64_t)(intptr_t)&found) == 0 &&
+              found == 0,
+          "channel try_recv closed");
+
+    /* ---- net: resolve / https / tcp echo / udp / refused ---- */
+    int64_t out = 0;
+    check(bone_rt_net_resolve(S("localhost"),
+                              (int64_t)(intptr_t)&out) == 0 &&
+              str_is(out, "127.0.0.1"),
+          "resolve localhost");
+    check(bone_rt_net_http_get(S("https://example.com/"),
+                               (int64_t)(intptr_t)&out) == 1 &&
+              str_is(out, "https not supported yet (no TLS)"),
+          "https is Err");
+    int64_t listener = 0;
+    check(bone_rt_net_tcp_listen(0, (int64_t)(intptr_t)&listener) == 0,
+          "tcp_listen ephemeral");
+    int64_t port = bone_rt_net_listener_port(listener);
+    check(port > 0, "listener_port");
+    int64_t echo = bone_rt_thread_spawn(make_closure(
+        (int64_t)(intptr_t)&test_echo_closure, listener, 0));
+    int64_t conn = 0;
+    check(bone_rt_net_tcp_connect(S("127.0.0.1"), port,
+                                  (int64_t)(intptr_t)&conn) == 0,
+          "tcp_connect loopback");
+    check(bone_rt_net_tcp_write(conn, S("hello"),
+                                (int64_t)(intptr_t)&out) == 0 && out == 5,
+          "tcp_write");
+    check(bone_rt_net_tcp_read(conn, 1024,
+                               (int64_t)(intptr_t)&out) == 0 &&
+              str_is(out, "echo:hello"),
+          "tcp_read echo");
+    bone_rt_net_tcp_close(conn);
+    bone_rt_thread_join(echo);
+    bone_rt_net_listener_close(listener);
+    check(bone_rt_net_tcp_connect(S("127.0.0.1"), port,
+                                  (int64_t)(intptr_t)&out) == 1,
+          "connect refused is Err");
+    int64_t udp = 0;
+    check(bone_rt_net_udp_bind(0, (int64_t)(intptr_t)&udp) == 0,
+          "udp_bind ephemeral");
+    check(bone_rt_net_udp_send(udp, S("127.0.0.1"),
+                               bone_rt_net_udp_port(udp), S("ping"),
+                               (int64_t)(intptr_t)&out) == 0 && out == 4,
+          "udp_send loopback");
+    check(bone_rt_net_udp_recv(udp, 1024,
+                               (int64_t)(intptr_t)&out) == 0 &&
+              str_is(out, "ping"),
+          "udp_recv loopback");
+    bone_rt_net_udp_close(udp);
 
     bone_rt_print_str(S("checks: "));
     bone_rt_print_str(bone_rt_int_to_string(g_checks));

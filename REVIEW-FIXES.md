@@ -123,3 +123,13 @@ Remote deletes: none this pass.
 - [x] CONTRIBUTING.md + SECURITY.md.
 - [ ] GitHub presentation (description/topics/release/CI file) —
   owner-side, kit in docs/github-setup.md.
+
+## Addendum — v0.2.0-alpha
+
+The report above is the historical v0.1.0-alpha fix pass. Since then:
+package manager (path + git, no registry), `std.net` (plain HTTP, no
+TLS), and `std.thread` (channels/mutexes/atomics, no async) shipped
+in v0.2.0-alpha; see `CHANGELOG.md` and `docs/production-roadmap.md`
+for what production still needs. Items above that listed
+networking/threads/package manager as roadmap are superseded by that
+release.

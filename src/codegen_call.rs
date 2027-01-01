@@ -791,6 +791,124 @@ impl<'a> FnGen<'a> {
                 self.terminated = false;
                 Ok(vec)
             }
+            // ---- std.net ----
+            // Runtime ABI: bone_rt_net_*(args..., out_ptr) -> 0 ok /
+            // 1 err, with *out_ptr holding the Ok payload on success
+            // and the error String on failure (dynamic message).
+            "net.tcp_connect" | "net.tcp_listen" | "net.tcp_accept" | "net.tcp_read"
+            | "net.tcp_write" | "net.tcp_set_timeout" | "net.udp_bind" | "net.udp_send"
+            | "net.udp_recv" | "net.resolve" | "net.http_get" | "net.http_post" => {
+                let rt = match canon {
+                    "net.tcp_connect" => "bone_rt_net_tcp_connect",
+                    "net.tcp_listen" => "bone_rt_net_tcp_listen",
+                    "net.tcp_accept" => "bone_rt_net_tcp_accept",
+                    "net.tcp_read" => "bone_rt_net_tcp_read",
+                    "net.tcp_write" => "bone_rt_net_tcp_write",
+                    "net.tcp_set_timeout" => "bone_rt_net_tcp_set_timeout",
+                    "net.udp_bind" => "bone_rt_net_udp_bind",
+                    "net.udp_send" => "bone_rt_net_udp_send",
+                    "net.udp_recv" => "bone_rt_net_udp_recv",
+                    "net.resolve" => "bone_rt_net_resolve",
+                    "net.http_get" => "bone_rt_net_http_get",
+                    _ => "bone_rt_net_http_post",
+                };
+                let mut vals = self.arg_vals(b, args)?;
+                if canon == "net.http_post" && vals.len() == 2 {
+                    // 2-argument form: default content type.
+                    vals.push(self.string_ptr(b, "text/plain")?);
+                }
+                let (err_code, payload) = self.call_rt_found(b, rt, &vals)?;
+                self.make_result_dyn(b, err_code, payload)
+            }
+            "net.listener_port" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_net_listener_port", &vals)
+            }
+            "net.udp_port" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_net_udp_port", &vals)
+            }
+            "net.tcp_close" | "net.listener_close" | "net.udp_close" => {
+                let rt = match canon {
+                    "net.tcp_close" => "bone_rt_net_tcp_close",
+                    "net.listener_close" => "bone_rt_net_listener_close",
+                    _ => "bone_rt_net_udp_close",
+                };
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, rt, &vals)?;
+                Ok(self.const_i64(b, 0))
+            }
+            // ---- std.thread ----
+            "thread.spawn" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_thread_spawn", &vals)
+            }
+            "thread.join" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_thread_join", &vals)?;
+                Ok(self.const_i64(b, 0))
+            }
+            "thread.sleep_ms" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_sleep_ms", &vals)?;
+                Ok(self.const_i64(b, 0))
+            }
+            "thread.yield" => {
+                self.call_rt(b, "bone_rt_thread_yield", &[])?;
+                Ok(self.const_i64(b, 0))
+            }
+            "thread.channel" => self.call_rt(b, "bone_rt_channel_new", &[]),
+            "thread.send" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_channel_send", &vals)?;
+                Ok(self.const_i64(b, 0))
+            }
+            "thread.recv" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_channel_recv", &vals)
+            }
+            "thread.try_recv" => {
+                let vals = self.arg_vals(b, args)?;
+                let (val, found) = self.call_rt_found(b, "bone_rt_channel_try_recv", &vals)?;
+                self.make_option(b, val, found)
+            }
+            "thread.channel_close" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_channel_close", &vals)?;
+                Ok(self.const_i64(b, 0))
+            }
+            "thread.mutex_new" => self.call_rt(b, "bone_rt_mutex_new", &[]),
+            "thread.mutex_lock" | "thread.lock" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_mutex_lock", &vals)?;
+                Ok(self.const_i64(b, 0))
+            }
+            "thread.mutex_unlock" | "thread.unlock" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_mutex_unlock", &vals)?;
+                Ok(self.const_i64(b, 0))
+            }
+            "thread.atomic_new" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_atomic_new", &vals)
+            }
+            "thread.atomic_load" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_atomic_load", &vals)
+            }
+            "thread.atomic_store" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_atomic_store", &vals)?;
+                Ok(self.const_i64(b, 0))
+            }
+            "thread.atomic_add" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_atomic_add", &vals)
+            }
+            "thread.atomic_cas" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_atomic_cas", &vals)
+            }
             // ---- std.sys ----
             "sys.getenv" => {
                 let name = self.expr(b, &args[0].value)?;
@@ -823,6 +941,23 @@ impl<'a> FnGen<'a> {
         b.seal_block(end);
         self.terminated = false;
         let payload = b.use_var(result);
+        self.store_slot(b, obj, 1, payload);
+        Ok(obj)
+    }
+
+    /// Result where the runtime already wrote the correct payload
+    /// (Ok value, or the dynamic error String) into the out slot:
+    /// tag is 1 for Ok / 0 for Err, payload passes through unchanged.
+    pub fn make_result_dyn(
+        &mut self,
+        b: &mut FunctionBuilder,
+        err_code: Val,
+        payload: Val,
+    ) -> BResult<Val> {
+        let obj = self.alloc_slots(b, 2)?;
+        let zero = self.const_i64(b, 0);
+        let is_ok = self.icmp(b, IntCC::Equal, err_code, zero);
+        self.store_slot(b, obj, 0, is_ok);
         self.store_slot(b, obj, 1, payload);
         Ok(obj)
     }

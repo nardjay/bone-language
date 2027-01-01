@@ -2,7 +2,46 @@
 
 All notable changes to Bone are documented here.
 
-## Unreleased
+## v0.2.0-alpha
+
+Package manager, networking, and threads — the three headline
+additions since v0.1.0-alpha, each with its honest subset stated:
+
+- **Package manager**: `bone.toml` ([package] name/version/edition,
+  [dependencies] as path or git with rev/tag/branch), deterministic
+  `bone.lock` with checksums, git dependency cache in `~/.cache/bone`.
+  New commands `bone init` and
+  `bone add <name> --path <dir>` / `--git <url> [--rev|--tag|--branch]`;
+  `bone build`/`run`/`check`/`test` resolve dependencies and
+  `import depname.module` works with `pub` visibility enforced.
+  **No central registry yet** — path + git only, and a version-only
+  dependency is an honest error. See `docs/package-manager.md`.
+- **`std.net`**: TCP (`tcp_connect`, `tcp_listen` with port 0 =
+  ephemeral, `listener_port`, `tcp_accept`, `tcp_read` where empty =
+  EOF, `tcp_write`, `tcp_close`, `listener_close`, `tcp_set_timeout`),
+  UDP (`udp_bind`, `udp_port`, `udp_send`, `udp_recv`, `udp_close`),
+  `resolve` (IPv4 DNS), and `http_get`/`http_post`. Types
+  `TcpStream`/`TcpListener`/`UdpSocket`; fallible calls return
+  `Result<_, String>`. **Plain HTTP only — no TLS/https yet**; a
+  non-2xx status is `Err`. New examples: `http_server`, `http_client`.
+- **`std.thread`**: OS threads via `spawn(fn() -> Unit)`/`join`,
+  `sleep_ms`/`yield`, typed `channel<T>` (`send`, blocking `recv`,
+  `try_recv`, `channel_close`), `mutex_new`/`lock`/`unlock`, and
+  atomics (`atomic_new`/`load`/`store`/`add`/`cas`). Channels,
+  mutexes, and atomics are the safe paths; mutating a shared
+  Vec/Map/String across threads is a documented data race (no borrow
+  checker yet). No async. New example: `threads`.
+- Version bumped to 0.2.0 (`Cargo.toml`) / `bone 0.2.0-alpha` (CLI);
+  README/FEATURES/LANGUAGE and the website updated, including new
+  tutorial steps (packages, networking, threads) and
+  `docs/production-roadmap.md` (TLS, registry, async, LSP, AST
+  formatter, Stage 2 codegen, CI/release/hardware verification).
+- Platform verification is unchanged: Linux x86_64 natively verified,
+  Windows x86_64 under Wine locally only, Linux ARM64 under QEMU
+  locally only, GitHub CI implemented locally only (not committed,
+  never executed). See the matrix in `README.md`.
+
+Also included in this release, landed since v0.1.0-alpha:
 
 Engineering review #2 fixes (7.5/10 static review):
 

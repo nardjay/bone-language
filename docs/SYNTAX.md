@@ -1,7 +1,7 @@
 # Bone Language — Syntax Plan v2 (Indent Style)
 
 Status: Style B chosen by user 2027-01-01 — indent, walang braces. This is
-the syntax the Bone v0.1.0 alpha compiler implements (see `../LANGUAGE.md`
+the syntax the Bone v0.2.0-alpha compiler implements (see `../LANGUAGE.md`
 for what works today). The superseded braces draft is archived at
 `archive/SYNTAX-braces-v1.md`.
 Design goals: mabilis (fast), madaya (low-level trick power), secured na nakakamatay (literally "secured to a deadly degree"; precisely: memory safety by default, with explicit unsafe escape hatches), madali sa tao at AI (easy for humans and AI).

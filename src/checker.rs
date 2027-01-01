@@ -252,7 +252,28 @@ pub fn check(program: &Program) -> BResult<Checked> {
     })
 }
 
-const STD_MODULES: &[&str] = &["math", "string", "list", "map", "file", "json", "time", "random", "test", "sys"];
+const STD_MODULES: &[&str] = &[
+    "math", "string", "list", "map", "file", "json", "time", "random", "test", "sys", "net",
+    "thread",
+];
+
+/// Opaque handle types provided by std.net / std.thread. They are
+/// usable in annotations (`let s: TcpStream = ...`, `Channel<Int>`)
+/// without an import of the type itself; the values only come from
+/// the std functions. The names are reserved: a user struct/enum with
+/// one of these names does not shadow the builtin handle type in
+/// annotations. Arity is the number of type arguments.
+pub(crate) fn std_handle_type_arity(name: &str) -> Option<usize> {
+    match name {
+        "TcpStream" | "TcpListener" | "UdpSocket" | "Thread" | "Mutex" | "Atomic" => Some(0),
+        "Channel" => Some(1),
+        _ => None,
+    }
+}
+
+pub(crate) fn std_handle_type(name: &str) -> Type {
+    Type::Named(name.to_string(), vec![])
+}
 
 /// Flatten an ident/field chain into path segments: `game.player` ->
 /// ["game", "player"]. None for anything else (calls, indexes, ...).
@@ -791,6 +812,17 @@ impl Checker {
                     .collect::<BResult<_>>()?;
                 if name.contains("::") || generics.contains(name) {
                     Type::Named(name.clone(), args)
+                } else if let Some(want) = std_handle_type_arity(name) {
+                    if args.len() != want {
+                        return Err(Diagnostic::new(span.clone(), "E3008",
+                            format!("{} takes {} type argument(s), found {}", name, want, args.len()))
+                            .hint(if want == 1 {
+                                format!("write {}<Int> with the element type", name)
+                            } else {
+                                format!("write {} with no type arguments", name)
+                            }));
+                    }
+                    Type::Named(name.clone(), args)
                 } else {
                     let segments: Vec<String> = name.split('.').map(|s| s.to_string()).collect();
                     match self.resolve_type_in(from_module, &segments) {
@@ -944,7 +976,8 @@ impl Checker {
                     && matches!(
                         dotted,
                         "String" | "Int" | "Float" | "Bool" | "Char" | "Vec" | "Map" | "Option"
-                            | "Result" | "Json"
+                            | "Result" | "Json" | "TcpStream" | "TcpListener" | "UdpSocket"
+                            | "Thread" | "Mutex" | "Atomic" | "Channel"
                     )
                 {
                     Ok(dotted.to_string())

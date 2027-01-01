@@ -1,0 +1,33 @@
+import std.net
+
+// A tiny plain-HTTP server.
+//
+//   bone run examples/http_server.bone              // ephemeral port, 1 request
+//   bone run examples/http_server.bone -- 8080 10   // port 8080, 10 requests
+//
+// It prints "listening on PORT" first (so scripts can read the
+// ephemeral port), answers each request with a small text body that
+// names the requested path, then exits after the requested number
+// of requests. Try it with curl or examples/http_client.bone.
+
+fn handle(conn: TcpStream):
+    let request = net.tcp_read(conn, 8192).unwrap_or("")
+    let parts = request.split(" ")
+    let path = parts[1] if parts.len() > 1 else "/"
+    let body = "Hello from Bone! You asked for {path}\n"
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {body.len()}\r\nConnection: close\r\n\r\n" + body
+    net.tcp_write(conn, response).unwrap()
+    net.tcp_close(conn)
+
+fn main(args: Vec<String>):
+    let port = parse_int(args[0]).unwrap_or(0) if args.len() > 0 else 0
+    let count = parse_int(args[1]).unwrap_or(1) if args.len() > 1 else 1
+    let listener = net.tcp_listen(port).unwrap()
+    println("listening on {net.listener_port(listener)}")
+    let mut served = 0
+    while served < count:
+        let conn = net.tcp_accept(listener).unwrap()
+        handle(conn)
+        served += 1
+    net.listener_close(listener)
+    println("served {served} request(s)")

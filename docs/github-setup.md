@@ -62,47 +62,57 @@ Note: the loader command in the workflow is `wine`, not `wine64`
 (Ubuntu's `wine64` package ships no `wine64` command). The local file
 already has this fix — paste it as-is, do not "correct" it back.
 
-## 3. Release v0.1.0 (alpha)
+## 3. Release v0.2.0 (alpha)
 
 Repo page → **Releases** (right sidebar) → **Draft a new release**.
+(If the earlier v0.1.0 release was never published, publish v0.2.0
+directly — v0.1.0-alpha remains documented in `CHANGELOG.md`.)
 
-- Tag: `v0.1.0` (choose **Create new tag: v0.1.0 on publish**)
+- Tag: `v0.2.0` (choose **Create new tag: v0.2.0 on publish**)
 - Target: `main`
 - Title:
 
   ```text
-  Bone v0.1.0 — alpha
+  Bone v0.2.0 — alpha
   ```
 
 - Check **Set as a pre-release**.
 - Description (paste exactly):
 
   ```markdown
-  First public alpha of Bone, a serious general-purpose programming
-  language aiming to be fast ("mabilis"), "madaya" (explicit low-level
-  trick power), memory-safe by default with explicit unsafe escape
-  hatches, and easy for humans and AI ("madali sa tao at AI").
+  Bone v0.2.0-alpha: an early-alpha, experimental general-purpose
+  programming language aiming to be fast ("mabilis"), "madaya"
+  (explicit low-level trick power), memory-safe by default with
+  explicit unsafe escape hatches, and easy for humans and AI
+  ("madali sa tao at AI"). Not production-ready.
 
   - Style B indent syntax (no braces, no semicolons), `.bone` files
   - Direct to native machine code: lexer → parser → type checker →
     Cranelift → linker → standalone executable. No VM, no interpreter,
     no transpiling.
+  - New: package manager (`bone.toml` + deterministic `bone.lock`,
+    path + git dependencies, `bone init`/`bone add`) — no central
+    registry yet.
+  - New: `std.net` — TCP/UDP, IPv4 DNS, plain HTTP get/post. No
+    TLS/https yet; non-2xx is Err.
+  - New: `std.thread` — OS threads, channels, mutexes, atomics.
+    Shared Vec/Map/String mutation across threads is a data race
+    (no borrow checker yet). No async.
   - Targets: Linux x86_64 (static PIE, ASLR), Windows x86_64 `.exe`,
-    Linux ARM64 (static PIE). Player example verified running natively
-    on Linux x86_64; Windows x86_64 executed locally under Wine only
-    and Linux ARM64 locally under QEMU only — neither verified on
-    physical hardware, and GitHub CI not yet run (workflow not yet
-    committed to GitHub).
+    Linux ARM64 (static PIE). Linux x86_64 verified running natively;
+    Windows x86_64 executed locally under Wine only and Linux ARM64
+    locally under QEMU only — neither verified on physical hardware,
+    and GitHub CI not yet run (workflow not yet committed to GitHub).
   - Structs/enums/traits/generics/closures, Option/Result + `?`,
-    modules with per-module function + type namespacing, macros,
-    comptime subset, unsafe/raw pointers/FFI, stdlib (math, string,
-    list, map, file, JSON, time, random, test, sys).
-  - Runtime safety checks (overflow, bounds, division, cast) panic with
-    file:line, exit 101. Stack-depth guard instead of segfault.
+    modules with per-module namespacing, macros, comptime subset,
+    unsafe/raw pointers/FFI, stdlib (math, string, list, map, file,
+    JSON, time, random, test, sys, net, thread).
+  - Runtime safety checks (overflow, bounds, division, cast) panic
+    with file:line, exit 101. Stack-depth guard instead of segfault.
 
   Honest alpha limits: `asm!` is `asm!("nop")`-only, comptime is a
   subset, macros are expression-only, static trait dispatch only, no
-  borrow checker/async/threads/networking/package manager yet, real
+  borrow checker/async/TLS/registry/language server yet, real
   physical Windows/ARM64 hardware not yet verified (Wine/QEMU locally
   only), GitHub CI not yet committed or executed.
 
@@ -110,7 +120,7 @@ Repo page → **Releases** (right sidebar) → **Draft a new release**.
   The compiler binary is Linux x86_64.
   ```
 
-- Attach `Bone-v0.1.0-alpha.zip` if you have it (drag into the
+- Attach `Bone-v0.2.0-alpha.zip` if you have it (drag into the
   **Attach binaries** box), then **Publish release**.
 
 ## After these steps

@@ -1,4 +1,4 @@
-# Bone v0.1.0 (alpha) — Feature / Status List
+# Bone v0.2.0 (alpha) — Feature / Status List
 
 Honest status of every spec item. Nothing is faked: a feature is either
 implemented and tested, a real documented subset, or listed as not-yet.
@@ -6,7 +6,15 @@ implemented and tested, a real documented subset, or listed as not-yet.
 ## Implemented and tested
 
 ### Toolchain
-- `bone new` — project scaffold (main.bone + bone.toml), runnable immediately
+- `bone new <name>` / `bone init` — project scaffold (main.bone +
+  bone.toml), runnable immediately
+- Package manager: `bone add <name> --path <dir>` /
+  `--git <url> [--rev|--tag|--branch]`; `bone build`/`run`/`check`/`test`
+  resolve dependencies from `bone.toml` ([package] name/version/edition,
+  [dependencies] path or git), write a deterministic `bone.lock` with
+  checksums, cache git deps in `~/.cache/bone`, import as
+  `import depname.module`. No central registry yet — version-only
+  dependencies error honestly (see `docs/package-manager.md`)
 - `bone run` — compile to native code and run (host Linux x86_64), `-- args`
 - `bone build --target linux|windows|arm64` — cross-compile native executables
 - `bone check` / `bone check --json` — type-check, machine-readable diagnostics
@@ -63,11 +71,21 @@ implemented and tested, a real documented subset, or listed as not-yet.
 - `std.random` — seed/next/range/float/choice/shuffle (deterministic per seed)
 - `std.test` — assert/assert_eq
 - `std.sys` — exit/getenv/platform/arch
+- `std.net` — TCP (`tcp_connect`/`tcp_listen` (0 = ephemeral port)/
+  `listener_port`/`tcp_accept`/`tcp_read` (empty = EOF)/`tcp_write`/
+  `tcp_close`/`listener_close`/`tcp_set_timeout`), UDP (`udp_bind`/
+  `udp_port`/`udp_send`/`udp_recv`/`udp_close`), `resolve` (IPv4 DNS),
+  `http_get`/`http_post` (plain HTTP only, non-2xx = `Err`). Types
+  `TcpStream`/`TcpListener`/`UdpSocket`; fallible calls return
+  `Result<_, String>`
+- `std.thread` — `spawn(fn() -> Unit)`/`join`, `sleep_ms`/`yield`,
+  `channel<T>` with `send`/`recv` (blocks)/`try_recv`/`channel_close`,
+  `mutex_new`/`lock`/`unlock`, `atomic_new`/`load`/`store`/`add`/`cas`
 - Methods on String/Vec/Map/Option/Result/Json/Int/Float/Bool/Char/array
 
 ## Real subsets (documented limits)
 
-- `asm!` — only `asm!("nop")` in v0.1.0, on all targets. Any other asm is a
+- `asm!` — only `asm!("nop")` in v0.2.0-alpha, on all targets. Any other asm is a
   clear compile error, never faked.
 - `comptime` — const values and in-function `let x = comptime:` blocks with
   let-lines + a final value. Const evaluator covers literals, consts,
@@ -92,14 +110,23 @@ implemented and tested, a real documented subset, or listed as not-yet.
   NXCompat + DynamicBase + HighEntropyVA.
 - Memory: bump + free-list arena for small allocations (16 MiB chunks kept
   until exit); allocations ≥256 KiB use a dedicated OS mapping and return
-  to the OS on free (`munmap`/`VirtualFree`). Single-threaded, no GC.
+  to the OS on free (`munmap`/`VirtualFree`). No GC.
+- Networking subset: plain HTTP only (no TLS/https), IPv4 DNS, no
+  HTTP/2, no connection pooling — `http_get`/`http_post` are one-shot
+  request/response helpers, non-2xx is `Err`.
+- Threads subset: OS threads exist, but there is no borrow checker, so
+  the compiler cannot stop data races. Mutating a shared
+  Vec/Map/String from two threads is a data race (undefined behavior);
+  channels, mutexes, and atomics are the safe paths. No async.
+- Package manager subset: path + git dependencies only, no central
+  registry, no version solver — a version-only dependency is an error.
 - Capability-style stdlib is represented by explicit `import std.file` etc.;
   no separate capability declaration system yet.
 - Recursion depth guard: call depth limit 10000 with a clean panic (exit
   101). Depth-based, not byte-based — very large frames reduce headroom.
 - Pointer-pointer subtraction: cast to Int for pointer difference in this alpha.
 
-## Not yet (roadmap, not in v0.1.0)
+## Not yet (roadmap, not in v0.2.0-alpha)
 
 - Self-hosting Stage 2–3 — Stage 1 frontend (lexer/parser/checker in
   Bone, `selfhost/`) passes 141/141 comparisons against Stage 0 across
@@ -110,9 +137,10 @@ implemented and tested, a real documented subset, or listed as not-yet.
   Cranelift, so Bone does not yet compile itself
 - Full inline assembly per target
 - Full comptime (arbitrary code at compile time)
-- Dynamic trait objects, async, threads, networking stdlib
-- Package manager / dependency system
-- Language server / editor tooling
+- Dynamic trait objects, async
+- TLS/https, HTTP/2, IPv6 DNS
+- Central package registry / version solver
+- Language server / editor tooling (see `docs/production-roadmap.md`)
 - Windows ARM64 target (ARM64 here is Linux ARM64)
 - Borrow checker / lifetimes — this alpha uses heap values + allocator instead
 

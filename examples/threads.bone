@@ -1,0 +1,63 @@
+import std.thread
+
+// Real OS threads: parallel sum over a channel, an exact mutex
+// counter, and an atomic counter. Channels, mutexes, and atomics
+// are the safe ways to share data; mutating a shared Vec/Map/String
+// from two threads is a data race (there is no borrow checker yet).
+//
+// Closures capture by value, so each worker closure carries its own
+// copy of the channel/mutex/atomic handle (the handle itself is
+// shared, which is the point).
+
+fn sum_range(ch: Channel<Int>, lo: Int, hi: Int):
+    let mut total = 0
+    for i in lo..hi:
+        total += i
+    thread.send(ch, total)
+
+fn count_up(m: Mutex, mut box: Vec<Int>, n: Int):
+    let mut i = 0
+    while i < n:
+        thread.mutex_lock(m)
+        box.set(0, box[0] + 1)
+        thread.mutex_unlock(m)
+        i += 1
+
+fn atomic_up(a: Atomic, n: Int):
+    let mut i = 0
+    while i < n:
+        thread.atomic_add(a, 1)
+        i += 1
+
+fn main():
+    // Parallel sum of 0..400000 across 4 threads, via a channel.
+    let ch: Channel<Int> = thread.channel()
+    let mut workers: Vec<Thread> = []
+    for w in 0..4:
+        let lo = w * 100000
+        workers.push(thread.spawn(|| sum_range(ch, lo, lo + 100000)))
+    let mut total = 0
+    for _ in 0..4:
+        total += thread.recv(ch)
+    for t in workers:
+        thread.join(t)
+    println("parallel sum: {total}")
+
+    // Mutex counter: 4 threads x 25000 increments, exact.
+    let m = thread.mutex_new()
+    let mut box = [0]
+    let mut counters: Vec<Thread> = []
+    for _ in 0..4:
+        counters.push(thread.spawn(|| count_up(m, box, 25000)))
+    for t in counters:
+        thread.join(t)
+    println("mutex counter: {box[0]}")
+
+    // Atomic counter: same shape, no lock.
+    let a = thread.atomic_new(0)
+    let mut atomics: Vec<Thread> = []
+    for _ in 0..4:
+        atomics.push(thread.spawn(|| atomic_up(a, 25000)))
+    for t in atomics:
+        thread.join(t)
+    println("atomic counter: {thread.atomic_load(a)}")

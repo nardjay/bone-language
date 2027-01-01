@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::checker::{Checker, Resolved};
+use crate::checker::{std_handle_type, Checker, Resolved};
 use crate::diag::{BResult, Diagnostic};
 
 impl Checker {
@@ -477,6 +477,205 @@ impl Checker {
                 let tys = self.any_arg(args, 2, span, canon)?;
                 self.unify(&tys[0], &tys[1], span, "in assert_eq")?;
                 Type::Unit
+            }
+            // net (std.net): every fallible call is Result<_, String>;
+            // network failure is an Err value, never a panic.
+            "net.tcp_connect" => {
+                self.arg_tys(args, &[Type::StringT, Type::Int], span, canon)?;
+                Type::ResultT(
+                    Box::new(std_handle_type("TcpStream")),
+                    Box::new(Type::StringT),
+                )
+            }
+            "net.tcp_listen" => {
+                self.arg_tys(args, &[Type::Int], span, canon)?;
+                Type::ResultT(
+                    Box::new(std_handle_type("TcpListener")),
+                    Box::new(Type::StringT),
+                )
+            }
+            "net.listener_port" => {
+                self.arg_tys(args, &[std_handle_type("TcpListener")], span, canon)?;
+                Type::Int
+            }
+            "net.tcp_accept" => {
+                self.arg_tys(args, &[std_handle_type("TcpListener")], span, canon)?;
+                Type::ResultT(
+                    Box::new(std_handle_type("TcpStream")),
+                    Box::new(Type::StringT),
+                )
+            }
+            "net.tcp_read" => {
+                self.arg_tys(args, &[std_handle_type("TcpStream"), Type::Int], span, canon)?;
+                Type::ResultT(Box::new(Type::StringT), Box::new(Type::StringT))
+            }
+            "net.tcp_write" => {
+                self.arg_tys(
+                    args,
+                    &[std_handle_type("TcpStream"), Type::StringT],
+                    span,
+                    canon,
+                )?;
+                Type::ResultT(Box::new(Type::Int), Box::new(Type::StringT))
+            }
+            "net.tcp_close" => {
+                self.arg_tys(args, &[std_handle_type("TcpStream")], span, canon)?;
+                Type::Unit
+            }
+            "net.listener_close" => {
+                self.arg_tys(args, &[std_handle_type("TcpListener")], span, canon)?;
+                Type::Unit
+            }
+            "net.tcp_set_timeout" => {
+                self.arg_tys(args, &[std_handle_type("TcpStream"), Type::Int], span, canon)?;
+                Type::ResultT(Box::new(Type::Unit), Box::new(Type::StringT))
+            }
+            "net.udp_bind" => {
+                self.arg_tys(args, &[Type::Int], span, canon)?;
+                Type::ResultT(
+                    Box::new(std_handle_type("UdpSocket")),
+                    Box::new(Type::StringT),
+                )
+            }
+            "net.udp_port" => {
+                self.arg_tys(args, &[std_handle_type("UdpSocket")], span, canon)?;
+                Type::Int
+            }
+            "net.udp_send" => {
+                self.arg_tys(
+                    args,
+                    &[
+                        std_handle_type("UdpSocket"),
+                        Type::StringT,
+                        Type::Int,
+                        Type::StringT,
+                    ],
+                    span,
+                    canon,
+                )?;
+                Type::ResultT(Box::new(Type::Int), Box::new(Type::StringT))
+            }
+            "net.udp_recv" => {
+                self.arg_tys(args, &[std_handle_type("UdpSocket"), Type::Int], span, canon)?;
+                Type::ResultT(Box::new(Type::StringT), Box::new(Type::StringT))
+            }
+            "net.udp_close" => {
+                self.arg_tys(args, &[std_handle_type("UdpSocket")], span, canon)?;
+                Type::Unit
+            }
+            "net.resolve" => {
+                self.arg_tys(args, &[Type::StringT], span, canon)?;
+                Type::ResultT(Box::new(Type::StringT), Box::new(Type::StringT))
+            }
+            "net.http_get" => {
+                self.arg_tys(args, &[Type::StringT], span, canon)?;
+                Type::ResultT(Box::new(Type::StringT), Box::new(Type::StringT))
+            }
+            "net.http_post" => {
+                // http_post(url, body, content_type); the 2-argument
+                // form defaults the content type in codegen/runtime.
+                if args.len() == 2 {
+                    self.arg_tys(args, &[Type::StringT, Type::StringT], span, canon)?;
+                } else {
+                    self.arg_tys(
+                        args,
+                        &[Type::StringT, Type::StringT, Type::StringT],
+                        span,
+                        canon,
+                    )?;
+                }
+                Type::ResultT(Box::new(Type::StringT), Box::new(Type::StringT))
+            }
+            // thread (std.thread)
+            "thread.spawn" => {
+                let ft = Type::FnT(vec![], Box::new(Type::Unit));
+                self.arg_tys(args, &[ft], span, canon)?;
+                std_handle_type("Thread")
+            }
+            "thread.join" => {
+                self.arg_tys(args, &[std_handle_type("Thread")], span, canon)?;
+                Type::Unit
+            }
+            "thread.sleep_ms" => {
+                self.arg_tys(args, &[Type::Int], span, canon)?;
+                Type::Unit
+            }
+            "thread.yield" => {
+                self.arg_tys(args, &[], span, canon)?;
+                Type::Unit
+            }
+            "thread.channel" => {
+                self.arg_tys(args, &[], span, canon)?;
+                // Element type comes from the annotation when present,
+                // otherwise it is inferred from send/recv use (a fresh
+                // variable unified by those calls, like map.new).
+                match expected {
+                    Some(t @ Type::Named(n, a)) if n == "Channel" && a.len() == 1 => {
+                        t.clone()
+                    }
+                    _ => Type::Named("Channel".to_string(), vec![self.fresh()]),
+                }
+            }
+            "thread.send" => {
+                let elem = self.fresh();
+                let ch = Type::Named("Channel".to_string(), vec![elem.clone()]);
+                self.arg_tys(args, &[ch, elem], span, canon)?;
+                Type::Unit
+            }
+            "thread.recv" => {
+                let elem = self.fresh();
+                let ch = Type::Named("Channel".to_string(), vec![elem.clone()]);
+                self.arg_tys(args, &[ch], span, canon)?;
+                self.resolve(&elem)
+            }
+            "thread.try_recv" => {
+                let elem = self.fresh();
+                let ch = Type::Named("Channel".to_string(), vec![elem.clone()]);
+                self.arg_tys(args, &[ch], span, canon)?;
+                Type::OptionT(Box::new(self.resolve(&elem)))
+            }
+            "thread.channel_close" => {
+                let elem = self.fresh();
+                let ch = Type::Named("Channel".to_string(), vec![elem]);
+                self.arg_tys(args, &[ch], span, canon)?;
+                Type::Unit
+            }
+            "thread.mutex_new" => {
+                self.arg_tys(args, &[], span, canon)?;
+                std_handle_type("Mutex")
+            }
+            "thread.mutex_lock" | "thread.lock" => {
+                self.arg_tys(args, &[std_handle_type("Mutex")], span, canon)?;
+                Type::Unit
+            }
+            "thread.mutex_unlock" | "thread.unlock" => {
+                self.arg_tys(args, &[std_handle_type("Mutex")], span, canon)?;
+                Type::Unit
+            }
+            "thread.atomic_new" => {
+                self.arg_tys(args, &[Type::Int], span, canon)?;
+                std_handle_type("Atomic")
+            }
+            "thread.atomic_load" => {
+                self.arg_tys(args, &[std_handle_type("Atomic")], span, canon)?;
+                Type::Int
+            }
+            "thread.atomic_store" => {
+                self.arg_tys(args, &[std_handle_type("Atomic"), Type::Int], span, canon)?;
+                Type::Unit
+            }
+            "thread.atomic_add" => {
+                self.arg_tys(args, &[std_handle_type("Atomic"), Type::Int], span, canon)?;
+                Type::Int
+            }
+            "thread.atomic_cas" => {
+                self.arg_tys(
+                    args,
+                    &[std_handle_type("Atomic"), Type::Int, Type::Int],
+                    span,
+                    canon,
+                )?;
+                Type::Bool
             }
             // sys
             "sys.exit" => {

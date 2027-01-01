@@ -1,6 +1,6 @@
 # Security Policy
 
-Bone is **v0.1.0-alpha**, an early-alpha experimental compiler. It has
+Bone is **v0.2.0-alpha**, an early-alpha experimental compiler. It has
 had **no independent security audit and no fuzzing campaign** yet. Its
 design goal is stated precisely as **memory safety by default, with
 explicit unsafe escape hatches** (`unsafe:` blocks, raw pointers,
@@ -14,7 +14,7 @@ software at this stage.
 
 | Version | Supported |
 |---|---|
-| v0.1.0-alpha (current) | Yes — fixes land on the main branch |
+| v0.2.0-alpha (current) | Yes — fixes land on the main branch |
 | Anything older / pre-alpha | No |
 
 Only the current alpha is supported. There are no backported security
