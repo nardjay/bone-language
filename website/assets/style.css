@@ -895,3 +895,19 @@ html, body { overflow-x: hidden; }
   .feature-grid--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 pre, .code-block, table { max-width: 100%; }
+
+/* Phone fit: smaller hero type, everything wraps inside the screen. */
+@media (max-width: 47.99rem) {
+  .container, .header-inner { padding-inline: 1rem; }
+  .hero { padding-block: 2rem 1.5rem; }
+  .hero-title { font-size: 2rem; max-width: 100%; overflow-wrap: break-word; }
+  .hero-lede { font-size: 1.05rem; max-width: 100%; }
+  .eyebrow { font-size: 0.72rem; letter-spacing: 0.04em; overflow-wrap: break-word; }
+  h1 { font-size: 1.9rem; }
+  h2 { font-size: 1.4rem; }
+  .hero-actions .btn { padding: 0.65rem 1rem; font-size: 0.9rem; }
+  .brand-version { display: none; }
+  .spec-row { grid-template-columns: minmax(0, 1fr); gap: 0.25rem; }
+  .code-block pre { font-size: 0.82rem; padding: 0.85rem; }
+  body { font-size: 0.98rem; }
+}
