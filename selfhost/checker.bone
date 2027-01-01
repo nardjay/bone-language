@@ -1,0 +1,3601 @@
+// Type checker for the Bone-written frontend (self-host Stage 1).
+//
+// Mirrors the core subset of src/checker.rs + src/checker_expr.rs +
+// src/stdlib.rs on the arena AST contract in ast.bone. The loader
+// merges modules into one program node; decl nodes carry `module`
+// ("" = main) and `is_pub`; import decls carry name = dotted path,
+// text = alias or "".
+//
+// API: check(arena, root) -> diag.Diag. ok_diag() means pass; the
+// first error wins, like the Rust checker.
+//
+// TYPE MODEL: types are canonical strings: "Int", "Float", "Bool",
+// "String", "Char", "Byte", "Json", "Unit", "Never", "Unknown",
+// exact ints ("I8".."U64", "F32", "F64"), "Vec<T>", "Map<K, V>",
+// "Option<T>", "Result<T, E>", "(A, B)", "[T; N]", "[T]",
+// "fn(A) -> B", "*T", "*mut T", "&T", "&mut T", named types as
+// "module::Name<args>" (main module: "::Name"), and generic
+// parameters as their bare name. Nested generics in type strings
+// use no padding ("Vec<Vec<Int>>"); that is only a string here.
+//
+// UNKNOWN IS PERMISSIVE: a mismatch is only reported when both
+// sides are known and incompatible. "Unknown" (and any type
+// containing it, and bare generic parameters) unify with anything.
+// This trades some strictness for zero false positives on valid
+// programs (examples and the selfhost sources themselves), which
+// is the priority for Stage 1 parity.
+//
+// COVERED: decl collection per module (fns incl. impl/trait/extern
+// methods, structs + fields + pub, enums + variants + payloads,
+// traits, consts, macros); duplicate fn/type/const/macro errors;
+// fn signature tables (params, defaults, generics, trait-bound
+// existence); scopes with shadowing and same-block redeclaration
+// errors; let pattern bindings + annotation mismatch (E3001);
+// immutable assignment (E3019); unknown ident (E3101); call
+// resolution (own module -> main -> unique pub in another module,
+// qualified module.fn with pub check, ambiguous/private errors);
+// builtin globals and std.* calls with arity; struct literals
+// (field names/types/missing/private, ..base update); enum variant
+// construction; macro call existence + arity; arity + named args
+// + defaults; binary/unary rules (numeric, String concat, Bool
+// logic, comparisons -> Bool, bit ops on ints, Int/Float mixing);
+// if/elif/while/ternary/guard Bool conditions; return matching and
+// must-return; field access on structs + tuple index; method
+// tables for String/Vec/Map/Option/Result/Json/Int/Float/Char/Bool
+// (unknown method is an error only for the complete tables:
+// String/Vec/Map/Option/Result/Char); indexing Vec/String/Map/
+// array/slice/pointer incl. slice ranges; match exhaustiveness for
+// enums + Option/Result + Bool + wildcard; pattern binding types
+// from variant payloads; for-loop element types (range/Vec/String/
+// Map/array); closure parameter inference from expected fn types;
+// numeric/pointer casts; `?` on Result/Option; range Int bounds;
+// vec/map literal homogeneity; break/continue label sanity;
+// generic substitution at call sites by structural matching of
+// argument types against parameter patterns (identity<T> style).
+//
+// NOT COVERED (documented gaps, all permissive): full inference /
+// unification (no type variables; uninferred generics become
+// Unknown), trait method resolution on a generic T, trait-bound
+// implementation checks at call sites (existence only), comptime
+// const-evaluation (const values are type-checked, not evaluated),
+// unsafe/pointer discipline (ptr_of/deref/asm/extern are allowed
+// anywhere; pointer types still type-check), macro expansion
+// (existence + arity only, result Unknown, body not checked),
+// deprecated/unreachable warnings, trait impl signature matching,
+// duplicate struct field names. Resolution of unqualified names
+// searches every loaded module for a unique pub candidate, exactly
+// like the Rust checker (the loader only merges imported modules).
+//
+// TABLES: Map<String, Int> from key to decl node index (fns keyed
+// "module\nname", types/traits by canonical name, methods by
+// "typekey\nname", consts/macros/externs by name -- const and
+// macro names are global in Bone, hence the CHK_ discipline is
+// avoided by using no consts at all in this file). Scopes are
+// parallel Vec<String> names + Vec<String> types + Vec<Bool>
+// mutability flags with a stack of depth marks; lookup scans in
+// reverse so inner bindings shadow outer ones. Closures capture
+// by value in Bone, so no closure captures checker state: all
+// state lives in the Chk struct and every helper is a method.
+//
+// NOTE: Vec/Map/struct assignment aliases in Bone (reference
+// semantics for heap values), so kid lists taken from the arena
+// are never mutated here.
+
+import ast
+import diag
+
+struct Chk:
+    pub arena: ast.Arena
+    pub err: diag.Diag
+    pub fns: Map<String, Int>
+    pub fn_list: Vec<Int>
+    pub types: Map<String, Int>
+    pub type_list: Vec<Int>
+    pub traits: Map<String, Int>
+    pub trait_list: Vec<Int>
+    pub methods: Map<String, Int>
+    pub method_extra: Map<String, String>
+    pub method_impl_generics: Map<String, String>
+    pub consts: Map<String, Int>
+    pub const_list: Vec<Int>
+    pub const_types: Map<String, String>
+    pub const_busy: Vec<String>
+    pub macros: Map<String, Int>
+    pub externs: Map<String, Int>
+    pub extern_list: Vec<Int>
+    pub impl_list: Vec<Int>
+    pub fn_module_override: Map<String, String>
+    pub known_modules: Vec<String>
+    pub imp_from: Vec<String>
+    pub imp_qual: Vec<String>
+    pub imp_target: Vec<String>
+    pub std_from: Vec<String>
+    pub std_alias: Vec<String>
+    pub std_mod: Vec<String>
+    pub trait_impls: Vec<String>
+    pub bodies: Vec<Int>
+    pub body_self: Vec<String>
+    pub body_extra: Vec<String>
+    pub sc_names: Vec<String>
+    pub sc_types: Vec<String>
+    pub sc_mut: Vec<Bool>
+    pub sc_marks: Vec<Int>
+    pub cur_module: String
+    pub cur_ret: String
+    pub cur_fn: String
+    pub generics: Vec<String>
+    pub loop_labels: Vec<String>
+    pub unsafe_depth: Int
+    pub res_status: String
+    pub res_mods: String
+    pub res_canon: String
+    pub infer_names: Vec<String>
+    pub infer_vals: Vec<String>
+    pub infer_stack_names: Vec<Vec<String> >
+    pub infer_stack_vals: Vec<Vec<String> >
+    pub covered_list: Vec<String>
+
+// ---- pure string / type-string helpers (chk_ prefixed) ----
+
+fn chk_join(parts: Vec<String>, sep: String) -> String:
+    let mut out = ""
+    let mut i = 0
+    while i < parts.len():
+        if i > 0:
+            out += sep
+        out += parts[i]
+        i += 1
+    return out
+
+fn chk_split_top(s: String) -> Vec<String>:
+    // Split on top-level commas, respecting <>, () and [] nesting.
+    let mut out: Vec<String> = []
+    if s.trim() == "":
+        return out
+    let mut depth = 0
+    let mut cur = ""
+    let mut i = 0
+    while i < s.len():
+        let ch = s[i]
+        if ch == '<' or ch == '(' or ch == '[':
+            depth += 1
+        elif ch == '>' or ch == ')' or ch == ']':
+            depth -= 1
+        if ch == ',' and depth == 0:
+            out.push(cur.trim())
+            cur = ""
+        else:
+            cur += ch.to_string()
+        i += 1
+    out.push(cur.trim())
+    return out
+
+fn chk_head(t: String) -> String:
+    if t.starts_with("("):
+        return "("
+    if t.starts_with("["):
+        return "["
+    let mut i = 0
+    while i < t.len():
+        let ch = t[i]
+        if ch == '<' or ch == '(' or ch == ' ':
+            return t.slice(0, i)
+        i += 1
+    return t
+
+fn chk_inner(t: String) -> String:
+    let open = t.index_of("<")
+    if open < 0:
+        return ""
+    let mut close = -1
+    let mut i = t.len() - 1
+    while i > open:
+        if t[i] == '>':
+            close = i
+            i = open
+        else:
+            i -= 1
+    if close < 0:
+        return ""
+    return t.slice(open + 1, close)
+
+fn chk_type_args(t: String) -> Vec<String>:
+    let inner = chk_inner(t)
+    if inner == "":
+        let empty: Vec<String> = []
+        return empty
+    return chk_split_top(inner)
+
+fn chk_tuple_elems(t: String) -> Vec<String>:
+    if t.len() < 2:
+        let empty: Vec<String> = []
+        return empty
+    return chk_split_top(t.slice(1, t.len() - 1))
+
+fn chk_fn_parts(t: String) -> Vec<String>:
+    // "fn(A, B) -> R" -> [A, B, R]; malformed -> [].
+    let mut out: Vec<String> = []
+    if not t.starts_with("fn("):
+        return out
+    let mut depth = 0
+    let mut close = -1
+    let mut i = 2
+    while i < t.len() and close < 0:
+        if t[i] == '(':
+            depth += 1
+        elif t[i] == ')':
+            depth -= 1
+            if depth == 0:
+                close = i
+        i += 1
+    if close < 0:
+        return out
+    let params = chk_split_top(t.slice(3, close))
+    for p in params:
+        out.push(p)
+    let rest = t.slice(close + 1, t.len()).trim()
+    if rest.starts_with("->"):
+        out.push(rest.slice(2, rest.len()).trim())
+    else:
+        out.push("Unit")
+    return out
+
+fn chk_is_exact(t: String) -> Bool:
+    return ["I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "F32", "F64"].contains(t)
+
+fn chk_is_float_ty(t: String) -> Bool:
+    return t == "Float" or t == "F32" or t == "F64"
+
+fn chk_is_intlike(t: String) -> Bool:
+    if t == "Int" or t == "Byte" or t == "Char":
+        return true
+    return chk_is_exact(t) and not chk_is_float_ty(t)
+
+fn chk_is_numeric(t: String) -> Bool:
+    return chk_is_intlike(t) or chk_is_float_ty(t)
+
+fn chk_is_builtin_ty(t: String) -> Bool:
+    return ["Int", "Float", "Bool", "String", "Char", "Byte", "Json", "Unit", "Never", "Unknown", "Range"].contains(t) or chk_is_exact(t)
+
+fn chk_bare_generic(t: String) -> Bool:
+    // A bare identifier that is not a builtin type: a generic param.
+    if t == "" or chk_is_builtin_ty(t):
+        return false
+    let mut i = 0
+    while i < t.len():
+        let code = t[i].code()
+        let ok = (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or (code >= 48 and code <= 57) or code == 95
+        if not ok:
+            return false
+        i += 1
+    return true
+
+fn chk_has_unknown(t: String) -> Bool:
+    // True if "Unknown" appears as a whole identifier token.
+    let mut i = 0
+    while i < t.len():
+        let code = t[i].code()
+        let is_id = (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or code == 95
+        if is_id:
+            let start = i
+            while i < t.len():
+                let c2 = t[i].code()
+                let id2 = (c2 >= 65 and c2 <= 90) or (c2 >= 97 and c2 <= 122) or (c2 >= 48 and c2 <= 57) or c2 == 95
+                if not id2:
+                    break
+                i += 1
+            if t.slice(start, i) == "Unknown":
+                return true
+        else:
+            i += 1
+    return false
+
+fn chk_strip_ref(t: String) -> String:
+    let mut out = t
+    while out.starts_with("&"):
+        if out.starts_with("&mut "):
+            out = out.slice(5, out.len())
+        else:
+            out = out.slice(1, out.len())
+    return out
+
+fn chk_strip_ptr(t: String) -> String:
+    if t.starts_with("*mut "):
+        return t.slice(5, t.len())
+    if t.starts_with("*"):
+        return t.slice(1, t.len())
+    return t
+
+fn chk_split_dots(s: String) -> Vec<String>:
+    if s == "":
+        let empty: Vec<String> = []
+        return empty
+    return s.split(".")
+
+fn chk_last_seg(s: String) -> String:
+    let parts = chk_split_dots(s)
+    if parts.len() == 0:
+        return s
+    return parts[parts.len() - 1]
+
+fn chk_canon(module: String, name: String) -> String:
+    return module + "::" + name
+
+fn chk_display(t: String) -> String:
+    // "mod::Name<Int>" -> "mod.Name<Int>"; "::Name" -> "Name".
+    let mut out = ""
+    let mut i = 0
+    while i < t.len():
+        if t[i] == ':' and i + 1 < t.len() and t[i + 1] == ':':
+            if out != "" and not out.ends_with("<") and not out.ends_with(",") and not out.ends_with("(") and not out.ends_with(" "):
+                out += "."
+            i += 2
+        else:
+            out += t[i].to_string()
+            i += 1
+    return out
+
+fn chk_subst(t: String, names: Vec<String>, vals: Vec<String>) -> String:
+    // Replace generic-parameter identifier tokens with their values.
+    // Tokens after "::" (the Name in module::Name) are never replaced,
+    // and neither is a module token before "::".
+    if names.len() == 0:
+        return t
+    let mut out = ""
+    let mut i = 0
+    while i < t.len():
+        let code = t[i].code()
+        let is_id = (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or code == 95
+        if is_id:
+            let start = i
+            while i < t.len():
+                let c2 = t[i].code()
+                let id2 = (c2 >= 65 and c2 <= 90) or (c2 >= 97 and c2 <= 122) or (c2 >= 48 and c2 <= 57) or c2 == 95
+                if not id2:
+                    break
+                i += 1
+            let word = t.slice(start, i)
+            let after_colons = start >= 2 and t[start - 1] == ':' and t[start - 2] == ':'
+            let before_colons = i + 1 < t.len() and t[i] == ':' and t[i + 1] == ':'
+            let mut replaced = false
+            if not after_colons and not before_colons:
+                let mut j = 0
+                while j < names.len():
+                    if names[j] == word and j < vals.len():
+                        out += vals[j]
+                        replaced = true
+                    j += 1
+            if not replaced:
+                out += word
+        else:
+            out += t[i].to_string()
+            i += 1
+    return out
+
+fn chk_index_of_str(v: Vec<String>, s: String) -> Int:
+    let mut i = 0
+    while i < v.len():
+        if v[i] == s:
+            return i
+        i += 1
+    return -1
+
+fn chk_csv(v: Vec<String>) -> String:
+    return chk_join(v, ",")
+
+fn chk_from_csv(s: String) -> Vec<String>:
+    if s == "":
+        let empty: Vec<String> = []
+        return empty
+    return s.split(",")
+
+// ---- Chk: node access, errors, scopes ----
+
+impl Chk:
+    pub fn kind(mut self, idx: Int) -> String:
+        if idx < 0 or idx >= self.arena.nodes.len():
+            return "none"
+        return self.arena.nodes[idx].kind
+
+    pub fn name_of(mut self, idx: Int) -> String:
+        if idx < 0 or idx >= self.arena.nodes.len():
+            return ""
+        return self.arena.nodes[idx].name
+
+    pub fn text_of(mut self, idx: Int) -> String:
+        if idx < 0 or idx >= self.arena.nodes.len():
+            return ""
+        return self.arena.nodes[idx].text
+
+    pub fn module_of(mut self, idx: Int) -> String:
+        if idx < 0 or idx >= self.arena.nodes.len():
+            return ""
+        return self.arena.nodes[idx].module
+
+    pub fn is_pub(mut self, idx: Int) -> Bool:
+        if idx < 0 or idx >= self.arena.nodes.len():
+            return false
+        return self.arena.nodes[idx].is_pub
+
+    pub fn kids(mut self, idx: Int) -> Vec<Int>:
+        if idx < 0 or idx >= self.arena.nodes.len():
+            let empty: Vec<Int> = []
+            return empty
+        return self.arena.nodes[idx].kids
+
+    pub fn kid(mut self, idx: Int, i: Int) -> Int:
+        let ks = self.kids(idx)
+        if i < 0 or i >= ks.len():
+            return -1
+        return ks[i]
+
+    pub fn names_of(mut self, idx: Int) -> Vec<String>:
+        if idx < 0 or idx >= self.arena.nodes.len():
+            let empty: Vec<String> = []
+            return empty
+        return self.arena.nodes[idx].names
+
+    pub fn failed(mut self) -> Bool:
+        return not diag.is_ok(self.err)
+
+    pub fn fail(mut self, idx: Int, code: String, message: String, hint: String) -> String:
+        // First error wins; later failures are dropped so checking
+        // can continue permissively without cascading.
+        if diag.is_ok(self.err):
+            let mut file = ""
+            let mut line = 0
+            let mut col = 0
+            if idx >= 0 and idx < self.arena.nodes.len():
+                file = self.arena.nodes[idx].file
+                line = self.arena.nodes[idx].line
+                col = self.arena.nodes[idx].col
+            self.err = diag.make(file, line, col, code, message, hint)
+        return "Unknown"
+
+    pub fn push_scope(mut self):
+        self.sc_marks.push(self.sc_names.len())
+
+    pub fn pop_scope(mut self):
+        if self.sc_marks.len() == 0:
+            return
+        let mark = self.sc_marks.pop().unwrap_or(0)
+        while self.sc_names.len() > mark:
+            self.sc_names.pop()
+            self.sc_types.pop()
+            self.sc_mut.pop()
+
+    pub fn declare(mut self, idx: Int, name: String, ty: String, mutable: Bool) -> Bool:
+        let mut mark = 0
+        if self.sc_marks.len() > 0:
+            mark = self.sc_marks[self.sc_marks.len() - 1]
+        let mut i = mark
+        while i < self.sc_names.len():
+            if self.sc_names[i] == name:
+                self.fail(idx, "E3012", "'" + name + "' is already declared in this block", "rename the new variable, or assign to the existing one (let mut)")
+                return false
+            i += 1
+        self.sc_names.push(name)
+        self.sc_types.push(ty)
+        self.sc_mut.push(mutable)
+        return true
+
+    pub fn lookup_idx(mut self, name: String) -> Int:
+        let mut i = self.sc_names.len() - 1
+        while i >= 0:
+            if self.sc_names[i] == name:
+                return i
+            i -= 1
+        return -1
+
+    pub fn lookup_type(mut self, name: String) -> String:
+        let i = self.lookup_idx(name)
+        if i < 0:
+            return ""
+        return self.sc_types[i]
+
+    pub fn check_mutable_root(mut self, idx: Int, span_idx: Int) -> Bool:
+        let k = self.kind(idx)
+        if k == "ident":
+            let name = self.name_of(idx)
+            let i = self.lookup_idx(name)
+            if i >= 0 and not self.sc_mut[i] and name != "self":
+                self.fail(span_idx, "E3019", "'" + name + "' is immutable, so its fields/elements cannot change", "declare it as let mut " + name + " = ...")
+                return false
+            return true
+        if k == "field" or k == "index":
+            return self.check_mutable_root(self.kid(idx, 0), span_idx)
+        return true
+
+    // ---- type compatibility (permissive with Unknown/generics) ----
+
+    pub fn unify(mut self, a: String, b: String) -> Bool:
+        if a == b:
+            return true
+        if a == "Never" or b == "Never":
+            return true
+        if chk_has_unknown(a) or chk_has_unknown(b):
+            return true
+        if chk_bare_generic(a) or chk_bare_generic(b):
+            return true
+        if a.starts_with("&") or b.starts_with("&"):
+            return self.unify(chk_strip_ref(a), chk_strip_ref(b))
+        if a.starts_with("*") or b.starts_with("*"):
+            if a.starts_with("*") and b.starts_with("*"):
+                return self.unify(chk_strip_ptr(a), chk_strip_ptr(b))
+            return false
+        if a == "Int" and chk_is_intlike(b):
+            return true
+        if b == "Int" and chk_is_intlike(a):
+            return true
+        if a == "Float" and chk_is_float_ty(b):
+            return true
+        if b == "Float" and chk_is_float_ty(a):
+            return true
+        let ha = chk_head(a)
+        let hb = chk_head(b)
+        let a_coll = ha == "Vec" or ha == "["
+        let b_coll = hb == "Vec" or hb == "["
+        if a_coll and b_coll:
+            if ha == "[" and hb == "[" and a.contains(";") and b.contains(";"):
+                // fixed arrays must agree on length
+                let la = a.slice(a.index_of(";") + 1, a.len() - 1).trim()
+                let lb = b.slice(b.index_of(";") + 1, b.len() - 1).trim()
+                if la != lb:
+                    return false
+            return self.unify(self.elem_of(a), self.elem_of(b))
+        if ha == "Map" and hb == "Map":
+            let aa = chk_type_args(a)
+            let bb = chk_type_args(b)
+            if aa.len() != 2 or bb.len() != 2:
+                return true
+            return self.unify(aa[0], bb[0]) and self.unify(aa[1], bb[1])
+        if ha == "Option" and hb == "Option":
+            return self.unify(self.elem_of(a), self.elem_of(b))
+        if ha == "Result" and hb == "Result":
+            let aa = chk_type_args(a)
+            let bb = chk_type_args(b)
+            if aa.len() != 2 or bb.len() != 2:
+                return true
+            return self.unify(aa[0], bb[0]) and self.unify(aa[1], bb[1])
+        if ha == "(" and hb == "(":
+            let aa = chk_tuple_elems(a)
+            let bb = chk_tuple_elems(b)
+            if aa.len() != bb.len():
+                return false
+            let mut i = 0
+            while i < aa.len():
+                if not self.unify(aa[i], bb[i]):
+                    return false
+                i += 1
+            return true
+        if ha == "fn" and hb == "fn":
+            let aa = chk_fn_parts(a)
+            let bb = chk_fn_parts(b)
+            if aa.len() != bb.len() or aa.len() == 0:
+                return aa.len() == bb.len()
+            let mut i = 0
+            while i < aa.len():
+                if not self.unify(aa[i], bb[i]):
+                    return false
+                i += 1
+            return true
+        if ha == hb and ha.contains("::"):
+            let aa = chk_type_args(a)
+            let bb = chk_type_args(b)
+            if aa.len() == 0 or bb.len() == 0:
+                return true
+            if aa.len() != bb.len():
+                return false
+            let mut i = 0
+            while i < aa.len():
+                if not self.unify(aa[i], bb[i]):
+                    return false
+                i += 1
+            return true
+        return false
+
+    pub fn elem_of(mut self, t: String) -> String:
+        // Element type of Vec<T> / [T] / [T; N] / Option<T>.
+        let h = chk_head(t)
+        if h == "Vec" or h == "Option":
+            let args = chk_type_args(t)
+            if args.len() >= 1:
+                return args[0]
+            return "Unknown"
+        if h == "[":
+            let inner = t.slice(1, t.len() - 1)
+            let semi = inner.index_of(";")
+            if semi >= 0:
+                return inner.slice(0, semi).trim()
+            return inner.trim()
+        return "Unknown"
+
+    pub fn expect(mut self, idx: Int, want: String, got: String, ctx: String) -> Bool:
+        if self.unify(want, got):
+            return true
+        self.fail(idx, "E3001", "type mismatch " + ctx + ": expected " + chk_display(want) + ", found " + chk_display(got), "Bone never converts types silently - use to_float/to_int/to_string or fix the value")
+        return false
+
+    // ---- generic inference by structural matching ----
+
+    pub fn infer_reset(mut self, names: Vec<String>):
+        // Inference state is a stack: evaluating an argument can itself
+        // trigger generic inference (identity(Box(value=7))), which must
+        // not clobber the outer call's inference. Pair with infer_done.
+        let mut saved_names: Vec<String> = []
+        for n in self.infer_names:
+            saved_names.push(n)
+        let mut saved_vals: Vec<String> = []
+        for v in self.infer_vals:
+            saved_vals.push(v)
+        self.infer_stack_names.push(saved_names)
+        self.infer_stack_vals.push(saved_vals)
+        self.infer_names = []
+        self.infer_vals = []
+        for n in names:
+            self.infer_names.push(n)
+            self.infer_vals.push("")
+
+    pub fn infer_match(mut self, pattern: String, actual: String):
+        if chk_bare_generic(pattern):
+            let i = chk_index_of_str(self.infer_names, pattern)
+            if i >= 0 and self.infer_vals[i] == "" and actual != "Unknown" and not chk_has_unknown(actual):
+                self.infer_vals[i] = actual
+            return
+        let hp = chk_head(pattern)
+        let ha = chk_head(actual)
+        if pattern.starts_with("&") and actual.starts_with("&"):
+            self.infer_match(chk_strip_ref(pattern), chk_strip_ref(actual))
+            return
+        if pattern.starts_with("*") and actual.starts_with("*"):
+            self.infer_match(chk_strip_ptr(pattern), chk_strip_ptr(actual))
+            return
+        if (hp == "Vec" or hp == "[") and (ha == "Vec" or ha == "["):
+            self.infer_match(self.elem_of(pattern), self.elem_of(actual))
+            return
+        if hp == "Option" and ha == "Option":
+            self.infer_match(self.elem_of(pattern), self.elem_of(actual))
+            return
+        if (hp == "Map" and ha == "Map") or (hp == "Result" and ha == "Result") or (hp == ha and hp.contains("::")):
+            let pa = chk_type_args(pattern)
+            let aa = chk_type_args(actual)
+            let mut i = 0
+            while i < pa.len() and i < aa.len():
+                self.infer_match(pa[i], aa[i])
+                i += 1
+            return
+        if hp == "(" and ha == "(":
+            let pa = chk_tuple_elems(pattern)
+            let aa = chk_tuple_elems(actual)
+            let mut i = 0
+            while i < pa.len() and i < aa.len():
+                self.infer_match(pa[i], aa[i])
+                i += 1
+            return
+        if hp == "fn" and ha == "fn":
+            let pa = chk_fn_parts(pattern)
+            let aa = chk_fn_parts(actual)
+            let mut i = 0
+            while i < pa.len() and i < aa.len():
+                self.infer_match(pa[i], aa[i])
+                i += 1
+            return
+
+    pub fn infer_subst(mut self, t: String) -> String:
+        let mut vals: Vec<String> = []
+        for v in self.infer_vals:
+            if v == "":
+                vals.push("Unknown")
+            else:
+                vals.push(v)
+        return chk_subst(t, self.infer_names, vals)
+
+    pub fn infer_done(mut self):
+        if self.infer_stack_names.len() > 0:
+            self.infer_names = self.infer_stack_names.pop().unwrap()
+            self.infer_vals = self.infer_stack_vals.pop().unwrap()
+
+    pub fn subst_generics(mut self, t: String, names: Vec<String>, vals: Vec<String>) -> String:
+        let mut filled: Vec<String> = []
+        let mut i = 0
+        while i < names.len():
+            if i < vals.len() and vals[i] != "":
+                filled.push(vals[i])
+            else:
+                filled.push("Unknown")
+            i += 1
+        return chk_subst(t, names, filled)
+
+    // ---- name resolution ----
+
+    pub fn resolve_qualifier(mut self, from_module: String, segments: Vec<String>) -> String:
+        // "" = not a module; "!a,b" = ambiguous; else module path.
+        if segments.len() == 0:
+            return ""
+        if segments.len() == 1:
+            let mut targets: Vec<String> = []
+            let mut i = 0
+            while i < self.imp_from.len():
+                if self.imp_from[i] == from_module and self.imp_qual[i] == segments[0]:
+                    if not targets.contains(self.imp_target[i]):
+                        targets.push(self.imp_target[i])
+                i += 1
+            if targets.len() == 1:
+                return targets[0]
+            if targets.len() > 1:
+                return "!" + chk_join(targets, ",")
+        let joined = chk_join(segments, ".")
+        if from_module != "" and (joined == from_module or (segments.len() == 1 and chk_last_seg(from_module) == segments[0])):
+            return from_module
+        if self.known_modules.contains(joined):
+            return joined
+        let suffix = "." + joined
+        let mut matches: Vec<String> = []
+        for m in self.known_modules:
+            if m.ends_with(suffix):
+                matches.push(m)
+        if matches.len() == 1:
+            return matches[0]
+        if matches.len() > 1:
+            return "!" + chk_join(matches, ",")
+        return ""
+
+    pub fn std_alias_of(mut self, from_module: String, alias: String, fallback: Bool) -> String:
+        let mut i = 0
+        while i < self.std_from.len():
+            if self.std_from[i] == from_module and self.std_alias[i] == alias:
+                return self.std_mod[i]
+            i += 1
+        if fallback:
+            let mut found = ""
+            let mut j = 0
+            while j < self.std_from.len():
+                if self.std_alias[j] == alias:
+                    if found == "":
+                        found = self.std_mod[j]
+                    elif found != self.std_mod[j]:
+                        return ""
+                j += 1
+            return found
+        return ""
+
+    pub fn resolve_fn(mut self, from_module: String, name: String) -> Int:
+        // Sets res_status: found / notfound / private / ambiguous.
+        self.res_status = "notfound"
+        self.res_mods = ""
+        let own = self.fns.get(from_module + "\n" + name).unwrap_or(-1)
+        if own >= 0:
+            self.res_status = "found"
+            return own
+        if from_module != "":
+            let main_fn = self.fns.get("\n" + name).unwrap_or(-1)
+            if main_fn >= 0:
+                self.res_status = "found"
+                return main_fn
+        let mut pub_cands: Vec<Int> = []
+        let mut pub_mods: Vec<String> = []
+        let mut priv_cands: Vec<Int> = []
+        let mut priv_mods: Vec<String> = []
+        for idx in self.fn_list:
+            let m = self.module_of(idx)
+            if self.name_of(idx) == name and m != from_module and m != "":
+                if self.is_pub(idx):
+                    pub_cands.push(idx)
+                    pub_mods.push(m)
+                else:
+                    priv_cands.push(idx)
+                    priv_mods.push(m)
+        if pub_cands.len() == 1:
+            self.res_status = "found"
+            return pub_cands[0]
+        if pub_cands.len() > 1:
+            self.res_status = "ambiguous"
+            self.res_mods = chk_join(pub_mods, ", ")
+            return -1
+        if priv_cands.len() >= 1:
+            self.res_status = "private"
+            self.res_mods = priv_mods[0]
+            return priv_cands[0]
+        return -1
+
+    pub fn type_in_module(mut self, module: String, name: String) -> String:
+        // "canon|S" struct, "canon|E" enum, "" absent.
+        let canon = chk_canon(module, name)
+        let idx = self.types.get(canon).unwrap_or(-1)
+        if idx < 0:
+            return ""
+        if self.kind(idx) == "struct":
+            return canon + "|S"
+        return canon + "|E"
+
+    pub fn resolve_type_path(mut self, from_module: String, segments: Vec<String>) -> String:
+        // "F|canon|S" / "F|canon|E" found, "P|canon" private,
+        // "A|mods" ambiguous, "N|module" not in module, "X" not found.
+        if segments.len() == 0:
+            return "X"
+        if segments.len() > 1:
+            let name = segments[segments.len() - 1]
+            let mut qual: Vec<String> = []
+            let mut i = 0
+            while i < segments.len() - 1:
+                qual.push(segments[i])
+                i += 1
+            let target = self.resolve_qualifier(from_module, qual)
+            if target.starts_with("!"):
+                let mods = chk_from_csv(target.slice(1, target.len()))
+                for m in mods:
+                    if self.type_in_module(m, name) != "":
+                        return "A|" + chk_join(mods, ", ")
+                return "X"
+            if target == "":
+                return "X"
+            let found = self.type_in_module(target, name)
+            if found == "":
+                return "N|" + target
+            let decl = self.types.get(chk_canon(target, name)).unwrap_or(-1)
+            if target != from_module and target != "" and not self.is_pub(decl):
+                return "P|" + chk_canon(target, name)
+            return "F|" + found
+        let name = segments[0]
+        let own = self.type_in_module(from_module, name)
+        if own != "":
+            return "F|" + own
+        if from_module != "":
+            let main_ty = self.type_in_module("", name)
+            if main_ty != "":
+                return "F|" + main_ty
+        let mut pub_cands: Vec<String> = []
+        let mut pub_mods: Vec<String> = []
+        let mut priv_cands: Vec<String> = []
+        for idx in self.type_list:
+            let m = self.module_of(idx)
+            if self.name_of(idx) == name and m != from_module and m != "":
+                if self.is_pub(idx):
+                    pub_cands.push(chk_canon(m, name) + "|" + ("S" if self.kind(idx) == "struct" else "E"))
+                    pub_mods.push(m)
+                else:
+                    priv_cands.push(chk_canon(m, name))
+        if pub_cands.len() == 1:
+            return "F|" + pub_cands[0]
+        if pub_cands.len() > 1:
+            return "A|" + chk_join(pub_mods, ", ")
+        if priv_cands.len() >= 1:
+            return "P|" + priv_cands[0]
+        return "X"
+
+    pub fn resolve_trait_path(mut self, from_module: String, segments: Vec<String>) -> String:
+        // "F|canon" / "P|canon" / "A|mods" / "N|module" / "X".
+        if segments.len() == 0:
+            return "X"
+        if segments.len() > 1:
+            let name = segments[segments.len() - 1]
+            let mut qual: Vec<String> = []
+            let mut i = 0
+            while i < segments.len() - 1:
+                qual.push(segments[i])
+                i += 1
+            let target = self.resolve_qualifier(from_module, qual)
+            if target.starts_with("!"):
+                let mods = chk_from_csv(target.slice(1, target.len()))
+                for m in mods:
+                    if self.traits.has(chk_canon(m, name)):
+                        return "A|" + chk_join(mods, ", ")
+                return "X"
+            if target == "":
+                return "X"
+            let canon = chk_canon(target, name)
+            let decl = self.traits.get(canon).unwrap_or(-1)
+            if decl < 0:
+                return "N|" + target
+            if target != from_module and target != "" and not self.is_pub(decl):
+                return "P|" + canon
+            return "F|" + canon
+        let name = segments[0]
+        if self.traits.has(chk_canon(from_module, name)):
+            return "F|" + chk_canon(from_module, name)
+        if from_module != "" and self.traits.has(chk_canon("", name)):
+            return "F|" + chk_canon("", name)
+        let mut pub_cands: Vec<String> = []
+        let mut pub_mods: Vec<String> = []
+        let mut priv_cands: Vec<String> = []
+        for idx in self.trait_list:
+            let m = self.module_of(idx)
+            if self.name_of(idx) == name and m != from_module and m != "":
+                if self.is_pub(idx):
+                    pub_cands.push(chk_canon(m, name))
+                    pub_mods.push(m)
+                else:
+                    priv_cands.push(chk_canon(m, name))
+        if pub_cands.len() == 1:
+            return "F|" + pub_cands[0]
+        if pub_cands.len() > 1:
+            return "A|" + chk_join(pub_mods, ", ")
+        if priv_cands.len() >= 1:
+            return "P|" + priv_cands[0]
+        return "X"
+
+    pub fn type_path_error(mut self, idx: Int, encoded: String, name: String, kind_word: String) -> String:
+        // Emit the right diagnostic for a P/A/N/X resolution result.
+        if encoded.starts_with("P|"):
+            let canon = encoded.slice(2, encoded.len())
+            let parts = canon.split("::")
+            let module = parts[0] if parts.len() >= 1 else ""
+            let tname = parts[1] if parts.len() >= 2 else name
+            return self.fail(idx, "E3115", kind_word + " " + tname + " is private to module " + module, "mark it pub " + kind_word + " in its file")
+        if encoded.starts_with("A|"):
+            let mods = encoded.slice(2, encoded.len())
+            return self.fail(idx, "E3115", kind_word + " '" + name + "' is ambiguous: it is defined in " + mods, "qualify it with its module")
+        if encoded.starts_with("N|"):
+            let module = encoded.slice(2, encoded.len())
+            let code = "E3005" if kind_word == "trait" else "E3008"
+            return self.fail(idx, code, "module " + module + " has no " + kind_word + " '" + name + "'", "check the spelling, or define it with pub " + kind_word + " in that module")
+        let code = "E3005" if kind_word == "trait" else "E3008"
+        return self.fail(idx, code, "unknown " + kind_word + " '" + name + "'", "check the spelling, or define the " + kind_word + " first")
+
+    // ---- type nodes and signatures ----
+
+    pub fn decl_generics(mut self, idx: Int) -> Vec<String>:
+        // Generic parameter names of a struct/enum/trait/impl/fn decl.
+        let mut out: Vec<String> = []
+        let gens = self.kid(idx, 0)
+        if self.kind(gens) != "generics":
+            return out
+        for g in self.kids(gens):
+            out.push(self.name_of(g))
+        return out
+
+    pub fn type_of_node(mut self, idx: Int, from_module: String, generics: Vec<String>) -> String:
+        if idx < 0 or self.kind(idx) == "none":
+            return "Unknown"
+        if self.kind(idx) != "type":
+            return "Unknown"
+        let name = self.name_of(idx)
+        let ks = self.kids(idx)
+        if chk_is_builtin_ty(name) and name != "Unknown" and name != "Range":
+            return name
+        if name == "Vec" or name == "Option":
+            let inner = "Unknown" if ks.len() < 1 else self.type_of_node(ks[0], from_module, generics)
+            return name + "<" + inner + ">"
+        if name == "Map" or name == "Result":
+            let a = "Unknown" if ks.len() < 1 else self.type_of_node(ks[0], from_module, generics)
+            let b = "Unknown" if ks.len() < 2 else self.type_of_node(ks[1], from_module, generics)
+            return name + "<" + a + ", " + b + ">"
+        if name == "Ptr" or name == "PtrMut" or name == "Ref" or name == "RefMut":
+            let inner = "Unknown" if ks.len() < 1 else self.type_of_node(ks[0], from_module, generics)
+            if name == "Ptr":
+                return "*" + inner
+            if name == "PtrMut":
+                return "*mut " + inner
+            if name == "Ref":
+                return "&" + inner
+            return "&mut " + inner
+        if name == "Array":
+            let inner = "Unknown" if ks.len() < 1 else self.type_of_node(ks[0], from_module, generics)
+            let len_text = self.text_of(idx)
+            if len_text == "":
+                return "[" + inner + "]"
+            return "[" + inner + "; " + len_text + "]"
+        if name == "Slice":
+            let inner = "Unknown" if ks.len() < 1 else self.type_of_node(ks[0], from_module, generics)
+            return "[" + inner + "]"
+        if name == "Tuple":
+            if ks.len() == 0:
+                return "Unit"
+            let mut parts: Vec<String> = []
+            for k in ks:
+                parts.push(self.type_of_node(k, from_module, generics))
+            return "(" + chk_join(parts, ", ") + ")"
+        if name == "Fn":
+            if ks.len() == 0:
+                return "fn() -> Unit"
+            let mut parts: Vec<String> = []
+            let mut i = 0
+            while i < ks.len() - 1:
+                parts.push(self.type_of_node(ks[i], from_module, generics))
+                i += 1
+            let ret = self.type_of_node(ks[ks.len() - 1], from_module, generics)
+            return "fn(" + chk_join(parts, ", ") + ") -> " + ret
+        if generics.contains(name):
+            return name
+        // Named struct/enum type, possibly qualified (a.Point).
+        let segments = chk_split_dots(name)
+        let encoded = self.resolve_type_path(from_module, segments)
+        if not encoded.starts_with("F|"):
+            let kind_word = "struct"
+            return self.type_path_error(idx, encoded, chk_last_seg(name), kind_word)
+        let rest = encoded.slice(2, encoded.len())
+        let bar = rest.index_of("|")
+        let canon = rest.slice(0, bar)
+        let is_struct = rest.slice(bar + 1, rest.len()) == "S"
+        let decl = self.types.get(canon).unwrap_or(-1)
+        let want = self.decl_generics(decl).len()
+        if ks.len() != want:
+            let kind_word = "struct" if is_struct else "enum"
+            return self.fail(idx, "E3008", kind_word + " " + chk_display(canon) + " takes " + want.to_string() + " type argument(s), found " + ks.len().to_string(), "write the type arguments, like " + chk_last_seg(name) + "<Int>")
+        if ks.len() == 0:
+            return canon
+        let mut parts: Vec<String> = []
+        for k in ks:
+            parts.push(self.type_of_node(k, from_module, generics))
+        return canon + "<" + chk_join(parts, ", ") + ">"
+
+    pub fn fn_module(mut self, idx: Int) -> String:
+        let over = self.fn_module_override.get(idx.to_string()).unwrap_or("")
+        if self.fn_module_override.has(idx.to_string()):
+            return over
+        return self.module_of(idx)
+
+    pub fn fn_params(mut self, idx: Int) -> Vec<Int>:
+        let params = self.kid(idx, 1)
+        if self.kind(params) != "params":
+            let empty: Vec<Int> = []
+            return empty
+        return self.kids(params)
+
+    pub fn param_base_name(mut self, pidx: Int) -> String:
+        let name = self.name_of(pidx)
+        if name.starts_with("mut "):
+            return name.slice(4, name.len())
+        return name
+
+    pub fn param_type(mut self, pidx: Int, from_module: String, generics: Vec<String>) -> String:
+        let ty = self.kid(pidx, 0)
+        if ty < 0 or self.kind(ty) == "none":
+            return "Unknown"
+        return self.type_of_node(ty, from_module, generics)
+
+    pub fn fn_ret(mut self, idx: Int, from_module: String, generics: Vec<String>) -> String:
+        let ret = self.kid(idx, 2)
+        if ret < 0 or self.kind(ret) == "none":
+            return "Unit"
+        return self.type_of_node(ret, from_module, generics)
+
+    pub fn fn_generics_all(mut self, idx: Int, extra: Vec<String>) -> Vec<String>:
+        let mut out = self.decl_generics(idx)
+        for g in extra:
+            if not out.contains(g):
+                out.push(g)
+        return out
+
+    pub fn validate_bounds(mut self, idx: Int, from_module: String):
+        // Trait bounds on this decl's generic parameters must exist.
+        let gens = self.kid(idx, 0)
+        if self.kind(gens) != "generics":
+            return
+        for g in self.kids(gens):
+            for bound in self.names_of(g):
+                if bound.contains("::"):
+                    continue
+                let encoded = self.resolve_trait_path(from_module, chk_split_dots(bound))
+                if not encoded.starts_with("F|"):
+                    self.type_path_error(g, encoded, chk_last_seg(bound), "trait")
+                    return
+
+    pub fn validate_fn_sig(mut self, idx: Int, extra: Vec<String>):
+        let from_module = self.fn_module(idx)
+        let generics = self.fn_generics_all(idx, extra)
+        self.validate_bounds(idx, from_module)
+        for p in self.fn_params(idx):
+            let pname = self.name_of(p)
+            let ty = self.kid(p, 0)
+            if ty < 0 or self.kind(ty) == "none":
+                if pname != "self" and pname != "mut self":
+                    self.fail(p, "E3010", "parameter '" + self.param_base_name(p) + "' needs a type, like " + self.param_base_name(p) + ": Int", "Bone function signatures always write types (easy for humans and AI)")
+            else:
+                self.type_of_node(ty, from_module, generics)
+        let ret = self.kid(idx, 2)
+        if ret >= 0 and self.kind(ret) != "none":
+            self.type_of_node(ret, from_module, generics)
+
+    pub fn fn_type_string(mut self, idx: Int) -> String:
+        // Function-as-value type; generics become Unknown.
+        let from_module = self.fn_module(idx)
+        let generics = self.decl_generics(idx)
+        let mut parts: Vec<String> = []
+        for p in self.fn_params(idx):
+            if self.param_base_name(p) == "self":
+                continue
+            let ty = self.param_type(p, from_module, generics)
+            parts.push(self.subst_generics(ty, generics, []))
+        let ret = self.subst_generics(self.fn_ret(idx, from_module, generics), generics, [])
+        return "fn(" + chk_join(parts, ", ") + ") -> " + ret
+
+    pub fn self_type_string(mut self, type_key: String) -> String:
+        // Receiver type for a method body: named types carry their
+        // generic parameter names, builtins are themselves.
+        let decl = self.types.get(type_key).unwrap_or(-1)
+        if decl >= 0:
+            let gens = self.decl_generics(decl)
+            if gens.len() == 0:
+                return type_key
+            return type_key + "<" + chk_join(gens, ", ") + ">"
+        let tdecl = self.traits.get(type_key).unwrap_or(-1)
+        if tdecl >= 0:
+            let gens = self.decl_generics(tdecl)
+            if gens.len() == 0:
+                return type_key
+            return type_key + "<" + chk_join(gens, ", ") + ">"
+        return type_key
+
+    // ---- collection ----
+
+    pub fn collect(mut self, root: Int):
+        let decls = self.kids(root)
+        for d in decls:
+            let m = self.module_of(d)
+            if m != "" and not self.known_modules.contains(m):
+                self.known_modules.push(m)
+        // Imports: resolve qualifiers ourselves. The target module
+        // is the longest loaded-module prefix of the dotted path
+        // (import game.player.Player -> module game.player when that
+        // is what is loaded; import greeter -> module greeter).
+        for d in decls:
+            if self.kind(d) != "import":
+                continue
+            let path = self.name_of(d)
+            let alias = self.text_of(d)
+            let importer = self.module_of(d)
+            let segments = chk_split_dots(path)
+            if segments.len() >= 2 and segments[0] == "std":
+                let std_name = segments[1]
+                if not ["math", "string", "list", "map", "file", "json", "time", "random", "test", "sys"].contains(std_name):
+                    self.fail(d, "E3002", "unknown standard library module std." + std_name, "available: std.math, std.string, std.list, std.map, std.file, std.json, std.time, std.random, std.test, std.sys")
+                let qual = alias if alias != "" else std_name
+                self.std_from.push(importer)
+                self.std_alias.push(qual)
+                self.std_mod.push(std_name)
+            else:
+                let mut target = ""
+                let mut take = segments.len()
+                while take >= 1 and target == "":
+                    let mut prefix_parts: Vec<String> = []
+                    let mut i = 0
+                    while i < take:
+                        prefix_parts.push(segments[i])
+                        i += 1
+                    let prefix = chk_join(prefix_parts, ".")
+                    if self.known_modules.contains(prefix):
+                        target = prefix
+                    take -= 1
+                if target == "":
+                    target = path
+                if target != "":
+                    if not self.known_modules.contains(target):
+                        self.known_modules.push(target)
+                    let qual = alias if alias != "" else chk_last_seg(target)
+                    let mut seen = false
+                    let mut i = 0
+                    while i < self.imp_from.len():
+                        if self.imp_from[i] == importer and self.imp_qual[i] == qual and self.imp_target[i] == target:
+                            seen = true
+                        i += 1
+                    if not seen:
+                        self.imp_from.push(importer)
+                        self.imp_qual.push(qual)
+                        self.imp_target.push(target)
+        // Decl tables + duplicate detection.
+        for d in decls:
+            let k = self.kind(d)
+            let m = self.module_of(d)
+            let name = self.name_of(d)
+            if k == "struct" or k == "enum":
+                let canon = chk_canon(m, name)
+                if self.types.has(canon):
+                    let where_ = "in the main module" if m == "" else "in module " + m
+                    self.fail(d, "E3003", "type '" + name + "' is already defined " + where_, "rename one of them; the same type name in a different module is fine")
+                else:
+                    self.types.set(canon, d)
+                    self.type_list.push(d)
+            elif k == "trait":
+                let canon = chk_canon(m, name)
+                if self.traits.has(canon):
+                    let where_ = "in the main module" if m == "" else "in module " + m
+                    self.fail(d, "E3003", "trait '" + name + "' is already defined " + where_, "rename one of them; the same trait name in a different module is fine")
+                else:
+                    self.traits.set(canon, d)
+                    self.trait_list.push(d)
+            elif k == "fn":
+                let key = m + "\n" + name
+                if self.fns.has(key):
+                    let where_ = "in the main module" if m == "" else "in module " + m
+                    self.fail(d, "E3004", "function '" + name + "' is already defined " + where_, "rename one of them; the same fn name in a different module is fine")
+                else:
+                    self.fns.set(key, d)
+                    self.fn_list.push(d)
+            elif k == "const":
+                if self.consts.has(name):
+                    self.fail(d, "E3003", "const '" + name + "' is already defined", "const names are not module-namespaced yet; rename one of them")
+                else:
+                    self.consts.set(name, d)
+                    self.const_list.push(d)
+            elif k == "macro":
+                if self.macros.has(name):
+                    self.fail(d, "E3003", "macro '" + name + "' is already defined", "macro names are not module-namespaced yet; rename one of them")
+                else:
+                    self.macros.set(name, d)
+            elif k == "extern":
+                for f in self.kids(d):
+                    if self.kind(f) == "fn":
+                        self.fn_module_override.set(f.to_string(), m)
+                        self.extern_list.push(f)
+            elif k == "impl":
+                self.impl_list.push(d)
+        if self.failed():
+            return
+        // Validate struct field / enum payload types in their
+        // defining modules (unknown type names error here).
+        for d in self.type_list:
+            let m = self.module_of(d)
+            let generics = self.decl_generics(d)
+            let ks = self.kids(d)
+            let mut i = 1
+            while i < ks.len():
+                if self.kind(d) == "struct":
+                    let fty = self.kid(ks[i], 0)
+                    if fty >= 0:
+                        self.type_of_node(fty, m, generics)
+                else:
+                    for field in self.kids(ks[i]):
+                        let fty = self.kid(field, 0)
+                        if fty >= 0:
+                            self.type_of_node(fty, m, generics)
+                i += 1
+        // Trait method, function and extern signatures.
+        for d in self.trait_list:
+            let extra = self.decl_generics(d)
+            let ks = self.kids(d)
+            let mut i = 1
+            while i < ks.len():
+                if self.kind(ks[i]) == "fn":
+                    self.fn_module_override.set(ks[i].to_string(), self.module_of(d))
+                    self.validate_fn_sig(ks[i], extra)
+                i += 1
+        for d in self.fn_list:
+            self.validate_fn_sig(d, [])
+        for f in self.extern_list:
+            self.validate_fn_sig(f, [])
+            let name = self.name_of(f)
+            let prev = self.externs.get(name).unwrap_or(-1)
+            if prev >= 0:
+                if self.fn_type_string(prev) != self.fn_type_string(f):
+                    self.fail(f, "E3003", "extern fn '" + name + "' is already declared with a different signature", "extern names are C symbols and share one namespace; make the signatures match or rename")
+            else:
+                self.externs.set(name, f)
+        if self.failed():
+            return
+        // Impl blocks: resolve headers, register methods, check
+        // trait completeness, copy trait default methods.
+        for d in self.impl_list:
+            self.collect_impl(d)
+            if self.failed():
+                return
+        // Const value types (type-checked, not const-evaluated).
+        for d in self.const_list:
+            self.const_type_of(self.name_of(d))
+            if self.failed():
+                return
+
+    pub fn collect_impl(mut self, d: Int):
+        let m = self.module_of(d)
+        let type_name = self.name_of(d)
+        let trait_name = self.text_of(d)
+        let impl_generics = self.decl_generics(d)
+        let segments = chk_split_dots(type_name)
+        let encoded = self.resolve_type_path(m, segments)
+        let mut type_key = ""
+        if encoded.starts_with("F|"):
+            let rest = encoded.slice(2, encoded.len())
+            type_key = rest.slice(0, rest.index_of("|"))
+        elif encoded.starts_with("P|") or encoded.starts_with("A|"):
+            self.type_path_error(d, encoded, chk_last_seg(type_name), "struct")
+            return
+        elif segments.len() == 1 and ["String", "Int", "Float", "Bool", "Char", "Vec", "Map", "Option", "Result", "Json"].contains(type_name):
+            type_key = type_name
+        else:
+            self.fail(d, "E3008", "impl for unknown type '" + type_name + "'", "check the spelling, or define the struct/enum first")
+            return
+        let mut trait_canon = ""
+        if trait_name != "":
+            let tenc = self.resolve_trait_path(m, chk_split_dots(trait_name))
+            if tenc.starts_with("F|"):
+                trait_canon = tenc.slice(2, tenc.len())
+            else:
+                self.type_path_error(d, tenc, chk_last_seg(trait_name), "trait")
+                return
+            let impl_key = trait_canon + "\n" + type_key
+            if self.trait_impls.contains(impl_key):
+                self.fail(d, "E3004", "impl " + chk_display(trait_canon) + " for " + chk_display(type_key) + " is already defined", "")
+                return
+            self.trait_impls.push(impl_key)
+        let ks = self.kids(d)
+        let mut i = 1
+        while i < ks.len():
+            let f = ks[i]
+            if self.kind(f) == "fn":
+                self.fn_module_override.set(f.to_string(), m)
+                self.validate_fn_sig(f, impl_generics)
+                let key = type_key + "\n" + self.name_of(f)
+                if self.methods.has(key):
+                    self.fail(f, "E3004", "method " + chk_display(type_key) + "." + self.name_of(f) + " is already defined", "")
+                    return
+                self.methods.set(key, f)
+                self.method_extra.set(key, chk_csv(impl_generics))
+                self.method_impl_generics.set(key, chk_csv(impl_generics))
+                self.bodies.push(f)
+                self.body_self.push(type_key)
+                self.body_extra.push(chk_csv(impl_generics))
+            i += 1
+        if trait_canon != "":
+            let tdecl = self.traits.get(trait_canon).unwrap_or(-1)
+            let trait_generics = self.decl_generics(tdecl)
+            let tks = self.kids(tdecl)
+            let mut j = 1
+            while j < tks.len():
+                let tm = tks[j]
+                if self.kind(tm) == "fn":
+                    let key = type_key + "\n" + self.name_of(tm)
+                    if not self.methods.has(key):
+                        let body = self.kid(tm, 3)
+                        if body >= 0 and self.kind(body) != "none":
+                            let mut extra: Vec<String> = []
+                            for g in impl_generics:
+                                extra.push(g)
+                            for g in trait_generics:
+                                if not extra.contains(g):
+                                    extra.push(g)
+                            self.methods.set(key, tm)
+                            self.method_extra.set(key, chk_csv(extra))
+                            self.method_impl_generics.set(key, chk_csv(impl_generics))
+                            self.bodies.push(tm)
+                            self.body_self.push(type_key)
+                            self.body_extra.push(chk_csv(extra))
+                        else:
+                            self.fail(tm, "E3006", "impl " + chk_display(trait_canon) + " for " + chk_display(type_key) + " is missing method '" + self.name_of(tm) + "'", "add fn " + self.name_of(tm) + "(...) inside the impl block")
+                            return
+                j += 1
+
+    pub fn const_type_of(mut self, name: String) -> String:
+        let cached = self.const_types.get(name).unwrap_or("")
+        if self.const_types.has(name):
+            return cached
+        if self.const_busy.contains(name):
+            return "Unknown"
+        let decl = self.consts.get(name).unwrap_or(-1)
+        if decl < 0:
+            return "Unknown"
+        self.const_busy.push(name)
+        let saved_module = self.cur_module
+        let saved_ret = self.cur_ret
+        let saved_generics = self.generics
+        self.cur_module = self.module_of(decl)
+        self.cur_ret = "Unit"
+        self.generics = []
+        let ann = self.kid(decl, 0)
+        let mut ann_ty = ""
+        if ann >= 0 and self.kind(ann) != "none":
+            ann_ty = self.type_of_node(ann, self.cur_module, [])
+        let value = self.kid(decl, 1)
+        let vt = self.expr(value, ann_ty)
+        let mut result = vt
+        if ann_ty != "":
+            self.expect(decl, ann_ty, vt, "in const " + name)
+            result = ann_ty
+        self.cur_module = saved_module
+        self.cur_ret = saved_ret
+        self.generics = saved_generics
+        let mut busy: Vec<String> = []
+        for b in self.const_busy:
+            if b != name:
+                busy.push(b)
+        self.const_busy = busy
+        self.const_types.set(name, result)
+        return result
+
+    // ---- patterns, fields, operators ----
+
+    pub fn variant_payload(mut self, idx: Int, path: Vec<String>, ty: String) -> Vec<String>:
+        // Payload types for a variant pattern/constructor. Sets
+        // res_canon to the enum canonical name ("Option"/"Result"
+        // for the builtins) and res_status to ok / unknown / error.
+        // Generic payload types are substituted from `ty` when it
+        // names the same enum; otherwise generic names remain so
+        // callers can infer them from argument types.
+        let mut empty: Vec<String> = []
+        self.res_status = "ok"
+        self.res_canon = ""
+        if path.len() == 0:
+            self.res_status = "error"
+            return empty
+        let last = path[path.len() - 1]
+        if path.len() == 1 and (last == "Some" or last == "None"):
+            self.res_canon = "Option"
+            if chk_head(ty) == "Option":
+                if last == "Some":
+                    empty.push(self.elem_of(ty))
+                return empty
+            if ty == "Unknown" or chk_bare_generic(ty) or chk_has_unknown(ty):
+                if last == "Some":
+                    empty.push("Unknown")
+                return empty
+            self.res_status = "error"
+            self.fail(idx, "E3001", "type mismatch in pattern: expected Option, found " + chk_display(ty), "")
+            return empty
+        if path.len() == 1 and (last == "Ok" or last == "Err"):
+            self.res_canon = "Result"
+            if chk_head(ty) == "Result":
+                let args = chk_type_args(ty)
+                if args.len() == 2:
+                    empty.push(args[0] if last == "Ok" else args[1])
+                else:
+                    empty.push("Unknown")
+                return empty
+            if ty == "Unknown" or chk_bare_generic(ty) or chk_has_unknown(ty):
+                empty.push("Unknown")
+                return empty
+            self.res_status = "error"
+            self.fail(idx, "E3001", "type mismatch in pattern: expected Result, found " + chk_display(ty), "")
+            return empty
+        let mut canon = ""
+        if path.len() >= 2:
+            let mut type_path: Vec<String> = []
+            let mut i = 0
+            while i < path.len() - 1:
+                type_path.push(path[i])
+                i += 1
+            let encoded = self.resolve_type_path(self.cur_module, type_path)
+            if encoded.starts_with("F|"):
+                let rest = encoded.slice(2, encoded.len())
+                let bar = rest.index_of("|")
+                canon = rest.slice(0, bar)
+                if rest.slice(bar + 1, rest.len()) == "S":
+                    self.res_status = "error"
+                    self.fail(idx, "E3024", chk_display(canon) + " is a struct, not an enum", "")
+                    return empty
+            else:
+                self.res_status = "error"
+                if encoded.starts_with("P|") or encoded.starts_with("A|"):
+                    self.type_path_error(idx, encoded, type_path[type_path.len() - 1], "enum")
+                elif encoded.starts_with("N|"):
+                    let module = encoded.slice(2, encoded.len())
+                    self.fail(idx, "E3024", "module " + module + " has no type '" + type_path[type_path.len() - 1] + "'", "")
+                else:
+                    self.fail(idx, "E3024", "unknown enum '" + chk_join(type_path, ".") + "'", "")
+                return empty
+        else:
+            // Bare variant: the enum comes from the scrutinee type.
+            let head = chk_head(chk_strip_ref(ty))
+            let decl = self.types.get(head).unwrap_or(-1)
+            if decl >= 0 and self.kind(decl) == "enum":
+                canon = head
+            elif ty == "Unknown" or chk_bare_generic(ty) or chk_has_unknown(ty):
+                self.res_status = "unknown"
+                return empty
+            else:
+                self.res_status = "error"
+                self.fail(idx, "E3024", "cannot tell which enum '" + last + "' belongs to", "write it as EnumName.Variant")
+                return empty
+        self.res_canon = canon
+        // The scrutinee/expected type must be this enum when known.
+        let ty_head = chk_head(chk_strip_ref(ty))
+        if ty != "" and ty != "Unknown" and not chk_bare_generic(ty) and not chk_has_unknown(ty) and ty_head != canon:
+            self.res_status = "error"
+            self.fail(idx, "E3024", "pattern " + chk_join(path, ".") + " is for " + chk_display(canon) + ", but the matched value is " + chk_display(ty), "")
+            return empty
+        let decl = self.types.get(canon).unwrap_or(-1)
+        let generics = self.decl_generics(decl)
+        let mut subst_vals: Vec<String> = []
+        if ty_head == canon:
+            subst_vals = chk_type_args(chk_strip_ref(ty))
+        let ks = self.kids(decl)
+        let mut variant_names: Vec<String> = []
+        let mut i = 1
+        while i < ks.len():
+            variant_names.push(self.name_of(ks[i]))
+            if self.name_of(ks[i]) == last:
+                let mut out: Vec<String> = []
+                for field in self.kids(ks[i]):
+                    let fty = self.kid(field, 0)
+                    let raw = "Unknown" if fty < 0 else self.type_of_node(fty, self.module_of(decl), generics)
+                    if subst_vals.len() == generics.len() and generics.len() > 0:
+                        out.push(self.subst_generics(raw, generics, subst_vals))
+                    else:
+                        out.push(raw)
+                return out
+            i += 1
+        self.res_status = "error"
+        self.fail(idx, "E3024", "enum " + chk_display(canon) + " has no variant '" + last + "'", "variants are: " + chk_join(variant_names, ", "))
+        return empty
+
+    pub fn bind_pattern(mut self, idx: Int, ty: String, mutable: Bool, declare: Bool):
+        let k = self.kind(idx)
+        if k == "pat_wild":
+            return
+        if k == "pat_bind":
+            if declare:
+                self.declare(idx, self.name_of(idx), ty, mutable)
+            return
+        if k == "pat_int" or k == "pat_range":
+            self.expect(idx, "Int", ty, "in pattern")
+            return
+        if k == "pat_float":
+            self.expect(idx, "Float", ty, "in pattern")
+            return
+        if k == "pat_str":
+            self.expect(idx, "String", ty, "in pattern")
+            return
+        if k == "pat_bool":
+            self.expect(idx, "Bool", ty, "in pattern")
+            return
+        if k == "pat_char":
+            self.expect(idx, "Char", ty, "in pattern")
+            return
+        if k == "pat_or":
+            let ks = self.kids(idx)
+            let mut i = 0
+            while i < ks.len():
+                // Bindings are declared from the first alternative.
+                self.bind_pattern(ks[i], ty, mutable, declare and i == 0)
+                i += 1
+            return
+        if k == "pat_tuple":
+            let ks = self.kids(idx)
+            if chk_head(ty) == "(":
+                let elems = chk_tuple_elems(ty)
+                if elems.len() != ks.len():
+                    self.fail(idx, "E3024", "pattern does not match type " + chk_display(ty), "")
+                    return
+                let mut i = 0
+                while i < ks.len():
+                    self.bind_pattern(ks[i], elems[i], mutable, declare)
+                    i += 1
+            elif ty == "Unknown" or chk_bare_generic(ty) or chk_has_unknown(ty):
+                for sub in ks:
+                    self.bind_pattern(sub, "Unknown", mutable, declare)
+            else:
+                self.fail(idx, "E3024", "pattern does not match type " + chk_display(ty), "")
+            return
+        if k == "pat_variant":
+            let path = chk_split_dots(self.name_of(idx))
+            let payload = self.variant_payload(idx, path, ty)
+            let ks = self.kids(idx)
+            if self.res_status == "unknown":
+                for sub in ks:
+                    self.bind_pattern(sub, "Unknown", mutable, declare)
+                return
+            if self.res_status == "error":
+                for sub in ks:
+                    self.bind_pattern(sub, "Unknown", mutable, declare)
+                return
+            if ks.len() != payload.len():
+                self.fail(idx, "E3024", "variant " + self.name_of(idx) + " takes " + payload.len().to_string() + " value(s), pattern has " + ks.len().to_string(), "")
+                for sub in ks:
+                    self.bind_pattern(sub, "Unknown", mutable, declare)
+                return
+            let mut i = 0
+            while i < ks.len():
+                self.bind_pattern(ks[i], payload[i], mutable, declare)
+                i += 1
+            return
+        // Unknown pattern kind: bind any child patterns permissively.
+        for sub in self.kids(idx):
+            if self.kind(sub).starts_with("pat_"):
+                self.bind_pattern(sub, "Unknown", mutable, declare)
+
+    pub fn collect_covered(mut self, idx: Int, scrut_canon: String):
+        let k = self.kind(idx)
+        if k == "pat_or":
+            for sub in self.kids(idx):
+                self.collect_covered(sub, scrut_canon)
+            return
+        if k != "pat_variant":
+            return
+        let path = chk_split_dots(self.name_of(idx))
+        if path.len() == 0:
+            return
+        let last = path[path.len() - 1]
+        if path.len() >= 2 and scrut_canon != "":
+            let mut type_path: Vec<String> = []
+            let mut i = 0
+            while i < path.len() - 1:
+                type_path.push(path[i])
+                i += 1
+            let encoded = self.resolve_type_path(self.cur_module, type_path)
+            if encoded.starts_with("F|"):
+                let rest = encoded.slice(2, encoded.len())
+                let canon = rest.slice(0, rest.index_of("|"))
+                if canon == scrut_canon:
+                    self.covered_list.push(last)
+            // Wrong/private/unknown enum arms do not cover; the
+            // pattern binding pass reports those errors.
+            return
+        self.covered_list.push(last)
+
+    pub fn check_exhaustive(mut self, idx: Int, ty: String, arms: Vec<Int>):
+        for arm in arms:
+            let guard = self.kid(arm, 1)
+            let pat = self.kid(arm, 0)
+            if (guard < 0 or self.kind(guard) == "none") and (self.kind(pat) == "pat_wild" or self.kind(pat) == "pat_bind"):
+                return
+        let base = chk_strip_ref(ty)
+        if base == "Unknown" or chk_bare_generic(base) or chk_has_unknown(base):
+            return
+        let head = chk_head(base)
+        let mut scrut_canon = ""
+        let decl = self.types.get(head).unwrap_or(-1)
+        if decl >= 0 and self.kind(decl) == "enum":
+            scrut_canon = head
+        self.covered_list = []
+        for arm in arms:
+            let guard = self.kid(arm, 1)
+            if guard < 0 or self.kind(guard) == "none":
+                self.collect_covered(self.kid(arm, 0), scrut_canon)
+        let mut missing: Vec<String> = []
+        if scrut_canon != "":
+            let ks = self.kids(decl)
+            let mut i = 1
+            while i < ks.len():
+                if not self.covered_list.contains(self.name_of(ks[i])):
+                    missing.push(self.name_of(ks[i]))
+                i += 1
+        elif head == "Option":
+            if not self.covered_list.contains("Some"):
+                missing.push("Some")
+            if not self.covered_list.contains("None"):
+                missing.push("None")
+        elif head == "Result":
+            if not self.covered_list.contains("Ok"):
+                missing.push("Ok")
+            if not self.covered_list.contains("Err"):
+                missing.push("Err")
+        elif base == "Bool":
+            let mut has_true = false
+            let mut has_false = false
+            for arm in arms:
+                let pat = self.kid(arm, 0)
+                if self.kind(pat) == "pat_bool":
+                    if self.text_of(pat) == "true":
+                        has_true = true
+                    if self.text_of(pat) == "false":
+                        has_false = true
+            if not has_true:
+                missing.push("true")
+            if not has_false:
+                missing.push("false")
+        else:
+            missing.push("_ (wildcard)")
+        if missing.len() > 0:
+            self.fail(idx, "E3025", "match is not exhaustive: missing " + chk_join(missing, ", "), "add the missing arms, or a _ arm to catch the rest")
+
+    pub fn field_type(mut self, idx: Int, rt: String, field: String) -> String:
+        let base = chk_strip_ref(rt)
+        if base == "Unknown" or chk_bare_generic(base) or chk_has_unknown(base):
+            return "Unknown"
+        let head = chk_head(base)
+        let decl = self.types.get(head).unwrap_or(-1)
+        if decl >= 0 and self.kind(decl) == "struct":
+            let module = self.module_of(decl)
+            if module != self.cur_module and module != "" and not self.is_pub(decl):
+                return self.fail(idx, "E3022", "struct " + chk_display(head) + " is private to its module", "mark it pub struct in its file")
+            let generics = self.decl_generics(decl)
+            let args = chk_type_args(base)
+            let mut field_names: Vec<String> = []
+            let ks = self.kids(decl)
+            let mut i = 1
+            while i < ks.len():
+                field_names.push(self.name_of(ks[i]))
+                if self.name_of(ks[i]) == field:
+                    if module != self.cur_module and module != "" and not self.is_pub(ks[i]):
+                        return self.fail(idx, "E3022", "field " + chk_display(head) + "." + field + " is private", "mark the field pub in its struct")
+                    let fty = self.kid(ks[i], 0)
+                    let raw = "Unknown" if fty < 0 else self.type_of_node(fty, module, generics)
+                    return self.subst_generics(raw, generics, args)
+                i += 1
+            return self.fail(idx, "E3023", "struct " + chk_display(head) + " has no field '" + field + "'", "fields are: " + chk_join(field_names, ", "))
+        if decl >= 0 and self.kind(decl) == "enum":
+            return self.fail(idx, "E3023", "enum " + chk_display(head) + " has no field '" + field + "' - use match to read variants", "")
+        if head == "(":
+            let elems = chk_tuple_elems(base)
+            let parsed = parse_int(field)
+            if parsed.is_err():
+                return self.fail(idx, "E3023", "tuple has no field '" + field + "', use .0 .1 ...", "")
+            let n = parsed.unwrap_or(-1)
+            if n < 0 or n >= elems.len():
+                return self.fail(idx, "E3023", "tuple index " + field + " out of range (" + elems.len().to_string() + " elements)", "")
+            return elems[n]
+        return self.fail(idx, "E3023", chk_display(base) + " has no field '" + field + "'", "")
+
+    pub fn binary_type(mut self, idx: Int, op: String, lt: String, rt: String) -> String:
+        if op == "&&" or op == "||" or op == "and" or op == "or":
+            self.expect(idx, "Bool", lt, "in logical operation")
+            self.expect(idx, "Bool", rt, "in logical operation")
+            return "Bool"
+        if op == "==" or op == "!=":
+            self.expect(idx, lt, rt, "in comparison")
+            return "Bool"
+        if op == "<" or op == "<=" or op == ">" or op == ">=":
+            if lt == "String" or rt == "String":
+                self.expect(idx, "String", lt, "in comparison")
+                self.expect(idx, "String", rt, "in comparison")
+            elif chk_is_numeric(lt) or lt == "Unknown" or chk_bare_generic(lt) or chk_has_unknown(lt):
+                self.expect(idx, lt, rt, "in comparison")
+            else:
+                return self.fail(idx, "E3026", "cannot compare " + chk_display(lt) + " with <", "")
+            return "Bool"
+        if op == "+":
+            if lt == "String" or rt == "String":
+                self.expect(idx, "String", lt, "in string concatenation")
+                self.expect(idx, "String", rt, "in string concatenation")
+                return "String"
+            if lt.starts_with("*"):
+                self.expect(idx, "Int", rt, "in pointer arithmetic")
+                return lt
+            return self.numeric_binop(idx, lt, rt)
+        if op == "-":
+            if lt.starts_with("*"):
+                if rt.starts_with("*"):
+                    return "Int"
+                self.expect(idx, "Int", rt, "in pointer arithmetic")
+                return lt
+            return self.numeric_binop(idx, lt, rt)
+        if op == "*" or op == "/" or op == "%":
+            return self.numeric_binop(idx, lt, rt)
+        if op == "<<" or op == ">>" or op == "&" or op == "|" or op == "^":
+            if not chk_is_intlike(lt) and lt != "Unknown" and not chk_bare_generic(lt) and not chk_has_unknown(lt):
+                return self.fail(idx, "E3026", "bit operations need integers, found " + chk_display(lt), "")
+            self.expect(idx, "Int", rt, "in bit operation")
+            if chk_is_intlike(lt):
+                return lt
+            return "Int"
+        return self.fail(idx, "E3026", "unknown operator " + op, "")
+
+    pub fn numeric_binop(mut self, idx: Int, lt: String, rt: String) -> String:
+        if chk_is_float_ty(lt) or chk_is_float_ty(rt):
+            if chk_is_intlike(lt) or chk_is_intlike(rt):
+                return self.fail(idx, "E3027", "cannot mix Int and Float in arithmetic", "convert first: to_float(x) or to_int(x) - Bone never converts silently")
+            if chk_is_float_ty(lt) and chk_is_float_ty(rt) and lt != rt and lt != "Float" and rt != "Float":
+                self.expect(idx, lt, rt, "in arithmetic")
+            if rt != "Unknown" and not chk_bare_generic(rt) and not chk_is_float_ty(rt):
+                self.expect(idx, "Float", rt, "in arithmetic")
+            if lt != "Unknown" and not chk_bare_generic(lt) and not chk_is_float_ty(lt):
+                self.expect(idx, "Float", lt, "in arithmetic")
+            if chk_is_float_ty(lt):
+                return lt
+            return rt
+        if chk_is_intlike(lt) and chk_is_intlike(rt):
+            self.expect(idx, lt, rt, "in arithmetic")
+            return lt
+        if lt == "Unknown" or chk_bare_generic(lt) or chk_has_unknown(lt):
+            if chk_is_numeric(rt):
+                return rt
+            return "Unknown"
+        if rt == "Unknown" or chk_bare_generic(rt) or chk_has_unknown(rt):
+            if chk_is_numeric(lt):
+                return lt
+            return "Unknown"
+        return self.fail(idx, "E3026", "arithmetic needs numbers, found " + chk_display(lt), "")
+
+    // ---- expressions ----
+
+    pub fn flatten_path(mut self, idx: Int) -> Vec<String>:
+        // ident/field chain -> path segments; [] for anything else.
+        let mut empty: Vec<String> = []
+        let k = self.kind(idx)
+        if k == "ident":
+            empty.push(self.name_of(idx))
+            return empty
+        if k == "field":
+            let mut base = self.flatten_path(self.kid(idx, 0))
+            if base.len() == 0:
+                return base
+            base.push(self.name_of(idx))
+            return base
+        return empty
+
+    pub fn check_arg_exprs(mut self, args: Vec<Int>):
+        for a in args:
+            self.expr(self.kid(a, 0), "")
+
+    pub fn expr(mut self, idx: Int, expected: String) -> String:
+        if idx < 0:
+            return "Unknown"
+        let k = self.kind(idx)
+        if k == "int":
+            if expected != "" and chk_is_intlike(expected):
+                return expected
+            return "Int"
+        if k == "float":
+            return "Float"
+        if k == "bool":
+            return "Bool"
+        if k == "char":
+            return "Char"
+        if k == "str":
+            for part in self.kids(idx):
+                for sub in self.kids(part):
+                    self.expr(sub, "")
+            return "String"
+        if k == "ident":
+            return self.expr_ident(idx)
+        if k == "binary":
+            let lt = self.expr(self.kid(idx, 0), "")
+            let rt = self.expr(self.kid(idx, 1), lt)
+            return self.binary_type(idx, self.name_of(idx), lt, rt)
+        if k == "unary":
+            let op = self.name_of(idx)
+            let t = self.expr(self.kid(idx, 0), "")
+            if op == "!" or op == "not":
+                self.expect(idx, "Bool", t, "after !")
+                return "Bool"
+            if op == "-":
+                if chk_is_numeric(t):
+                    return t
+                if t == "Unknown" or chk_bare_generic(t) or chk_has_unknown(t):
+                    return "Unknown"
+                return self.fail(idx, "E3102", "cannot negate " + chk_display(t), "")
+            if op == "~":
+                if chk_is_intlike(t):
+                    return t
+                if t == "Unknown" or chk_bare_generic(t) or chk_has_unknown(t):
+                    return "Unknown"
+                return self.fail(idx, "E3102", "~ needs an integer, found " + chk_display(t), "")
+            return self.fail(idx, "E3102", "unknown unary " + op, "")
+        if k == "deref":
+            let t = chk_strip_ref(self.expr(self.kid(idx, 0), ""))
+            if t.starts_with("*"):
+                return chk_strip_ptr(t)
+            if t == "Unknown" or chk_bare_generic(t) or chk_has_unknown(t):
+                return "Unknown"
+            return self.fail(idx, "E3103", "cannot dereference " + chk_display(t), "only *T raw pointers and &T references can be dereferenced")
+        if k == "ref":
+            let t = self.expr(self.kid(idx, 0), "")
+            if self.text_of(idx) == "mut":
+                return "&mut " + t
+            return "&" + t
+        if k == "cast":
+            let target = self.type_of_node(self.kid(idx, 1), self.cur_module, self.generics)
+            let t = self.expr(self.kid(idx, 0), "")
+            let ok = (chk_is_numeric(t) and chk_is_numeric(target)) or (t.starts_with("*") and (target.starts_with("*") or target == "Int")) or (t == "Int" and target.starts_with("*")) or t == target or t == "Unknown" or chk_bare_generic(t) or chk_has_unknown(t) or chk_has_unknown(target)
+            if not ok:
+                return self.fail(idx, "E3104", "cannot cast " + chk_display(t) + " as " + chk_display(target), "as casts are for numeric sizes and pointers; use to_string/to_float/to_int otherwise")
+            return target
+        if k == "try":
+            let t = self.expr(self.kid(idx, 0), "")
+            let head = chk_head(t)
+            if head == "Result":
+                let args = chk_type_args(t)
+                if chk_head(self.cur_ret) == "Result":
+                    let rargs = chk_type_args(self.cur_ret)
+                    if args.len() == 2 and rargs.len() == 2:
+                        self.expect(idx, rargs[1], args[1], "in ? error type")
+                elif self.cur_ret != "Unknown":
+                    return self.fail(idx, "E3105", "? needs the function to return Result, but it returns " + chk_display(self.cur_ret), "change the return type to Result<T, E>, or match on the Result")
+                if args.len() >= 1:
+                    return args[0]
+                return "Unknown"
+            if head == "Option":
+                if chk_head(self.cur_ret) == "Option":
+                    return self.elem_of(t)
+                if self.cur_ret == "Unknown":
+                    return self.elem_of(t)
+                return self.fail(idx, "E3105", "? on Option needs the function to return Option, but it returns " + chk_display(self.cur_ret), "")
+            if t == "Unknown" or chk_bare_generic(t) or chk_has_unknown(t):
+                return "Unknown"
+            return self.fail(idx, "E3105", "? only works on Result and Option, found " + chk_display(t), "")
+        if k == "vec":
+            let mut elem = "Unknown"
+            let exp_head = chk_head(expected)
+            if exp_head == "Vec" or exp_head == "[":
+                elem = self.elem_of(expected)
+            let mut first = true
+            for item in self.kids(idx):
+                let t = self.expr(item, elem)
+                if first and elem == "Unknown":
+                    elem = t
+                else:
+                    self.expect(item, elem, t, "in list literal")
+                    if elem == "Unknown":
+                        elem = t
+                first = false
+            if exp_head == "[" and expected.contains(";"):
+                let want = expected.slice(expected.index_of(";") + 1, expected.len() - 1).trim()
+                if parse_int(want).unwrap_or(-1) != self.kids(idx).len():
+                    return self.fail(idx, "E3106", "array needs " + want + " elements, found " + self.kids(idx).len().to_string(), "")
+                return expected
+            return "Vec<" + elem + ">"
+        if k == "map":
+            let mut kt = "Unknown"
+            let mut vt = "Unknown"
+            if chk_head(expected) == "Map":
+                let args = chk_type_args(expected)
+                if args.len() == 2:
+                    kt = args[0]
+                    vt = args[1]
+            for pair in self.kids(idx):
+                let key_t = self.expr(self.kid(pair, 0), kt)
+                if kt == "Unknown":
+                    kt = key_t
+                else:
+                    self.expect(self.kid(pair, 0), kt, key_t, "in map key")
+                let val_t = self.expr(self.kid(pair, 1), vt)
+                if vt == "Unknown":
+                    vt = val_t
+                else:
+                    self.expect(self.kid(pair, 1), vt, val_t, "in map value")
+            return "Map<" + kt + ", " + vt + ">"
+        if k == "tuple":
+            let ks = self.kids(idx)
+            if ks.len() == 0:
+                return "Unit"
+            let mut parts: Vec<String> = []
+            for item in ks:
+                parts.push(self.expr(item, ""))
+            return "(" + chk_join(parts, ", ") + ")"
+        if k == "field":
+            return self.expr_field(idx, expected)
+        if k == "index":
+            return self.expr_index(idx)
+        if k == "range":
+            let lt = self.expr(self.kid(idx, 0), "Int")
+            self.expect(self.kid(idx, 0), "Int", lt, "in range")
+            let ht = self.expr(self.kid(idx, 1), "Int")
+            self.expect(self.kid(idx, 1), "Int", ht, "in range")
+            return "Range"
+        if k == "ternary":
+            let ct = self.expr(self.kid(idx, 1), "Bool")
+            self.expect(self.kid(idx, 1), "Bool", ct, "in conditional expression")
+            let vt = self.expr(self.kid(idx, 0), expected)
+            let et = self.expr(self.kid(idx, 2), vt)
+            self.expect(idx, vt, et, "in conditional expression branches")
+            if vt == "Unknown" or vt == "Never":
+                return et
+            return vt
+        if k == "closure":
+            return self.expr_closure(idx, expected)
+        if k == "matchexpr":
+            return self.expr_match(idx, expected)
+        if k == "call":
+            return self.expr_call(idx, expected)
+        if k == "method":
+            return self.expr_method(idx, expected)
+        if k == "asm":
+            return "Unit"
+        if k == "comptime_expr":
+            let block = self.kid(idx, 0)
+            let mut result = "Unknown"
+            for stmt in self.kids(block):
+                if self.kind(stmt) == "exprstmt":
+                    result = self.expr(self.kid(stmt, 0), expected)
+                else:
+                    self.stmt(stmt)
+            return result
+        if k == "sizeof" or k == "alignof":
+            self.type_of_node(self.kid(idx, 0), self.cur_module, self.generics)
+            return "Int"
+        if k == "none":
+            return "Unknown"
+        // Unknown expression kind: check child expressions
+        // permissively so names inside are still validated.
+        for sub in self.kids(idx):
+            if self.kind(sub) != "type" and self.kind(sub) != "params" and self.kind(sub) != "generics":
+                self.expr(sub, "")
+        return "Unknown"
+
+    pub fn expr_ident(mut self, idx: Int) -> String:
+        let name = self.name_of(idx)
+        let local = self.lookup_type(name)
+        if local != "":
+            return local
+        if self.consts.has(name):
+            return self.const_type_of(name)
+        if name == "None":
+            return "Option<Unknown>"
+        let f = self.resolve_fn(self.cur_module, name)
+        if self.res_status == "found":
+            return self.fn_type_string(f)
+        if self.res_status == "ambiguous":
+            return self.fail(idx, "E3115", "fn '" + name + "' is ambiguous: it is defined in " + self.res_mods, "qualify it with its module, like " + chk_last_seg(self.res_mods.split(", ")[0]) + "." + name + "(...)")
+        if self.res_status == "private":
+            return self.fail(idx, "E3115", "fn " + name + " is private to module " + self.res_mods, "mark it pub fn in its file")
+        return self.fail(idx, "E3101", "unknown name '" + name + "'", "check the spelling, or declare it with let first")
+
+    pub fn expr_field(mut self, idx: Int, expected: String) -> String:
+        let recv = self.kid(idx, 0)
+        let field = self.name_of(idx)
+        let segments = self.flatten_path(idx)
+        if segments.len() >= 2 and self.lookup_idx(segments[0]) < 0:
+            // std module constant: math.PI
+            if segments.len() == 2:
+                let std_name = self.std_alias_of(self.cur_module, segments[0], false)
+                if std_name != "":
+                    if std_name == "math" and (field == "PI" or field == "E" or field == "TAU"):
+                        return "Float"
+                    return self.fail(idx, "E3107", "std." + std_name + " has no constant '" + field + "'", "")
+            // Enum.Variant unit value / mod.Enum.Variant.
+            let mut type_path: Vec<String> = []
+            let mut i = 0
+            while i < segments.len() - 1:
+                type_path.push(segments[i])
+                i += 1
+            let encoded = self.resolve_type_path(self.cur_module, type_path)
+            let mut variant_exists = false
+            let mut canon = ""
+            if encoded.starts_with("F|"):
+                let rest = encoded.slice(2, encoded.len())
+                let bar = rest.index_of("|")
+                canon = rest.slice(0, bar)
+                if rest.slice(bar + 1, rest.len()) == "E":
+                    let decl = self.types.get(canon).unwrap_or(-1)
+                    let ks = self.kids(decl)
+                    let mut j = 1
+                    while j < ks.len():
+                        if self.name_of(ks[j]) == field:
+                            variant_exists = true
+                        j += 1
+            if variant_exists:
+                let ty = expected if chk_head(expected) == canon else canon
+                let payload = self.variant_payload(idx, segments, ty)
+                if self.res_status == "error":
+                    return "Unknown"
+                if payload.len() > 0:
+                    return self.fail(idx, "E3108", "variant " + chk_join(type_path, ".") + "." + field + " needs " + payload.len().to_string() + " value(s): " + chk_join(type_path, ".") + "." + field + "(...)", "")
+                if chk_head(expected) == canon:
+                    return expected
+                let decl = self.types.get(canon).unwrap_or(-1)
+                let gens = self.decl_generics(decl)
+                if gens.len() == 0:
+                    return canon
+                let mut unknowns: Vec<String> = []
+                for g in gens:
+                    unknowns.push("Unknown")
+                return canon + "<" + chk_join(unknowns, ", ") + ">"
+            // Qualified function as value: greeter.greet
+            let target = self.resolve_qualifier(self.cur_module, type_path)
+            if target != "" and not target.starts_with("!"):
+                let f = self.fns.get(target + "\n" + field).unwrap_or(-1)
+                if f >= 0:
+                    if target != self.cur_module and target != "" and not self.is_pub(f):
+                        return self.fail(idx, "E3115", "fn " + field + " is private to module " + target, "mark it pub fn in its file")
+                    return self.fn_type_string(f)
+            // A path that really names an enum with a bad variant.
+            if encoded.starts_with("F|") and canon != "":
+                let decl = self.types.get(canon).unwrap_or(-1)
+                if decl >= 0 and self.kind(decl) == "enum":
+                    self.variant_payload(idx, segments, "Unknown")
+                    return "Unknown"
+            if encoded.starts_with("P|") or encoded.starts_with("A|"):
+                // Only an error if the private/ambiguous enum really
+                // has this variant; otherwise it may be a value path.
+                let pcanon = encoded.slice(2, encoded.len())
+                let decl = self.types.get(pcanon).unwrap_or(-1)
+                if decl >= 0 and self.kind(decl) == "enum":
+                    let ks = self.kids(decl)
+                    let mut j = 1
+                    while j < ks.len():
+                        if self.name_of(ks[j]) == field:
+                            return self.type_path_error(idx, encoded, type_path[type_path.len() - 1], "enum")
+                        j += 1
+            // std constant via an alias imported by another module.
+            if segments.len() == 2:
+                let std_name = self.std_alias_of(self.cur_module, segments[0], true)
+                if std_name == "math" and (field == "PI" or field == "E" or field == "TAU"):
+                    return "Float"
+        let rt = self.expr(recv, "")
+        return self.field_type(idx, rt, field)
+
+    pub fn expr_index(mut self, idx: Int) -> String:
+        let recv = self.kid(idx, 0)
+        let index = self.kid(idx, 1)
+        let rt = chk_strip_ref(self.expr(recv, ""))
+        let head = chk_head(rt)
+        if head == "Vec" or head == "[":
+            if self.kind(index) == "range":
+                self.expr(index, "")
+                return "Vec<" + self.elem_of(rt) + ">"
+            let it = self.expr(index, "Int")
+            self.expect(index, "Int", it, "in index")
+            return self.elem_of(rt)
+        if rt == "String":
+            if self.kind(index) == "range":
+                self.expr(index, "")
+                return "String"
+            let it = self.expr(index, "Int")
+            self.expect(index, "Int", it, "in string index")
+            return "Char"
+        if head == "Map":
+            let args = chk_type_args(rt)
+            let kt = "Unknown" if args.len() < 1 else args[0]
+            let vt = "Unknown" if args.len() < 2 else args[1]
+            let it = self.expr(index, kt)
+            self.expect(index, kt, it, "in map key")
+            return "Option<" + vt + ">"
+        if rt.starts_with("*"):
+            let it = self.expr(index, "Int")
+            self.expect(index, "Int", it, "in pointer index")
+            return chk_strip_ptr(rt)
+        if rt == "Unknown" or chk_bare_generic(rt) or chk_has_unknown(rt):
+            self.expr(index, "")
+            return "Unknown"
+        self.expr(index, "")
+        return self.fail(idx, "E3109", "cannot index " + chk_display(rt), "")
+
+    pub fn expr_closure(mut self, idx: Int, expected: String) -> String:
+        let params_node = self.kid(idx, 0)
+        let body = self.kid(idx, 1)
+        let mut exp_params: Vec<String> = []
+        let mut exp_ret = ""
+        if chk_head(expected) == "fn":
+            let parts = chk_fn_parts(expected)
+            if parts.len() >= 1:
+                exp_ret = parts[parts.len() - 1]
+                let mut i = 0
+                while i < parts.len() - 1:
+                    exp_params.push(parts[i])
+                    i += 1
+        self.push_scope()
+        let mut param_types: Vec<String> = []
+        let params = self.kids(params_node)
+        let mut i = 0
+        while i < params.len():
+            let p = params[i]
+            let ty_node = self.kid(p, 0)
+            let mut ty = "Unknown"
+            if ty_node >= 0 and self.kind(ty_node) != "none":
+                ty = self.type_of_node(ty_node, self.cur_module, self.generics)
+            elif i < exp_params.len():
+                ty = exp_params[i]
+            self.declare(p, self.param_base_name(p), ty, false)
+            param_types.push(ty)
+            i += 1
+        let mut bt = "Unknown"
+        if self.kind(body) == "block":
+            self.check_block(body)
+            bt = "Unit"
+        else:
+            bt = self.expr(body, exp_ret)
+        self.pop_scope()
+        return "fn(" + chk_join(param_types, ", ") + ") -> " + bt
+
+    pub fn expr_match(mut self, idx: Int, expected: String) -> String:
+        let scrut = self.kid(idx, 0)
+        let st = self.expr(scrut, "")
+        let ks = self.kids(idx)
+        let mut arms: Vec<Int> = []
+        let mut i = 1
+        while i < ks.len():
+            arms.push(ks[i])
+            i += 1
+        self.check_exhaustive(idx, st, arms)
+        let mut result = expected
+        for arm in arms:
+            self.push_scope()
+            self.bind_pattern(self.kid(arm, 0), st, false, true)
+            let guard = self.kid(arm, 1)
+            if guard >= 0 and self.kind(guard) != "none":
+                let gt = self.expr(guard, "Bool")
+                self.expect(guard, "Bool", gt, "in match guard")
+            let block = self.kid(arm, 2)
+            let stmts = self.kids(block)
+            let mut j = 0
+            while j < stmts.len():
+                if j == stmts.len() - 1 and self.kind(stmts[j]) == "exprstmt":
+                    let t = self.expr(self.kid(stmts[j], 0), result)
+                    if result == "" or result == "Unknown":
+                        result = t
+                    else:
+                        self.expect(stmts[j], result, t, "in match arm")
+                else:
+                    self.stmt(stmts[j])
+                j += 1
+            self.pop_scope()
+        if result == "":
+            return "Unknown"
+        return result
+
+    // ---- calls ----
+
+    pub fn check_call_args(mut self, idx: Int, fn_idx: Int, args: Vec<Int>, skip_self: Bool, extra_generics: Vec<String>, impl_generics: Vec<String>, recv_type: String) -> String:
+        // Validate arity/named/defaults, infer generics from the
+        // receiver (impl generics) and argument types, return the
+        // substituted return type.
+        let from_module = self.fn_module(fn_idx)
+        let generics = self.fn_generics_all(fn_idx, extra_generics)
+        let mut params: Vec<Int> = []
+        for p in self.fn_params(fn_idx):
+            if skip_self and self.param_base_name(p) == "self":
+                continue
+            params.push(p)
+        let mut required = 0
+        for p in params:
+            let d = self.kid(p, 1)
+            if d < 0 or self.kind(d) == "none":
+                required += 1
+        if args.len() < required or args.len() > params.len():
+            self.check_arg_exprs(args)
+            return self.fail(idx, "E3112", self.name_of(fn_idx) + " takes " + params.len().to_string() + " argument(s), found " + args.len().to_string(), "")
+        for a in args:
+            let aname = self.name_of(a)
+            if aname != "" and aname != "..":
+                let mut known = false
+                for p in params:
+                    if self.param_base_name(p) == aname:
+                        known = true
+                if not known:
+                    self.check_arg_exprs(args)
+                    return self.fail(a, "E3113", self.name_of(fn_idx) + " has no parameter named '" + aname + "'", "")
+        self.infer_reset(generics)
+        if impl_generics.len() > 0 and recv_type != "":
+            let recv_args = chk_type_args(chk_strip_ref(recv_type))
+            let mut i = 0
+            while i < impl_generics.len() and i < recv_args.len():
+                let pos = chk_index_of_str(self.infer_names, impl_generics[i])
+                if pos >= 0:
+                    self.infer_vals[pos] = recv_args[i]
+                i += 1
+        let mut used: Vec<Bool> = []
+        for a in args:
+            used.push(false)
+        let mut i = 0
+        while i < params.len():
+            let p = params[i]
+            let pattern = self.param_type(p, from_module, generics)
+            let mut arg_idx = -1
+            let mut j = 0
+            while j < args.len():
+                if self.name_of(args[j]) == self.param_base_name(p) and self.name_of(args[j]) != "":
+                    arg_idx = j
+                j += 1
+            if arg_idx < 0 and i < args.len() and self.name_of(args[i]) == "":
+                arg_idx = i
+            if arg_idx >= 0:
+                used[arg_idx] = true
+                let value = self.kid(args[arg_idx], 0)
+                let expected = self.subst_generics(pattern, generics, [])
+                let actual = self.expr(value, expected)
+                self.infer_match(pattern, actual)
+                self.expect(value, self.infer_subst(pattern), actual, "in argument '" + self.param_base_name(p) + "' of " + self.name_of(fn_idx))
+            else:
+                let d = self.kid(p, 1)
+                if d < 0 or self.kind(d) == "none":
+                    if i < args.len():
+                        // Positional arg exists but was named for a
+                        // different parameter; count already checked.
+                        used[i] = true
+                        let value = self.kid(args[i], 0)
+                        let actual = self.expr(value, self.subst_generics(pattern, generics, []))
+                        self.infer_match(pattern, actual)
+                        self.expect(value, self.infer_subst(pattern), actual, "in argument of " + self.name_of(fn_idx))
+                    else:
+                        self.fail(idx, "E3112", self.name_of(fn_idx) + " is missing argument '" + self.param_base_name(p) + "'", "")
+            i += 1
+        let mut j = 0
+        while j < args.len():
+            if not used[j]:
+                self.expr(self.kid(args[j], 0), "")
+            j += 1
+        let result = self.infer_subst(self.fn_ret(fn_idx, from_module, generics))
+        self.infer_done()
+        return result
+
+    pub fn closure_call(mut self, idx: Int, ft: String, args: Vec<Int>) -> String:
+        let base = chk_strip_ref(ft)
+        if chk_head(base) == "fn":
+            let parts = chk_fn_parts(base)
+            let nparams = parts.len() - 1
+            if args.len() != nparams:
+                self.check_arg_exprs(args)
+                return self.fail(idx, "E3112", "closure takes " + nparams.to_string() + " argument(s), found " + args.len().to_string(), "")
+            let mut i = 0
+            while i < args.len():
+                let value = self.kid(args[i], 0)
+                let actual = self.expr(value, parts[i])
+                self.expect(value, parts[i], actual, "in closure argument")
+                i += 1
+            return parts[parts.len() - 1]
+        if base == "Unknown" or chk_bare_generic(base) or chk_has_unknown(base):
+            self.check_arg_exprs(args)
+            return "Unknown"
+        self.check_arg_exprs(args)
+        return self.fail(idx, "E3118", chk_display(base) + " is not callable", "")
+
+    pub fn struct_ctor(mut self, idx: Int, canon: String, args: Vec<Int>, expected: String) -> String:
+        let decl = self.types.get(canon).unwrap_or(-1)
+        let module = self.module_of(decl)
+        if module != self.cur_module and module != "" and not self.is_pub(decl):
+            self.check_arg_exprs(args)
+            return self.fail(idx, "E3115", "struct " + chk_display(canon) + " is private to its module", "mark it pub struct in its file")
+        let generics = self.decl_generics(decl)
+        self.infer_reset(generics)
+        if chk_head(expected) == canon:
+            let exp_args = chk_type_args(expected)
+            let mut i = 0
+            while i < generics.len() and i < exp_args.len():
+                self.infer_vals[i] = exp_args[i]
+                i += 1
+        let ks = self.kids(decl)
+        let mut seen: Vec<String> = []
+        let mut has_update = false
+        for a in args:
+            let aname = self.name_of(a)
+            let value = self.kid(a, 0)
+            if aname == "..":
+                has_update = true
+                let bt = self.expr(value, "")
+                self.expect(value, canon, bt, "in struct update base")
+            elif aname == "":
+                self.expr(value, "")
+                self.infer_done()
+                return self.fail(value, "E3120", "struct " + chk_display(canon) + " fields must be named: " + chk_display(canon) + "(field=value)", "")
+            else:
+                let mut field_idx = -1
+                let mut field_names: Vec<String> = []
+                let mut i = 1
+                while i < ks.len():
+                    field_names.push(self.name_of(ks[i]))
+                    if self.name_of(ks[i]) == aname:
+                        field_idx = ks[i]
+                    i += 1
+                if field_idx < 0:
+                    self.expr(value, "")
+                    self.infer_done()
+                    return self.fail(value, "E3119", "struct " + chk_display(canon) + " has no field '" + aname + "'", "fields are: " + chk_join(field_names, ", "))
+                if module != self.cur_module and module != "" and not self.is_pub(field_idx):
+                    self.expr(value, "")
+                    self.infer_done()
+                    return self.fail(value, "E3022", "field " + chk_display(canon) + "." + aname + " is private", "mark the field pub in its struct, or use a constructor fn from its module")
+                let fty_node = self.kid(field_idx, 0)
+                let pattern = "Unknown" if fty_node < 0 else self.type_of_node(fty_node, module, generics)
+                let actual = self.expr(value, self.subst_generics(pattern, generics, []))
+                self.infer_match(pattern, actual)
+                self.expect(value, self.infer_subst(pattern), actual, "in field " + aname)
+                seen.push(aname)
+        if not has_update:
+            let mut i = 1
+            while i < ks.len():
+                if not seen.contains(self.name_of(ks[i])):
+                    self.infer_done()
+                    return self.fail(idx, "E3121", "missing field '" + self.name_of(ks[i]) + "' in " + chk_display(canon) + "(...)", "give every field, or use ..base to copy the rest")
+                i += 1
+        let mut vals: Vec<String> = []
+        for v in self.infer_vals:
+            vals.push(v if v != "" else "Unknown")
+        self.infer_done()
+        if generics.len() == 0:
+            return canon
+        return canon + "<" + chk_join(vals, ", ") + ">"
+
+    pub fn variant_ctor(mut self, idx: Int, segments: Vec<String>, canon: String, args: Vec<Int>, expected: String) -> String:
+        let decl = self.types.get(canon).unwrap_or(-1)
+        let generics = self.decl_generics(decl)
+        let ty = expected if chk_head(expected) == canon else canon
+        let payload = self.variant_payload(idx, segments, ty)
+        if self.res_status == "error":
+            self.check_arg_exprs(args)
+            return "Unknown"
+        if args.len() != payload.len():
+            self.check_arg_exprs(args)
+            return self.fail(idx, "E3112", chk_join(segments, ".") + " takes " + payload.len().to_string() + " value(s), found " + args.len().to_string(), "")
+        self.infer_reset(generics)
+        if chk_head(expected) == canon:
+            let exp_args = chk_type_args(expected)
+            let mut i = 0
+            while i < generics.len() and i < exp_args.len():
+                self.infer_vals[i] = exp_args[i]
+                i += 1
+        let mut i = 0
+        while i < args.len():
+            let value = self.kid(args[i], 0)
+            let actual = self.expr(value, self.subst_generics(payload[i], generics, []))
+            self.infer_match(payload[i], actual)
+            self.expect(value, self.infer_subst(payload[i]), actual, "in variant value")
+            i += 1
+        let mut vals: Vec<String> = []
+        for v in self.infer_vals:
+            vals.push(v if v != "" else "Unknown")
+        self.infer_done()
+        if generics.len() == 0:
+            return canon
+        return canon + "<" + chk_join(vals, ", ") + ">"
+
+    pub fn try_path_ctor(mut self, idx: Int, segments: Vec<String>, args: Vec<Int>, expected: String) -> String:
+        // "" = not a constructor path; otherwise the result type
+        // (errors set the diagnostic and return "Unknown").
+        let encoded = self.resolve_type_path(self.cur_module, segments)
+        if encoded.starts_with("F|"):
+            let rest = encoded.slice(2, encoded.len())
+            let bar = rest.index_of("|")
+            if rest.slice(bar + 1, rest.len()) == "S":
+                return self.struct_ctor(idx, rest.slice(0, bar), args, expected)
+        if encoded.starts_with("P|"):
+            let canon = encoded.slice(2, encoded.len())
+            let decl = self.types.get(canon).unwrap_or(-1)
+            if decl >= 0 and self.kind(decl) == "struct":
+                self.check_arg_exprs(args)
+                return self.type_path_error(idx, encoded, segments[segments.len() - 1], "struct")
+        if segments.len() < 2:
+            return ""
+        let mut type_path: Vec<String> = []
+        let mut i = 0
+        while i < segments.len() - 1:
+            type_path.push(segments[i])
+            i += 1
+        let variant = segments[segments.len() - 1]
+        // Does a qualified fn reading exist? Then it wins over a
+        // missing-variant error.
+        let mut fn_exists = false
+        let target = self.resolve_qualifier(self.cur_module, type_path)
+        if target != "" and not target.starts_with("!"):
+            if self.fns.has(target + "\n" + variant):
+                fn_exists = true
+        elif target.starts_with("!"):
+            for m in chk_from_csv(target.slice(1, target.len())):
+                if self.fns.has(m + "\n" + variant):
+                    fn_exists = true
+        let enc2 = self.resolve_type_path(self.cur_module, type_path)
+        if enc2.starts_with("F|"):
+            let rest = enc2.slice(2, enc2.len())
+            let bar = rest.index_of("|")
+            let canon = rest.slice(0, bar)
+            if rest.slice(bar + 1, rest.len()) == "E":
+                let decl = self.types.get(canon).unwrap_or(-1)
+                let ks = self.kids(decl)
+                let mut variant_exists = false
+                let mut j = 1
+                while j < ks.len():
+                    if self.name_of(ks[j]) == variant:
+                        variant_exists = true
+                    j += 1
+                if variant_exists:
+                    return self.variant_ctor(idx, segments, canon, args, expected)
+                if fn_exists:
+                    return ""
+                self.variant_payload(idx, segments, "Unknown")
+                self.check_arg_exprs(args)
+                return "Unknown"
+            return ""
+        if enc2.starts_with("P|"):
+            let canon = enc2.slice(2, enc2.len())
+            let decl = self.types.get(canon).unwrap_or(-1)
+            if decl >= 0 and self.kind(decl) == "enum":
+                let ks = self.kids(decl)
+                let mut j = 1
+                while j < ks.len():
+                    if self.name_of(ks[j]) == variant:
+                        self.check_arg_exprs(args)
+                        return self.type_path_error(idx, enc2, type_path[type_path.len() - 1], "enum")
+                    j += 1
+            return ""
+        if enc2.starts_with("A|") and type_path.len() == 1 and not fn_exists:
+            self.check_arg_exprs(args)
+            return self.type_path_error(idx, enc2, type_path[0], "type")
+        return ""
+
+    pub fn expr_call(mut self, idx: Int, expected: String) -> String:
+        let callee = self.kid(idx, 0)
+        let ks = self.kids(idx)
+        let mut args: Vec<Int> = []
+        let mut i = 1
+        while i < ks.len():
+            args.push(ks[i])
+            i += 1
+        if self.kind(callee) == "ident":
+            let name = self.name_of(callee)
+            if name.ends_with("!"):
+                let macro_name = name.slice(0, name.len() - 1)
+                let decl = self.macros.get(macro_name).unwrap_or(-1)
+                if decl < 0:
+                    self.check_arg_exprs(args)
+                    return self.fail(idx, "E3114", "unknown macro " + macro_name + "!", "")
+                let params = self.names_of(decl)
+                if args.len() != params.len():
+                    self.check_arg_exprs(args)
+                    return self.fail(idx, "E3114", "macro " + macro_name + "! takes " + params.len().to_string() + " argument(s), found " + args.len().to_string(), "")
+                self.check_arg_exprs(args)
+                return "Unknown"
+            // Struct constructor.
+            let encoded = self.resolve_type_path(self.cur_module, [name])
+            if encoded.starts_with("F|"):
+                let rest = encoded.slice(2, encoded.len())
+                let bar = rest.index_of("|")
+                if rest.slice(bar + 1, rest.len()) == "S":
+                    return self.struct_ctor(idx, rest.slice(0, bar), args, expected)
+            if encoded.starts_with("A|") or encoded.starts_with("P|"):
+                let f = self.resolve_fn(self.cur_module, name)
+                if self.res_status == "notfound":
+                    self.check_arg_exprs(args)
+                    let mut kind_word = "struct"
+                    if encoded.starts_with("P|"):
+                        let decl = self.types.get(encoded.slice(2, encoded.len())).unwrap_or(-1)
+                        if decl >= 0 and self.kind(decl) == "enum":
+                            kind_word = "enum"
+                    return self.type_path_error(idx, encoded, name, kind_word)
+            // Some / Ok / Err.
+            if name == "Some" or name == "Ok" or name == "Err":
+                if args.len() != 1:
+                    self.check_arg_exprs(args)
+                    return self.fail(idx, "E3112", name + " takes 1 argument", "")
+                let inner = self.expr(self.kid(args[0], 0), "")
+                if name == "Some":
+                    return "Option<" + inner + ">"
+                if name == "Ok":
+                    let mut err_ty = "Unknown"
+                    if chk_head(expected) == "Result":
+                        let eargs = chk_type_args(expected)
+                        if eargs.len() == 2:
+                            err_ty = eargs[1]
+                    return "Result<" + inner + ", " + err_ty + ">"
+                let mut ok_ty = "Unknown"
+                if chk_head(expected) == "Result":
+                    let eargs = chk_type_args(expected)
+                    if eargs.len() == 2:
+                        ok_ty = eargs[0]
+                return "Result<" + ok_ty + ", " + inner + ">"
+            // User function.
+            let f = self.resolve_fn(self.cur_module, name)
+            if self.res_status == "found":
+                return self.check_call_args(idx, f, args, false, [], [], "")
+            if self.res_status == "ambiguous":
+                self.check_arg_exprs(args)
+                return self.fail(idx, "E3115", "fn '" + name + "' is ambiguous: it is defined in " + self.res_mods, "qualify it with its module")
+            if self.res_status == "private":
+                self.check_arg_exprs(args)
+                return self.fail(idx, "E3115", "fn " + name + " is private to module " + self.res_mods, "mark it pub fn in its file")
+            // Extern.
+            let ext = self.externs.get(name).unwrap_or(-1)
+            if ext >= 0:
+                return self.check_call_args(idx, ext, args, false, [], [], "")
+            // Builtin globals.
+            if self.is_builtin(name):
+                return self.builtin_call(idx, name, args, expected)
+            // Closure variable.
+            let local = self.lookup_type(name)
+            if local != "":
+                return self.closure_call(idx, local, args)
+            self.check_arg_exprs(args)
+            return self.fail(idx, "E3117", "unknown function '" + name + "'", "check the spelling, or define it with fn")
+        if self.kind(callee) == "field":
+            let segments = self.flatten_path(callee)
+            if segments.len() >= 1 and self.lookup_idx(segments[0]) < 0:
+                let ctor = self.try_path_ctor(idx, segments, args, expected)
+                if ctor != "":
+                    return ctor
+            let ct = self.expr(callee, "")
+            return self.closure_call(idx, ct, args)
+        let ct = self.expr(callee, "")
+        return self.closure_call(idx, ct, args)
+
+    pub fn is_builtin(mut self, name: String) -> Bool:
+        return ["println", "print", "eprintln", "panic", "assert", "assert_eq", "read_line", "input", "len", "range", "exit", "to_int", "to_float", "to_string", "parse_int", "parse_float", "abs", "min", "max", "clamp", "sqrt", "sin", "cos", "tan", "exp", "log", "floor", "ceil", "round", "pow", "ptr_of", "ptr_mut_of"].contains(name)
+
+    pub fn builtin_args(mut self, idx: Int, fname: String, args: Vec<Int>, want: Vec<String>) -> Vec<String>:
+        // Arity (E3201) + typed arguments; returns actual types.
+        let mut out: Vec<String> = []
+        if args.len() != want.len():
+            self.check_arg_exprs(args)
+            self.fail(idx, "E3201", fname + " takes " + want.len().to_string() + " argument(s), found " + args.len().to_string(), "")
+            return out
+        let mut i = 0
+        while i < args.len():
+            let value = self.kid(args[i], 0)
+            let actual = self.expr(value, want[i])
+            self.expect(value, want[i], actual, "in argument of " + fname)
+            out.push(actual)
+            i += 1
+        return out
+
+    pub fn any_args(mut self, idx: Int, fname: String, args: Vec<Int>, n: Int) -> Vec<String>:
+        let mut out: Vec<String> = []
+        if args.len() != n:
+            self.check_arg_exprs(args)
+            self.fail(idx, "E3201", fname + " takes " + n.to_string() + " argument(s), found " + args.len().to_string(), "")
+            return out
+        for a in args:
+            out.push(self.expr(self.kid(a, 0), ""))
+        return out
+
+    pub fn numeric_builtin(mut self, idx: Int, fname: String, args: Vec<Int>, n: Int) -> String:
+        // abs / min / max / clamp shape.
+        let tys = self.any_args(idx, fname, args, n)
+        if tys.len() == 0:
+            return "Unknown"
+        let mut i = 1
+        while i < tys.len():
+            self.expect(idx, tys[0], tys[i], "in " + fname)
+            i += 1
+        if not chk_is_numeric(tys[0]) and tys[0] != "Unknown" and not chk_bare_generic(tys[0]):
+            return self.fail(idx, "E3202", fname + " needs numbers, found " + chk_display(tys[0]), "")
+        return tys[0]
+
+    pub fn builtin_call(mut self, idx: Int, name: String, args: Vec<Int>, expected: String) -> String:
+        if name == "println" or name == "print" or name == "eprintln":
+            if args.len() > 1:
+                self.check_arg_exprs(args)
+                return self.fail(idx, "E3201", name + " takes 0 or 1 argument", "")
+            if args.len() == 1:
+                self.expr(self.kid(args[0], 0), "")
+            return "Unit"
+        if name == "panic":
+            self.builtin_args(idx, name, args, ["String"])
+            return "Never"
+        if name == "assert":
+            if args.len() == 1:
+                self.builtin_args(idx, name, args, ["Bool"])
+            else:
+                self.builtin_args(idx, name, args, ["Bool", "String"])
+            return "Unit"
+        if name == "assert_eq":
+            let tys = self.any_args(idx, name, args, 2)
+            if tys.len() == 2:
+                self.expect(idx, tys[0], tys[1], "in assert_eq")
+            return "Unit"
+        if name == "read_line" or name == "input":
+            if args.len() == 1:
+                self.builtin_args(idx, name, args, ["String"])
+            elif args.len() != 0:
+                self.check_arg_exprs(args)
+                return self.fail(idx, "E3201", "read_line takes 0 or 1 argument", "")
+            return "String"
+        if name == "to_float":
+            let tys = self.any_args(idx, name, args, 1)
+            if tys.len() == 1 and not chk_is_numeric(tys[0]) and tys[0] != "Unknown" and not chk_bare_generic(tys[0]):
+                return self.fail(idx, "E3202", "to_float needs a number, found " + chk_display(tys[0]), "")
+            return "Float"
+        if name == "to_int":
+            let tys = self.any_args(idx, name, args, 1)
+            if tys.len() == 1 and not chk_is_numeric(tys[0]) and tys[0] != "Char" and tys[0] != "Bool" and tys[0] != "Unknown" and not chk_bare_generic(tys[0]):
+                return self.fail(idx, "E3202", "to_int needs a number, Char, or Bool, found " + chk_display(tys[0]), "")
+            return "Int"
+        if name == "to_string":
+            self.any_args(idx, name, args, 1)
+            return "String"
+        if name == "parse_int":
+            self.builtin_args(idx, name, args, ["String"])
+            return "Result<Int, String>"
+        if name == "parse_float":
+            self.builtin_args(idx, name, args, ["String"])
+            return "Result<Float, String>"
+        if name == "len":
+            let tys = self.any_args(idx, name, args, 1)
+            if tys.len() == 1:
+                let h = chk_head(tys[0])
+                if tys[0] != "String" and h != "Vec" and h != "Map" and h != "[" and tys[0] != "Unknown" and not chk_bare_generic(tys[0]):
+                    return self.fail(idx, "E3202", "len needs String, Vec, Map, or array, found " + chk_display(tys[0]), "")
+            return "Int"
+        if name == "sqrt" or name == "sin" or name == "cos" or name == "tan" or name == "exp" or name == "log" or name == "floor" or name == "ceil" or name == "round":
+            self.builtin_args(idx, name, args, ["Float"])
+            return "Float"
+        if name == "pow":
+            self.builtin_args(idx, name, args, ["Float", "Float"])
+            return "Float"
+        if name == "abs":
+            return self.numeric_builtin(idx, name, args, 1)
+        if name == "min" or name == "max":
+            return self.numeric_builtin(idx, name, args, 2)
+        if name == "clamp":
+            return self.numeric_builtin(idx, name, args, 3)
+        if name == "ptr_of" or name == "ptr_mut_of":
+            let tys = self.any_args(idx, name, args, 1)
+            let inner = "Unknown" if tys.len() < 1 else tys[0]
+            if name == "ptr_mut_of":
+                return "*mut " + inner
+            return "*" + inner
+        if name == "exit":
+            self.builtin_args(idx, name, args, ["Int"])
+            return "Never"
+        if name == "range":
+            if args.len() == 1:
+                self.builtin_args(idx, name, args, ["Int"])
+            else:
+                self.builtin_args(idx, name, args, ["Int", "Int"])
+            return "Vec<Int>"
+        self.check_arg_exprs(args)
+        return self.fail(idx, "E3117", "unknown function '" + name + "'", "")
+
+    pub fn std_call(mut self, idx: Int, canon: String, args: Vec<Int>, expected: String) -> String:
+        // canon is like "math.max" (std module + function).
+        if canon == "math.abs":
+            return self.numeric_builtin(idx, canon, args, 1)
+        if canon == "math.min" or canon == "math.max":
+            return self.numeric_builtin(idx, canon, args, 2)
+        if canon == "math.clamp":
+            return self.numeric_builtin(idx, canon, args, 3)
+        if canon == "math.sqrt" or canon == "math.sin" or canon == "math.cos" or canon == "math.tan" or canon == "math.exp" or canon == "math.log" or canon == "math.floor" or canon == "math.ceil" or canon == "math.round":
+            self.builtin_args(idx, canon, args, ["Float"])
+            return "Float"
+        if canon == "math.pow":
+            self.builtin_args(idx, canon, args, ["Float", "Float"])
+            return "Float"
+        if canon == "math.pi" or canon == "math.e":
+            self.builtin_args(idx, canon, args, [])
+            return "Float"
+        if canon == "string.split":
+            self.builtin_args(idx, canon, args, ["String", "String"])
+            return "Vec<String>"
+        if canon == "string.join":
+            self.builtin_args(idx, canon, args, ["Vec<String>", "String"])
+            return "String"
+        if canon == "string.trim" or canon == "string.upper" or canon == "string.lower":
+            self.builtin_args(idx, canon, args, ["String"])
+            return "String"
+        if canon == "string.contains" or canon == "string.starts_with" or canon == "string.ends_with":
+            self.builtin_args(idx, canon, args, ["String", "String"])
+            return "Bool"
+        if canon == "string.replace":
+            self.builtin_args(idx, canon, args, ["String", "String", "String"])
+            return "String"
+        if canon == "string.repeat":
+            self.builtin_args(idx, canon, args, ["String", "Int"])
+            return "String"
+        if canon == "string.len":
+            self.builtin_args(idx, canon, args, ["String"])
+            return "Int"
+        if canon == "string.index_of":
+            self.builtin_args(idx, canon, args, ["String", "String"])
+            return "Int"
+        if canon == "string.parse_int":
+            self.builtin_args(idx, canon, args, ["String"])
+            return "Result<Int, String>"
+        if canon == "string.parse_float":
+            self.builtin_args(idx, canon, args, ["String"])
+            return "Result<Float, String>"
+        if canon == "list.map" or canon == "list.filter" or canon == "list.fold" or canon == "list.find" or canon == "list.any" or canon == "list.all":
+            return self.std_list_call(idx, canon, args)
+        if canon == "list.sort" or canon == "list.reverse":
+            let tys = self.any_args(idx, canon, args, 1)
+            if tys.len() == 1 and chk_head(tys[0]) != "Vec" and tys[0] != "Unknown":
+                return self.fail(idx, "E3202", canon + " needs a Vec, found " + chk_display(tys[0]), "")
+            if tys.len() == 1:
+                return tys[0]
+            return "Unknown"
+        if canon == "list.sum" or canon == "list.min" or canon == "list.max":
+            let tys = self.any_args(idx, canon, args, 1)
+            if tys.len() == 1 and chk_head(tys[0]) != "Vec" and tys[0] != "Unknown":
+                return self.fail(idx, "E3202", canon + " needs a Vec, found " + chk_display(tys[0]), "")
+            if tys.len() < 1:
+                return "Unknown"
+            if canon == "list.sum":
+                return self.elem_of(tys[0])
+            return "Option<" + self.elem_of(tys[0]) + ">"
+        if canon == "list.range":
+            if args.len() == 1:
+                self.builtin_args(idx, canon, args, ["Int"])
+            else:
+                self.builtin_args(idx, canon, args, ["Int", "Int"])
+            return "Vec<Int>"
+        if canon == "map.new":
+            self.builtin_args(idx, canon, args, [])
+            if chk_head(expected) == "Map":
+                return expected
+            return "Map<String, Unknown>"
+        if canon.starts_with("map."):
+            return self.std_map_call(idx, canon, args)
+        if canon == "file.read":
+            self.builtin_args(idx, canon, args, ["String"])
+            return "Result<String, String>"
+        if canon == "file.write" or canon == "file.append":
+            self.builtin_args(idx, canon, args, ["String", "String"])
+            return "Result<Unit, String>"
+        if canon == "file.exists":
+            self.builtin_args(idx, canon, args, ["String"])
+            return "Bool"
+        if canon == "file.delete":
+            self.builtin_args(idx, canon, args, ["String"])
+            return "Result<Unit, String>"
+        if canon == "json.parse":
+            self.builtin_args(idx, canon, args, ["String"])
+            return "Result<Json, String>"
+        if canon == "json.stringify":
+            self.builtin_args(idx, canon, args, ["Json"])
+            return "String"
+        if canon == "json.null":
+            self.builtin_args(idx, canon, args, [])
+            return "Json"
+        if canon == "json.bool":
+            self.builtin_args(idx, canon, args, ["Bool"])
+            return "Json"
+        if canon == "json.int":
+            self.builtin_args(idx, canon, args, ["Int"])
+            return "Json"
+        if canon == "json.float":
+            self.builtin_args(idx, canon, args, ["Float"])
+            return "Json"
+        if canon == "json.string":
+            self.builtin_args(idx, canon, args, ["String"])
+            return "Json"
+        if canon == "json.array":
+            self.builtin_args(idx, canon, args, ["Vec<Json>"])
+            return "Json"
+        if canon == "json.object":
+            self.builtin_args(idx, canon, args, ["Map<String, Json>"])
+            return "Json"
+        if canon == "time.now_ms":
+            self.builtin_args(idx, canon, args, [])
+            return "Int"
+        if canon == "time.sleep_ms":
+            self.builtin_args(idx, canon, args, ["Int"])
+            return "Unit"
+        if canon == "time.format":
+            self.builtin_args(idx, canon, args, ["Int"])
+            return "String"
+        if canon == "time.now_string":
+            self.builtin_args(idx, canon, args, [])
+            return "String"
+        if canon == "random.seed":
+            self.builtin_args(idx, canon, args, ["Int"])
+            return "Unit"
+        if canon == "random.next":
+            self.builtin_args(idx, canon, args, [])
+            return "Int"
+        if canon == "random.range":
+            self.builtin_args(idx, canon, args, ["Int", "Int"])
+            return "Int"
+        if canon == "random.float":
+            self.builtin_args(idx, canon, args, [])
+            return "Float"
+        if canon == "random.choice":
+            let tys = self.any_args(idx, canon, args, 1)
+            if tys.len() == 1 and chk_head(tys[0]) != "Vec" and tys[0] != "Unknown":
+                return self.fail(idx, "E3202", "random.choice needs a Vec, found " + chk_display(tys[0]), "")
+            if tys.len() < 1:
+                return "Unknown"
+            return "Option<" + self.elem_of(tys[0]) + ">"
+        if canon == "random.shuffle":
+            let tys = self.any_args(idx, canon, args, 1)
+            if tys.len() == 1 and chk_head(tys[0]) != "Vec" and tys[0] != "Unknown":
+                return self.fail(idx, "E3202", "random.shuffle needs a Vec, found " + chk_display(tys[0]), "")
+            if tys.len() == 1:
+                return tys[0]
+            return "Unknown"
+        if canon == "test.assert":
+            if args.len() == 1:
+                self.builtin_args(idx, canon, args, ["Bool"])
+            else:
+                self.builtin_args(idx, canon, args, ["Bool", "String"])
+            return "Unit"
+        if canon == "test.assert_eq":
+            let tys = self.any_args(idx, canon, args, 2)
+            if tys.len() == 2:
+                self.expect(idx, tys[0], tys[1], "in assert_eq")
+            return "Unit"
+        if canon == "sys.exit":
+            self.builtin_args(idx, canon, args, ["Int"])
+            return "Never"
+        if canon == "sys.getenv":
+            self.builtin_args(idx, canon, args, ["String"])
+            return "Option<String>"
+        if canon == "sys.platform" or canon == "sys.arch":
+            self.builtin_args(idx, canon, args, [])
+            return "String"
+        self.check_arg_exprs(args)
+        return self.fail(idx, "E3203", "std library has no function " + canon, "see LANGUAGE.md for the full stdlib list")
+
+    pub fn std_list_call(mut self, idx: Int, canon: String, args: Vec<Int>) -> String:
+        let want = 3 if canon == "list.fold" else 2
+        if args.len() != want:
+            self.check_arg_exprs(args)
+            return self.fail(idx, "E3201", canon + " takes " + want.to_string() + " arguments", "")
+        let lt = self.expr(self.kid(args[0], 0), "")
+        if chk_head(lt) != "Vec" and lt != "Unknown":
+            self.check_arg_exprs(args)
+            return self.fail(idx, "E3202", canon + " needs a Vec first, found " + chk_display(lt), "")
+        let elem = self.elem_of(lt)
+        if canon == "list.map":
+            let ft = self.expr(self.kid(args[1], 0), "fn(" + elem + ") -> Unknown")
+            let parts = chk_fn_parts(ft)
+            let out = "Unknown" if parts.len() < 2 else parts[parts.len() - 1]
+            return "Vec<" + out + ">"
+        if canon == "list.filter" or canon == "list.any" or canon == "list.all" or canon == "list.find":
+            let ft = self.expr(self.kid(args[1], 0), "fn(" + elem + ") -> Bool")
+            if chk_head(ft) == "fn":
+                let parts = chk_fn_parts(ft)
+                if parts.len() >= 2:
+                    self.expect(idx, "Bool", parts[parts.len() - 1], "in " + canon + " function")
+            if canon == "list.filter":
+                return lt
+            if canon == "list.find":
+                return "Option<" + elem + ">"
+            return "Bool"
+        // list.fold(list, init, fn)
+        let init_t = self.expr(self.kid(args[1], 0), "")
+        self.expr(self.kid(args[2], 0), "fn(" + init_t + ", " + elem + ") -> " + init_t)
+        return init_t
+
+    pub fn std_map_call(mut self, idx: Int, canon: String, args: Vec<Int>) -> String:
+        if args.len() == 0:
+            return self.fail(idx, "E3201", canon + " needs a Map first", "")
+        let mt = self.expr(self.kid(args[0], 0), "")
+        if chk_head(mt) != "Map" and mt != "Unknown":
+            self.check_arg_exprs(args)
+            return self.fail(idx, "E3202", canon + " needs a Map first, found " + chk_display(mt), "")
+        let margs = chk_type_args(mt)
+        let kt = "Unknown" if margs.len() < 1 else margs[0]
+        let vt = "Unknown" if margs.len() < 2 else margs[1]
+        let mut rest: Vec<Int> = []
+        let mut i = 1
+        while i < args.len():
+            rest.push(args[i])
+            i += 1
+        if canon == "map.keys":
+            self.builtin_args(idx, canon, rest, [])
+            return "Vec<" + kt + ">"
+        if canon == "map.values":
+            self.builtin_args(idx, canon, rest, [])
+            return "Vec<" + vt + ">"
+        if canon == "map.len":
+            self.builtin_args(idx, canon, rest, [])
+            return "Int"
+        if canon == "map.get":
+            self.builtin_args(idx, canon, rest, [kt])
+            return "Option<" + vt + ">"
+        if canon == "map.has" or canon == "map.remove":
+            self.builtin_args(idx, canon, rest, [kt])
+            return "Bool"
+        if canon == "map.set" or canon == "map.insert":
+            self.builtin_args(idx, canon, rest, [kt, vt])
+            return "Unit"
+        self.check_arg_exprs(args)
+        return self.fail(idx, "E3203", "std library has no function " + canon, "see LANGUAGE.md for the full stdlib list")
+
+    // ---- method calls ----
+
+    pub fn expr_method(mut self, idx: Int, expected: String) -> String:
+        let recv = self.kid(idx, 0)
+        let name = self.name_of(idx)
+        let ks = self.kids(idx)
+        let mut args: Vec<Int> = []
+        let mut i = 1
+        while i < ks.len():
+            args.push(ks[i])
+            i += 1
+        // std module imported by this module: math.max(...)
+        if self.kind(recv) == "ident" and self.lookup_idx(self.name_of(recv)) < 0:
+            let std_name = self.std_alias_of(self.cur_module, self.name_of(recv), false)
+            if std_name != "":
+                return self.std_call(idx, std_name + "." + name, args, expected)
+        // Constructors parsed as method calls: Enum.Variant(...),
+        // mod.Enum.Variant(...), mod.Point(...).
+        let segments = self.flatten_path(recv)
+        if segments.len() >= 1 and self.lookup_idx(segments[0]) < 0:
+            let mut full: Vec<String> = []
+            for seg in segments:
+                full.push(seg)
+            full.push(name)
+            let ctor = self.try_path_ctor(idx, full, args, expected)
+            if ctor != "":
+                return ctor
+            // Qualified module function: greeter.greet(...)
+            let target = self.resolve_qualifier(self.cur_module, segments)
+            if target.starts_with("!"):
+                let mods = chk_from_csv(target.slice(1, target.len()))
+                let mut any_fn = false
+                for m in mods:
+                    if self.fns.has(m + "\n" + name):
+                        any_fn = true
+                if any_fn:
+                    self.check_arg_exprs(args)
+                    return self.fail(idx, "E3115", "module qualifier '" + chk_join(segments, ".") + "' is ambiguous: it could be " + chk_join(mods, ", "), "import one with an alias, or write the full module path")
+            elif target != "":
+                let f = self.fns.get(target + "\n" + name).unwrap_or(-1)
+                if f < 0:
+                    self.check_arg_exprs(args)
+                    return self.fail(idx, "E3117", "module " + target + " has no function '" + name + "'", "check the spelling, or define it with pub fn in that module")
+                if target != self.cur_module and target != "" and not self.is_pub(f):
+                    self.check_arg_exprs(args)
+                    return self.fail(idx, "E3115", "fn " + name + " is private to module " + target, "mark it pub fn in its file")
+                return self.check_call_args(idx, f, args, false, [], [], "")
+            // std alias imported by another module (legacy leak).
+            if segments.len() == 1:
+                let std_name = self.std_alias_of(self.cur_module, segments[0], true)
+                if std_name != "":
+                    return self.std_call(idx, std_name + "." + name, args, expected)
+        let rt = self.expr(recv, "")
+        return self.method_on_type(idx, recv, rt, name, args, expected)
+
+    pub fn method_on_type(mut self, idx: Int, recv: Int, rt: String, name: String, args: Vec<Int>, expected: String) -> String:
+        let base = chk_strip_ref(rt)
+        if base == "Unknown" or chk_bare_generic(base) or chk_has_unknown(base):
+            self.check_arg_exprs(args)
+            return "Unknown"
+        let head = chk_head(base)
+        let mut type_key = ""
+        if head.contains("::"):
+            type_key = head
+        elif ["String", "Int", "Float", "Bool", "Char", "Vec", "Map", "Option", "Result", "Json"].contains(head):
+            type_key = head
+        if type_key != "":
+            let key = type_key + "\n" + name
+            let m = self.methods.get(key).unwrap_or(-1)
+            if m >= 0:
+                let params = self.fn_params(m)
+                if params.len() >= 1 and self.name_of(params[0]) == "mut self":
+                    self.check_mutable_root(recv, idx)
+                let extra = chk_from_csv(self.method_extra.get(key).unwrap_or(""))
+                let impl_generics = chk_from_csv(self.method_impl_generics.get(key).unwrap_or(""))
+                return self.check_call_args(idx, m, args, true, extra, impl_generics, base)
+        let builtin = self.builtin_method(idx, recv, base, name, args)
+        if builtin != "":
+            return builtin
+        // Unknown method: an error only where the builtin table is
+        // complete; permissive elsewhere (named types may gain
+        // methods through trait impls this subset does not resolve,
+        // Json/Int/Float tables are intentionally partial here).
+        if ["String", "Vec", "Map", "Option", "Result", "Char"].contains(head):
+            self.check_arg_exprs(args)
+            return self.fail(idx, "E3122", chk_display(base) + " has no method '" + name + "'", "check the spelling, or define it in an impl block")
+        self.check_arg_exprs(args)
+        return "Unknown"
+
+    pub fn builtin_method(mut self, idx: Int, recv: Int, rt: String, name: String, args: Vec<Int>) -> String:
+        // "" = no such builtin method for this receiver type.
+        let head = chk_head(rt)
+        if rt == "String":
+            if name == "len" or name == "char_count" or name == "index_of":
+                if name == "index_of":
+                    self.builtin_args(idx, name, args, ["String"])
+                else:
+                    self.builtin_args(idx, name, args, [])
+                return "Int"
+            if name == "upper" or name == "lower" or name == "trim" or name == "to_string":
+                self.builtin_args(idx, name, args, [])
+                return "String"
+            if name == "contains" or name == "starts_with" or name == "ends_with":
+                self.builtin_args(idx, name, args, ["String"])
+                return "Bool"
+            if name == "replace":
+                self.builtin_args(idx, name, args, ["String", "String"])
+                return "String"
+            if name == "split":
+                self.builtin_args(idx, name, args, ["String"])
+                return "Vec<String>"
+            if name == "repeat":
+                self.builtin_args(idx, name, args, ["Int"])
+                return "String"
+            if name == "slice":
+                self.builtin_args(idx, name, args, ["Int", "Int"])
+                return "String"
+            if name == "chars":
+                self.builtin_args(idx, name, args, [])
+                return "Vec<Char>"
+            if name == "to_int":
+                self.builtin_args(idx, name, args, [])
+                return "Result<Int, String>"
+            if name == "to_float":
+                self.builtin_args(idx, name, args, [])
+                return "Result<Float, String>"
+            if name == "as_ptr":
+                self.builtin_args(idx, name, args, [])
+                return "*Byte"
+            return ""
+        if head == "[":
+            if name == "len":
+                self.builtin_args(idx, name, args, [])
+                return "Int"
+            if name == "is_empty":
+                self.builtin_args(idx, name, args, [])
+                return "Bool"
+            return ""
+        if head == "Vec":
+            let elem = self.elem_of(rt)
+            if name == "len":
+                self.builtin_args(idx, name, args, [])
+                return "Int"
+            if name == "is_empty":
+                self.builtin_args(idx, name, args, [])
+                return "Bool"
+            if name == "push":
+                self.check_mutable_root(recv, idx)
+                self.builtin_args(idx, name, args, [elem])
+                return "Unit"
+            if name == "pop" or name == "first" or name == "last":
+                if name == "pop":
+                    self.check_mutable_root(recv, idx)
+                self.builtin_args(idx, name, args, [])
+                return "Option<" + elem + ">"
+            if name == "get":
+                self.builtin_args(idx, name, args, ["Int"])
+                return "Option<" + elem + ">"
+            if name == "set" or name == "insert":
+                self.check_mutable_root(recv, idx)
+                self.builtin_args(idx, name, args, ["Int", elem])
+                return "Unit"
+            if name == "remove":
+                self.check_mutable_root(recv, idx)
+                self.builtin_args(idx, name, args, ["Int"])
+                return elem
+            if name == "contains":
+                self.builtin_args(idx, name, args, [elem])
+                return "Bool"
+            if name == "index_of":
+                self.builtin_args(idx, name, args, [elem])
+                return "Int"
+            if name == "reverse" or name == "sort":
+                self.check_mutable_root(recv, idx)
+                self.builtin_args(idx, name, args, [])
+                return rt
+            if name == "clear":
+                self.check_mutable_root(recv, idx)
+                self.builtin_args(idx, name, args, [])
+                return "Unit"
+            if name == "slice":
+                self.builtin_args(idx, name, args, ["Int", "Int"])
+                return rt
+            if name == "concat":
+                self.builtin_args(idx, name, args, [rt])
+                return rt
+            if name == "join":
+                self.builtin_args(idx, name, args, ["String"])
+                return "String"
+            if name == "sum":
+                self.builtin_args(idx, name, args, [])
+                return elem
+            if name == "min" or name == "max":
+                self.builtin_args(idx, name, args, [])
+                return "Option<" + elem + ">"
+            if name == "map":
+                if args.len() != 1:
+                    self.check_arg_exprs(args)
+                    return self.fail(idx, "E3201", "map takes 1 argument", "")
+                let ft = self.expr(self.kid(args[0], 0), "fn(" + elem + ") -> Unknown")
+                let parts = chk_fn_parts(ft)
+                let out = "Unknown" if parts.len() < 2 else parts[parts.len() - 1]
+                return "Vec<" + out + ">"
+            if name == "filter" or name == "find" or name == "any" or name == "all":
+                if args.len() != 1:
+                    self.check_arg_exprs(args)
+                    return self.fail(idx, "E3201", name + " takes 1 argument", "")
+                let ft = self.expr(self.kid(args[0], 0), "fn(" + elem + ") -> Bool")
+                if chk_head(ft) == "fn":
+                    let parts = chk_fn_parts(ft)
+                    if parts.len() >= 2:
+                        self.expect(idx, "Bool", parts[parts.len() - 1], "in " + name + " function")
+                if name == "filter":
+                    return rt
+                if name == "find":
+                    return "Option<" + elem + ">"
+                return "Bool"
+            if name == "fold":
+                if args.len() != 2:
+                    self.check_arg_exprs(args)
+                    return self.fail(idx, "E3201", "fold takes init and a function", "")
+                let init_t = self.expr(self.kid(args[0], 0), "")
+                self.expr(self.kid(args[1], 0), "fn(" + init_t + ", " + elem + ") -> " + init_t)
+                return init_t
+            if name == "enumerate":
+                self.builtin_args(idx, name, args, [])
+                return "Vec<(Int, " + elem + ")>"
+            return ""
+        if head == "Map":
+            let margs = chk_type_args(rt)
+            let kt = "Unknown" if margs.len() < 1 else margs[0]
+            let vt = "Unknown" if margs.len() < 2 else margs[1]
+            if name == "len":
+                self.builtin_args(idx, name, args, [])
+                return "Int"
+            if name == "is_empty":
+                self.builtin_args(idx, name, args, [])
+                return "Bool"
+            if name == "get":
+                self.builtin_args(idx, name, args, [kt])
+                return "Option<" + vt + ">"
+            if name == "get_or":
+                self.builtin_args(idx, name, args, [kt, vt])
+                return vt
+            if name == "has":
+                self.builtin_args(idx, name, args, [kt])
+                return "Bool"
+            if name == "set" or name == "insert":
+                self.check_mutable_root(recv, idx)
+                self.builtin_args(idx, name, args, [kt, vt])
+                return "Unit"
+            if name == "remove":
+                self.check_mutable_root(recv, idx)
+                self.builtin_args(idx, name, args, [kt])
+                return "Bool"
+            if name == "keys":
+                self.builtin_args(idx, name, args, [])
+                return "Vec<" + kt + ">"
+            if name == "values":
+                self.builtin_args(idx, name, args, [])
+                return "Vec<" + vt + ">"
+            if name == "clear":
+                self.check_mutable_root(recv, idx)
+                self.builtin_args(idx, name, args, [])
+                return "Unit"
+            return ""
+        if head == "Option":
+            let inner = self.elem_of(rt)
+            if name == "is_some" or name == "is_none":
+                self.builtin_args(idx, name, args, [])
+                return "Bool"
+            if name == "unwrap":
+                self.builtin_args(idx, name, args, [])
+                return inner
+            if name == "unwrap_or":
+                self.builtin_args(idx, name, args, [inner])
+                return inner
+            if name == "map":
+                if args.len() != 1:
+                    self.check_arg_exprs(args)
+                    return self.fail(idx, "E3201", "map takes 1 argument", "")
+                let ft = self.expr(self.kid(args[0], 0), "fn(" + inner + ") -> Unknown")
+                let parts = chk_fn_parts(ft)
+                let out = "Unknown" if parts.len() < 2 else parts[parts.len() - 1]
+                return "Option<" + out + ">"
+            return ""
+        if head == "Result":
+            let rargs = chk_type_args(rt)
+            let ok = "Unknown" if rargs.len() < 1 else rargs[0]
+            let mut err_ty = "Unknown" if rargs.len() < 2 else rargs[1]
+            if name == "is_ok" or name == "is_err":
+                self.builtin_args(idx, name, args, [])
+                return "Bool"
+            if name == "unwrap":
+                self.builtin_args(idx, name, args, [])
+                return ok
+            if name == "unwrap_or":
+                self.builtin_args(idx, name, args, [ok])
+                return ok
+            if name == "map":
+                if args.len() != 1:
+                    self.check_arg_exprs(args)
+                    return self.fail(idx, "E3201", "map takes 1 argument", "")
+                let ft = self.expr(self.kid(args[0], 0), "fn(" + ok + ") -> Unknown")
+                let parts = chk_fn_parts(ft)
+                let out = "Unknown" if parts.len() < 2 else parts[parts.len() - 1]
+                return "Result<" + out + ", " + err_ty + ">"
+            return ""
+        if rt == "Json":
+            if name == "kind" or name == "stringify":
+                self.builtin_args(idx, name, args, [])
+                return "String"
+            if name == "is_null" or name == "is_bool" or name == "is_int" or name == "is_float" or name == "is_string" or name == "is_array" or name == "is_object":
+                self.builtin_args(idx, name, args, [])
+                return "Bool"
+            if name == "as_int":
+                self.builtin_args(idx, name, args, [])
+                return "Option<Int>"
+            if name == "as_float":
+                self.builtin_args(idx, name, args, [])
+                return "Option<Float>"
+            if name == "as_bool":
+                self.builtin_args(idx, name, args, [])
+                return "Option<Bool>"
+            if name == "as_string":
+                self.builtin_args(idx, name, args, [])
+                return "Option<String>"
+            if name == "get":
+                self.builtin_args(idx, name, args, ["String"])
+                return "Option<Json>"
+            if name == "at":
+                self.builtin_args(idx, name, args, ["Int"])
+                return "Option<Json>"
+            if name == "len":
+                self.builtin_args(idx, name, args, [])
+                return "Int"
+            return ""
+        if name == "to_string" and (chk_is_numeric(rt) or rt == "Bool" or rt == "Char"):
+            self.builtin_args(idx, name, args, [])
+            return "String"
+        if name == "abs" and chk_is_numeric(rt):
+            self.builtin_args(idx, name, args, [])
+            return rt
+        if rt == "Int" and name == "to_float":
+            self.builtin_args(idx, name, args, [])
+            return "Float"
+        if rt == "Float" and name == "to_int":
+            self.builtin_args(idx, name, args, [])
+            return "Int"
+        if rt == "Float" and (name == "floor" or name == "ceil" or name == "round" or name == "sqrt"):
+            self.builtin_args(idx, name, args, [])
+            return "Float"
+        if rt == "Float" and (name == "is_nan" or name == "is_inf"):
+            self.builtin_args(idx, name, args, [])
+            return "Bool"
+        if rt == "Char" and name == "code":
+            self.builtin_args(idx, name, args, [])
+            return "Int"
+        return ""
+
+    // ---- statements and bodies ----
+
+    pub fn check_block(mut self, idx: Int) -> Bool:
+        // Returns true if the block definitely returns/breaks/continues.
+        self.push_scope()
+        let mut diverges = false
+        for stmt in self.kids(idx):
+            if self.stmt(stmt):
+                diverges = true
+        self.pop_scope()
+        return diverges
+
+    pub fn stmt(mut self, idx: Int) -> Bool:
+        let k = self.kind(idx)
+        if k == "block":
+            return self.check_block(idx)
+        if k == "let":
+            let ann = self.kid(idx, 1)
+            let mut ann_ty = ""
+            if ann >= 0 and self.kind(ann) != "none":
+                ann_ty = self.type_of_node(ann, self.cur_module, self.generics)
+            let vt = self.expr(self.kid(idx, 2), ann_ty)
+            if ann_ty != "":
+                self.expect(idx, ann_ty, vt, "in let binding")
+            let final_ty = ann_ty if ann_ty != "" else vt
+            self.bind_pattern(self.kid(idx, 0), final_ty, self.text_of(idx) == "mut", true)
+            return false
+        if k == "letelse":
+            let vt = self.expr(self.kid(idx, 1), "")
+            self.push_scope()
+            let else_diverges = self.check_block(self.kid(idx, 2))
+            self.pop_scope()
+            if not else_diverges:
+                self.fail(idx, "E3013", "let-else block must return, break, or continue", "the else block runs when the pattern does not match, so it must leave this path")
+            self.bind_pattern(self.kid(idx, 0), vt, false, true)
+            return false
+        if k == "assign":
+            let target = self.kid(idx, 0)
+            let tt = self.assign_target_type(idx, target)
+            let vt = self.expr(self.kid(idx, 1), tt)
+            let op = self.text_of(idx)
+            if op != "":
+                let result = self.binary_type(idx, op, tt, vt)
+                self.expect(idx, tt, result, "in compound assignment")
+            else:
+                self.expect(idx, tt, vt, "in assignment")
+            return false
+        if k == "if":
+            let ct = self.expr(self.kid(idx, 0), "Bool")
+            self.expect(self.kid(idx, 0), "Bool", ct, "in if condition")
+            let mut all = self.check_block(self.kid(idx, 1))
+            let ks = self.kids(idx)
+            let mut has_else = false
+            let mut i = 2
+            while i < ks.len():
+                if self.kind(ks[i]) == "elif":
+                    let ect = self.expr(self.kid(ks[i], 0), "Bool")
+                    self.expect(self.kid(ks[i], 0), "Bool", ect, "in elif condition")
+                    let branch = self.check_block(self.kid(ks[i], 1))
+                    all = all and branch
+                elif self.kind(ks[i]) == "block":
+                    has_else = true
+                    let branch = self.check_block(ks[i])
+                    all = all and branch
+                i += 1
+            if has_else:
+                return all
+            return false
+        if k == "iflet":
+            let vt = self.expr(self.kid(idx, 1), "")
+            self.push_scope()
+            self.bind_pattern(self.kid(idx, 0), vt, false, true)
+            let then_diverges = self.check_block(self.kid(idx, 2))
+            self.pop_scope()
+            let else_block = self.kid(idx, 3)
+            if else_block >= 0 and self.kind(else_block) == "block":
+                let else_diverges = self.check_block(else_block)
+                return then_diverges and else_diverges
+            return false
+        if k == "while":
+            let ct = self.expr(self.kid(idx, 0), "Bool")
+            self.expect(self.kid(idx, 0), "Bool", ct, "in while condition")
+            self.loop_labels.push(self.name_of(idx))
+            self.check_block(self.kid(idx, 1))
+            self.loop_labels.pop()
+            return false
+        if k == "whilelet":
+            let vt = self.expr(self.kid(idx, 1), "")
+            self.loop_labels.push(self.name_of(idx))
+            self.push_scope()
+            self.bind_pattern(self.kid(idx, 0), vt, false, true)
+            self.check_block(self.kid(idx, 2))
+            self.pop_scope()
+            self.loop_labels.pop()
+            return false
+        if k == "for":
+            let iter = self.kid(idx, 1)
+            let it = self.expr(iter, "")
+            let elem = self.iter_elem_type(iter, it)
+            self.loop_labels.push(self.name_of(idx))
+            self.push_scope()
+            self.bind_pattern(self.kid(idx, 0), elem, false, true)
+            self.check_block(self.kid(idx, 2))
+            self.pop_scope()
+            self.loop_labels.pop()
+            return false
+        if k == "loop":
+            self.loop_labels.push(self.name_of(idx))
+            self.check_block(self.kid(idx, 0))
+            self.loop_labels.pop()
+            return false
+        if k == "match":
+            let st = self.expr(self.kid(idx, 0), "")
+            let ks = self.kids(idx)
+            let mut arms: Vec<Int> = []
+            let mut i = 1
+            while i < ks.len():
+                arms.push(ks[i])
+                i += 1
+            self.check_exhaustive(idx, st, arms)
+            let mut all = arms.len() > 0
+            for arm in arms:
+                self.push_scope()
+                self.bind_pattern(self.kid(arm, 0), st, false, true)
+                let guard = self.kid(arm, 1)
+                if guard >= 0 and self.kind(guard) != "none":
+                    let gt = self.expr(guard, "Bool")
+                    self.expect(guard, "Bool", gt, "in match guard")
+                let diverges = self.check_block(self.kid(arm, 2))
+                self.pop_scope()
+                all = all and diverges
+            return all
+        if k == "return":
+            let value = self.kid(idx, 0)
+            if value >= 0 and self.kind(value) != "none":
+                if self.cur_ret == "Unit":
+                    self.expr(value, "")
+                    self.fail(idx, "E3014", "fn " + self.cur_fn + " returns nothing, but this return has a value", "remove the value, or add -> Type to the function")
+                else:
+                    let vt = self.expr(value, self.cur_ret)
+                    self.expect(value, self.cur_ret, vt, "in return")
+            else:
+                if self.cur_ret != "Unit":
+                    self.fail(idx, "E3014", "fn " + self.cur_fn + " must return " + chk_display(self.cur_ret), "")
+            return true
+        if k == "break" or k == "continue":
+            if self.loop_labels.len() == 0:
+                self.fail(idx, "E3015", "break/continue outside a loop", "")
+            elif self.name_of(idx) != "" and not self.loop_labels.contains(self.name_of(idx)):
+                self.fail(idx, "E3015", "no loop labeled '" + self.name_of(idx) + "' here", "write the loop as: loop " + self.name_of(idx) + ":")
+            return true
+        if k == "unsafe":
+            self.unsafe_depth += 1
+            let diverges = self.check_block(self.kid(idx, 0))
+            self.unsafe_depth -= 1
+            return diverges
+        if k == "comptime":
+            // Statement form: lets bind in the current scope.
+            let mut diverges = false
+            for stmt in self.kids(self.kid(idx, 0)):
+                if self.stmt(stmt):
+                    diverges = true
+            return diverges
+        if k == "exprstmt":
+            let inner = self.kid(idx, 0)
+            self.expr(inner, "")
+            if self.kind(inner) == "call":
+                let callee = self.kid(inner, 0)
+                if self.kind(callee) == "ident" and (self.name_of(callee) == "panic" or self.name_of(callee) == "exit"):
+                    return true
+            return false
+        // Unknown statement kind: check child statements/expressions
+        // permissively.
+        for sub in self.kids(idx):
+            let sk = self.kind(sub)
+            if sk == "block":
+                self.check_block(sub)
+            elif sk != "type" and sk != "params" and sk != "generics" and not sk.starts_with("pat_"):
+                self.expr(sub, "")
+        return false
+
+    pub fn iter_elem_type(mut self, idx: Int, it: String) -> String:
+        let base = chk_strip_ref(it)
+        let head = chk_head(base)
+        if head == "Vec" or head == "[":
+            return self.elem_of(base)
+        if head == "Map":
+            let args = chk_type_args(base)
+            if args.len() >= 1:
+                return args[0]
+            return "Unknown"
+        if base == "String":
+            return "Char"
+        if base == "Range":
+            return "Int"
+        if base == "Unknown" or chk_bare_generic(base) or chk_has_unknown(base):
+            return "Unknown"
+        self.fail(idx, "E3017", "cannot loop over " + chk_display(base), "for works over Vec, Map keys, String chars, arrays, and ranges like 0..10")
+        return "Unknown"
+
+    pub fn assign_target_type(mut self, stmt_idx: Int, target: Int) -> String:
+        let k = self.kind(target)
+        if k == "ident":
+            let name = self.name_of(target)
+            let i = self.lookup_idx(name)
+            if i < 0:
+                return self.fail(target, "E3018", "unknown variable '" + name + "'", "declare it first with let or let mut")
+            if not self.sc_mut[i]:
+                self.fail(target, "E3019", "'" + name + "' is immutable and cannot be assigned", "declare it as let mut " + name + " = ... if it must change")
+            return self.sc_types[i]
+        if k == "field":
+            self.check_mutable_root(self.kid(target, 0), stmt_idx)
+            let rt = self.expr(self.kid(target, 0), "")
+            return self.field_type(target, rt, self.name_of(target))
+        if k == "index":
+            self.check_mutable_root(self.kid(target, 0), stmt_idx)
+            let rt = chk_strip_ref(self.expr(self.kid(target, 0), ""))
+            let index = self.kid(target, 1)
+            let head = chk_head(rt)
+            if head == "Vec" or head == "[":
+                let it = self.expr(index, "Int")
+                self.expect(index, "Int", it, "in index")
+                return self.elem_of(rt)
+            if head == "Map":
+                let args = chk_type_args(rt)
+                let kt = "Unknown" if args.len() < 1 else args[0]
+                let vt = "Unknown" if args.len() < 2 else args[1]
+                let it = self.expr(index, kt)
+                self.expect(index, kt, it, "in map key")
+                return vt
+            if rt.starts_with("*"):
+                let it = self.expr(index, "Int")
+                self.expect(index, "Int", it, "in pointer index")
+                return chk_strip_ptr(rt)
+            if rt == "Unknown" or chk_bare_generic(rt) or chk_has_unknown(rt):
+                self.expr(index, "")
+                return "Unknown"
+            self.expr(index, "")
+            return self.fail(target, "E3020", "cannot assign into " + chk_display(rt), "")
+        if k == "deref":
+            let t = chk_strip_ref(self.expr(self.kid(target, 0), ""))
+            if t.starts_with("*"):
+                return chk_strip_ptr(t)
+            if t == "Unknown" or chk_bare_generic(t) or chk_has_unknown(t):
+                return "Unknown"
+            return self.fail(target, "E3020", "cannot dereference " + chk_display(t), "")
+        return self.fail(target, "E3020", "this cannot be assigned to", "")
+
+    pub fn check_fn_body(mut self, idx: Int, self_type: String, extra: Vec<String>):
+        let from_module = self.fn_module(idx)
+        let generics = self.fn_generics_all(idx, extra)
+        self.cur_module = from_module
+        self.cur_fn = self.name_of(idx)
+        self.generics = generics
+        let ret = self.fn_ret(idx, from_module, generics)
+        self.cur_ret = ret
+        self.sc_names = []
+        self.sc_types = []
+        self.sc_mut = []
+        self.sc_marks = []
+        self.loop_labels = []
+        self.unsafe_depth = 1 if self.text_of(idx) == "unsafe" else 0
+        self.push_scope()
+        for p in self.fn_params(idx):
+            let pname = self.name_of(p)
+            if pname == "self" or pname == "mut self":
+                if self_type == "":
+                    self.fail(p, "E3009", "self is only allowed in impl methods", "")
+                    self.declare(p, "self", "Unknown", pname == "mut self")
+                else:
+                    self.declare(p, "self", self.self_type_string(self_type), pname == "mut self")
+            else:
+                let ty = self.param_type(p, from_module, generics)
+                let d = self.kid(p, 1)
+                if d >= 0 and self.kind(d) != "none":
+                    let dt = self.expr(d, ty)
+                    self.expect(d, ty, dt, "in default argument")
+                self.declare(p, self.param_base_name(p), ty, pname.starts_with("mut "))
+        let body = self.kid(idx, 3)
+        if body >= 0 and self.kind(body) == "block":
+            let returns = self.check_block(body)
+            if ret != "Unit" and not returns:
+                self.fail(idx, "E3011", "fn " + self.cur_fn + " must return " + chk_display(ret) + " on every path", "add a return at the end, or check a missing match/if branch")
+        self.pop_scope()
+        self.generics = []
+
+    pub fn check_bodies(mut self):
+        for f in self.fn_list:
+            self.check_fn_body(f, "", [])
+            if self.failed():
+                return
+        let mut i = 0
+        while i < self.bodies.len():
+            self.check_fn_body(self.bodies[i], self.body_self[i], chk_from_csv(self.body_extra[i]))
+            if self.failed():
+                return
+            i += 1
+
+pub fn check(arena: ast.Arena, root: Int) -> diag.Diag:
+    let mut c = Chk(arena=arena, err=diag.ok_diag(), fns={}, fn_list=[], types={}, type_list=[], traits={}, trait_list=[], methods={}, method_extra={}, method_impl_generics={}, consts={}, const_list=[], const_types={}, const_busy=[], macros={}, externs={}, extern_list=[], impl_list=[], fn_module_override={}, known_modules=[], imp_from=[], imp_qual=[], imp_target=[], std_from=[], std_alias=[], std_mod=[], trait_impls=[], bodies=[], body_self=[], body_extra=[], sc_names=[], sc_types=[], sc_mut=[], sc_marks=[], cur_module="", cur_ret="Unit", cur_fn="", generics=[], loop_labels=[], unsafe_depth=0, res_status="", res_mods="", res_canon="", infer_names=[], infer_vals=[], infer_stack_names=[], infer_stack_vals=[], covered_list=[])
+    c.collect(root)
+    if diag.is_ok(c.err):
+        c.check_bodies()
+    return c.err

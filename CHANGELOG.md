@@ -4,6 +4,23 @@ All notable changes to Bone are documented here.
 
 ## Unreleased
 
+Self-hosting Stage 1 (frontend in Bone):
+
+- `selfhost/`: lexer, parser, arena AST, diagnostics, module loader, and
+  a core type checker written in Bone (~6,600 lines), compiled by Stage 0
+  to a native `bone-frontend` binary (`tokens` / `ast` / `check [--json]`).
+  Parity harness `selfhost/parity.py` diffs Stage 0 vs Stage 1 tokens,
+  AST, and check results across examples, selfhost sources (dogfood), and
+  a valid/invalid corpus: 141/141 comparisons pass. Codegen remains
+  Rust + Cranelift; Bone does not yet compile itself. See
+  `selfhost/README.md` for checker coverage and honest limits.
+- New Stage 0 parity commands: `bone dump-tokens`, `bone dump-ast`
+  (not a stable public API).
+- Stage 0 bugs found and fixed while writing Stage 1, each with a
+  regression test: nested generics `Vec<Vec<Int>>` did not parse;
+  `Vec<Char>.join` typechecked but crashed at runtime (now a compile
+  error); `bone fmt` rewrote the char literal `','` to `', '`.
+
 Review fixes from the external repository review:
 
 - README honesty pass: early-alpha status note up top, inline caveats where

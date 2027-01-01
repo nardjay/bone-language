@@ -6,6 +6,7 @@ mod codegen_call;
 mod codegen_expr;
 mod codegen_fn;
 mod diag;
+mod dump;
 mod fmt;
 mod lexer;
 mod loader;
@@ -33,7 +34,7 @@ fn main() -> ExitCode {
 
 fn usage() -> String {
     format!(
-        "{}\nBone — a serious general-purpose programming language, direct to machine code.\n\nUSAGE:\n  bone new <name>                 create a new project\n  bone run <file.bone> [-- args]  compile to native code and run\n  bone build <file.bone> [--target windows|linux|arm64] [-o out] [--release]\n  bone check <file.bone> [--json] type-check only\n  bone fmt <file.bone> [--check]  format (official style)\n  bone test [file.bone]           run #[test] functions\n  bone audit <file.bone>          list unsafe/asm/extern sites\n  bone --version\n",
+        "{}\nBone — a serious general-purpose programming language, direct to machine code.\n\nUSAGE:\n  bone new <name>                 create a new project\n  bone run <file.bone> [-- args]  compile to native code and run\n  bone build <file.bone> [--target windows|linux|arm64] [-o out] [--release]\n  bone check <file.bone> [--json] type-check only\n  bone fmt <file.bone> [--check]  format (official style)\n  bone test [file.bone]           run #[test] functions\n  bone audit <file.bone>          list unsafe/asm/extern sites\n  bone dump-tokens <file.bone>    print lexer tokens (self-host parity)\n  bone dump-ast <file.bone>       print AST S-expression (self-host parity)\n  bone --version\n",
         VERSION
     )
 }
@@ -55,6 +56,8 @@ fn run(args: &[String]) -> Result<i32, Diagnostic> {
         "fmt" => cmd_fmt(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "audit" => cmd_audit(&args[1..]),
+        "dump-tokens" => cmd_dump_tokens(&args[1..]),
+        "dump-ast" => cmd_dump_ast(&args[1..]),
         other => Err(Diagnostic::new(diag::Span::dummy(), "E6001", format!("unknown command '{}'", other))
             .hint("run `bone --help`")),
     }
@@ -390,5 +393,21 @@ fn cmd_audit(args: &[String]) -> Result<i32, Diagnostic> {
             println!("  {}:{}: {}", span.file, span.line, what);
         }
     }
+    Ok(0)
+}
+
+fn cmd_dump_tokens(args: &[String]) -> Result<i32, Diagnostic> {
+    let file = args.first().ok_or_else(|| err("usage: bone dump-tokens <file.bone>"))?;
+    let src = std::fs::read_to_string(file)
+        .map_err(|e| err(format!("cannot read {}: {}", file, e)))?;
+    let tokens = lexer::lex(&src, file)?;
+    print!("{}", dump::dump_tokens(&tokens));
+    Ok(0)
+}
+
+fn cmd_dump_ast(args: &[String]) -> Result<i32, Diagnostic> {
+    let file = args.first().ok_or_else(|| err("usage: bone dump-ast <file.bone>"))?;
+    let loaded = loader::load(Path::new(file))?;
+    print!("{}", dump::dump_ast(&loaded.program));
     Ok(0)
 }

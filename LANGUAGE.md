@@ -300,6 +300,8 @@ Run with `bone test file.bone`.
 - Windows and ARM64 executables are format/disassembly-verified in this
   build environment; they were not executed here (no Wine/qemu). Linux
   x86_64 executables are built and run in tests.
-- Self-hosting is roadmap: Stage 0 compiler is Rust; Stage 1 rewrites it in
-  Bone, Stage 2 self-compiles with fixed-point check, Stage 3 retires Rust
-  to a frozen seed.
+- Self-hosting: Stage 0 compiler is Rust; Stage 1 frontend (lexer,
+  parser, checker) is written in Bone under `selfhost/` and
+  parity-verified against Stage 0, but codegen is still Rust +
+  Cranelift. Stage 2 self-compiles with fixed-point check, Stage 3
+  retires Rust to a frozen seed.

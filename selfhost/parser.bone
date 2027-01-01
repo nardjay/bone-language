@@ -1,0 +1,1954 @@
+// Parser for the Bone-written frontend (self-host Stage 1).
+//
+// Mirrors src/parser.rs grammar exactly, building the arena AST from
+// ast.bone (node kinds and kid layouts there are the contract; the
+// dump shape matches the Rust compiler's dump-ast parity mode).
+//
+// Error model: the first error wins. It is stored in Parser.diag;
+// node-returning methods then return -1, Bool methods return false,
+// name-returning methods return "". Callers check diag (self.ok())
+// or the -1 / "" result and bail out immediately, so bad input
+// produces one diagnostic, never a panic. Token access is clamped
+// to the final EOF token the lexer always emits.
+
+import ast
+import diag
+import lexer
+
+// First character is an ASCII capital (Rust uses Unicode uppercase;
+// Bone idents in practice are ASCII, and Char has no case test).
+fn par_is_upper_first(name: String) -> Bool:
+    if name.len() == 0:
+        return false
+    let code = name[0].code()
+    return code >= 65 and code <= 90
+
+// Builtin type names plus any capitalized name. Used to tell a named
+// enum payload (amount: Int) from a positional type (Int).
+fn par_is_type_name(name: String) -> Bool:
+    let builtins = ["Int", "Float", "Bool", "String", "Char", "Byte", "Vec", "Map", "Option", "Result", "Json", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "F32", "F64"]
+    if builtins.contains(name):
+        return true
+    return par_is_upper_first(name)
+
+// Negate a decimal integer string ("5" -> "-5", "-5" -> "5",
+// "0" -> "0"), mirroring Rust's i64 negation for pattern/array
+// literals, which the arena stores as text.
+fn par_negate_text(text: String) -> String:
+    if text == "0" or text == "-0":
+        return "0"
+    if text.starts_with("-"):
+        return text.slice(1, text.len())
+    return "-" + text
+
+fn par_join_comma(items: Vec<String>) -> String:
+    let mut out = ""
+    let mut first = true
+    for item in items:
+        if not first:
+            out += ","
+        out += item
+        first = false
+    return out
+
+struct Parser:
+    toks: Vec<ast.Token>
+    pos: Int
+    file: String
+    arena: ast.Arena
+    diag: diag.Diag
+
+impl Parser:
+    fn ok(self) -> Bool:
+        return diag.is_ok(self.diag)
+
+    // ---- token access (clamped; EOF token is always last) ----
+    fn tok_at(self, idx: Int) -> ast.Token:
+        if self.toks.len() == 0:
+            return ast.Token(kind="eof", text="", line=1, col=1, parts=[])
+        let mut i = idx
+        if i < 0:
+            i = 0
+        if i >= self.toks.len():
+            i = self.toks.len() - 1
+        return self.toks[i]
+
+    fn cur_tok(self) -> ast.Token:
+        return self.tok_at(self.pos)
+
+    fn peek_tok(self) -> ast.Token:
+        return self.tok_at(self.pos + 1)
+
+    fn cur_kind(self) -> String:
+        return self.cur_tok().kind
+
+    fn cur_text(self) -> String:
+        return self.cur_tok().text
+
+    fn cur_line(self) -> Int:
+        return self.cur_tok().line
+
+    fn cur_col(self) -> Int:
+        return self.cur_tok().col
+
+    fn prev_kind(self) -> String:
+        if self.pos <= 0:
+            return ""
+        return self.tok_at(self.pos - 1).kind
+
+    fn bump(mut self) -> ast.Token:
+        let tok = self.cur_tok()
+        if self.pos < self.toks.len() - 1:
+            self.pos += 1
+        return tok
+
+    fn at_sym(self, sym: String) -> Bool:
+        return self.cur_kind() == "sym" and self.cur_text() == sym
+
+    fn eat_sym(mut self, sym: String) -> Bool:
+        if self.at_sym(sym):
+            self.bump()
+            return true
+        return false
+
+    fn at_kw(self, kw: String) -> Bool:
+        return self.cur_kind() == "ident" and self.cur_text() == kw
+
+    fn eat_kw(mut self, kw: String) -> Bool:
+        if self.at_kw(kw):
+            self.bump()
+            return true
+        return false
+
+    fn at_kind(self, kind: String) -> Bool:
+        return self.cur_kind() == kind
+
+    fn describe(self) -> String:
+        let kind = self.cur_kind()
+        if kind == "str":
+            return "a string"
+        if kind == "newline":
+            return "end of line"
+        if kind == "indent":
+            return "an indented block"
+        if kind == "dedent":
+            return "end of block"
+        if kind == "eof":
+            return "end of file"
+        return "'" + self.cur_text() + "'"
+
+    // ---- diagnostics (first error wins) ----
+    fn fail(mut self, line: Int, col: Int, code: String, message: String, hint: String) -> Int:
+        if self.ok():
+            self.diag = diag.make(self.file, line, col, code, message, hint)
+        return -1
+
+    fn fail_here(mut self, message: String) -> Int:
+        return self.fail(self.cur_line(), self.cur_col(), "E2001", message, "")
+
+    fn fail_here_hint(mut self, message: String, hint: String) -> Int:
+        return self.fail(self.cur_line(), self.cur_col(), "E2001", message, hint)
+
+    fn expect_sym(mut self, sym: String) -> Bool:
+        if self.eat_sym(sym):
+            return true
+        self.fail_here("expected '" + sym + "', found " + self.describe())
+        return false
+
+    // Closing '>' of a generic list: the lexer emits '>>' as one shift
+    // token, so Vec<Vec<Int>> arrives as a single '>>'. Split it,
+    // consuming one '>' and leaving the other (mirrors Rust eat_gt).
+    fn expect_gt(mut self) -> Bool:
+        if self.eat_sym(">"):
+            return true
+        if self.at_sym(">>"):
+            self.toks[self.pos].text = ">"
+            return true
+        self.fail_here("expected '>', found " + self.describe())
+        return false
+
+    // A name that may not be a keyword (self/Self excepted, as in Rust).
+    fn ident(mut self) -> String:
+        if self.cur_kind() != "ident":
+            self.fail_here("expected a name, found " + self.describe())
+            return ""
+        let name = self.cur_text()
+        if lexer.is_keyword(name) and name != "self" and name != "Self":
+            self.fail(self.cur_line(), self.cur_col(), "E2002", "'" + name + "' is a keyword and cannot be a name", "pick a different name")
+            return ""
+        self.bump()
+        return name
+
+    // Any identifier token, keywords included (qualified names,
+    // field/method names, attribute names, pattern path segments).
+    fn any_ident(mut self) -> String:
+        if self.cur_kind() != "ident":
+            self.fail_here("expected a name, found " + self.describe())
+            return ""
+        let name = self.cur_text()
+        self.bump()
+        return name
+
+    fn skip_newlines(mut self):
+        while self.at_kind("newline"):
+            self.bump()
+
+    fn expect_newline(mut self) -> Bool:
+        if self.prev_kind() == "dedent":
+            return true
+        if self.at_kind("newline"):
+            self.bump()
+            return true
+        if self.at_kind("dedent") or self.at_kind("eof"):
+            return true
+        self.fail_here_hint("expected end of line, found " + self.describe(), "one statement per line in Bone")
+        return false
+
+    fn expect_indent(mut self) -> Bool:
+        if self.at_kind("indent"):
+            self.bump()
+            return true
+        self.fail_here_hint("expected an indented block (4 spaces) after ':'", "indent the lines that belong to this block by 4 spaces")
+        return false
+
+    fn eat_dedent(mut self):
+        if self.at_kind("dedent"):
+            self.bump()
+
+    fn peek_is_fn(self) -> Bool:
+        let tok = self.peek_tok()
+        return tok.kind == "ident" and tok.text == "fn"
+
+    // ---- arena helpers (all guarded against -1) ----
+    fn mk(mut self, kind: String, name: String, text: String, line: Int, col: Int) -> Int:
+        return self.arena.add(kind, name, text, self.file, line, col)
+
+    fn none_at(mut self, line: Int, col: Int) -> Int:
+        return self.arena.none_node(self.file, line, col)
+
+    fn add_kid(mut self, parent: Int, child: Int):
+        if parent >= 0 and child >= 0:
+            self.arena.add_kid(parent, child)
+
+    fn set_kids(mut self, parent: Int, kids: Vec<Int>):
+        if parent < 0:
+            return
+        for kid in kids:
+            if kid < 0:
+                return
+        self.arena.set_kids(parent, kids)
+
+    fn set_names(mut self, node: Int, names: Vec<String>):
+        if node >= 0:
+            self.arena.nodes[node].names = names
+
+    fn set_pub(mut self, node: Int, is_pub: Bool):
+        if node >= 0:
+            self.arena.nodes[node].is_pub = is_pub
+
+    // Literal text of a string token: interpolation parts are
+    // dropped, exactly as Rust does for attribute args, extern
+    // library names, and asm! strings.
+    fn str_literal_text(self, tok: ast.Token) -> String:
+        let mut out = ""
+        for part in tok.parts:
+            if not part.is_expr:
+                out += part.text
+        return out
+
+    // #[name] / #[name(arg, ...)] lines before a declaration.
+    // Returns names entries "attr:name" or "attr:name=arg" (several
+    // args are comma-joined into the one entry for that attribute).
+    fn attributes(mut self) -> Vec<String>:
+        let mut attrs: Vec<String> = []
+        while self.at_sym("#"):
+            self.bump()
+            if not self.expect_sym("["):
+                return attrs
+            let name = self.any_ident()
+            if not self.ok():
+                return attrs
+            let mut args: Vec<String> = []
+            if self.eat_sym("("):
+                while true:
+                    let kind = self.cur_kind()
+                    if kind == "str":
+                        let tok = self.bump()
+                        args.push(self.str_literal_text(tok))
+                    elif kind == "ident" or kind == "int":
+                        args.push(self.cur_text())
+                        self.bump()
+                    else:
+                        break
+                    if not self.eat_sym(","):
+                        break
+                if not self.expect_sym(")"):
+                    return attrs
+            if not self.expect_sym("]"):
+                return attrs
+            if not self.expect_newline():
+                return attrs
+            let mut entry = "attr:" + name
+            if args.len() > 0:
+                entry += "=" + par_join_comma(args)
+            attrs.push(entry)
+        return attrs
+
+    // <T, U: Bound + a.Other> as a generics node of generic nodes
+    // (name, names = trait bounds). Rust keeps bounds only on fn
+    // generics; struct/enum/trait/impl bounds are parsed and dropped,
+    // so keep_bounds is false there to keep dump parity. With build
+    // false the list is parsed and discarded (impl type arguments,
+    // which Rust also discards) and 0 is returned on success.
+    fn generics(mut self, keep_bounds: Bool, build: Bool) -> Int:
+        let line = self.cur_line()
+        let col = self.cur_col()
+        let mut node = -1
+        if build:
+            node = self.mk("generics", "", "", line, col)
+        if self.eat_sym("<"):
+            while true:
+                let gline = self.cur_line()
+                let gcol = self.cur_col()
+                let name = self.ident()
+                if not self.ok():
+                    return -1
+                let mut bounds: Vec<String> = []
+                if self.eat_sym(":"):
+                    while true:
+                        let mut bound = self.any_ident()
+                        if not self.ok():
+                            return -1
+                        while self.eat_sym("."):
+                            let seg = self.any_ident()
+                            if not self.ok():
+                                return -1
+                            bound += "." + seg
+                        bounds.push(bound)
+                        if not self.eat_sym("+"):
+                            break
+                if build:
+                    let generic = self.mk("generic", name, "", gline, gcol)
+                    if keep_bounds:
+                        self.set_names(generic, bounds)
+                    self.add_kid(node, generic)
+                if not self.eat_sym(","):
+                    break
+            if not self.expect_gt():
+                return -1
+        if build:
+            return node
+        return 0
+
+    // A possibly module-qualified name: Point, a.Point,
+    // game.player.Player. Stored dotted, as in Rust.
+    fn dotted_name(mut self) -> String:
+        let mut name = self.any_ident()
+        if not self.ok():
+            return ""
+        while self.eat_sym("."):
+            let seg = self.any_ident()
+            if not self.ok():
+                return ""
+            name += "." + seg
+        return name
+
+    fn program(mut self) -> Int:
+        let root = self.mk("program", "", "", 1, 1)
+        while true:
+            self.skip_newlines()
+            if self.at_kind("eof"):
+                break
+            let before = self.pos
+            let decl = self.decl()
+            if decl < 0:
+                return -1
+            if self.pos == before:
+                // decl always consumes or errors; this only guards
+                // against an endless loop if that ever breaks.
+                return self.fail_here("expected a declaration (fn, struct, enum, trait, impl, const, import, extern, macro), found " + self.describe())
+            self.add_kid(root, decl)
+        return root
+
+    fn decl(mut self) -> Int:
+        let attrs = self.attributes()
+        if not self.ok():
+            return -1
+        let line = self.cur_line()
+        let col = self.cur_col()
+        let is_pub = self.eat_kw("pub")
+        if self.at_kw("import"):
+            self.bump()
+            let mut path = self.any_ident()
+            if not self.ok():
+                return -1
+            while self.eat_sym("."):
+                let seg = self.any_ident()
+                if not self.ok():
+                    return -1
+                path += "." + seg
+            let mut alias = ""
+            if self.eat_kw("as"):
+                alias = self.ident()
+                if not self.ok():
+                    return -1
+            if not self.expect_newline():
+                return -1
+            let node = self.mk("import", path, alias, line, col)
+            self.set_pub(node, is_pub)
+            self.set_names(node, attrs)
+            return node
+        if self.at_kw("fn") or (self.at_kw("unsafe") and self.peek_is_fn()):
+            return self.fn_decl(attrs, is_pub, true)
+        if self.at_kw("struct"):
+            self.bump()
+            let name = self.ident()
+            if not self.ok():
+                return -1
+            let gens = self.generics(false, true)
+            if gens < 0:
+                return -1
+            if not self.expect_sym(":"):
+                return -1
+            let fields = self.field_block()
+            if not self.ok():
+                return -1
+            let node = self.mk("struct", name, "", line, col)
+            let mut kids = [gens]
+            for field in fields:
+                kids.push(field)
+            self.set_kids(node, kids)
+            self.set_pub(node, is_pub)
+            self.set_names(node, attrs)
+            return node
+        if self.at_kw("enum"):
+            self.bump()
+            let name = self.ident()
+            if not self.ok():
+                return -1
+            let gens = self.generics(false, true)
+            if gens < 0:
+                return -1
+            if not self.expect_sym(":"):
+                return -1
+            let variants = self.variant_block()
+            if not self.ok():
+                return -1
+            let node = self.mk("enum", name, "", line, col)
+            let mut kids = [gens]
+            for variant in variants:
+                kids.push(variant)
+            self.set_kids(node, kids)
+            self.set_pub(node, is_pub)
+            self.set_names(node, attrs)
+            return node
+        if self.at_kw("trait"):
+            self.bump()
+            let name = self.ident()
+            if not self.ok():
+                return -1
+            let gens = self.generics(false, true)
+            if gens < 0:
+                return -1
+            if not self.expect_sym(":"):
+                return -1
+            if not self.expect_newline():
+                return -1
+            if not self.expect_indent():
+                return -1
+            let mut kids = [gens]
+            while not self.at_kind("dedent") and not self.at_kind("eof"):
+                self.skip_newlines()
+                if self.at_kind("dedent") or self.at_kind("eof"):
+                    break
+                let mattrs = self.attributes()
+                if not self.ok():
+                    return -1
+                let method = self.fn_decl(mattrs, false, false)
+                if method < 0:
+                    return -1
+                kids.push(method)
+            self.eat_dedent()
+            let node = self.mk("trait", name, "", line, col)
+            self.set_kids(node, kids)
+            self.set_pub(node, is_pub)
+            self.set_names(node, attrs)
+            return node
+        if self.at_kw("impl"):
+            self.bump()
+            let gens = self.generics(false, true)
+            if gens < 0:
+                return -1
+            // impl headers accept qualified names: impl a.Show for b.Point:
+            let first = self.dotted_name()
+            if not self.ok():
+                return -1
+            // optional generic args on the type: impl<T> Box<T>:
+            // parsed and discarded, as in Rust.
+            if self.at_sym("<"):
+                self.generics(false, false)
+                if not self.ok():
+                    return -1
+            let mut trait_name = ""
+            let mut type_name = first
+            if self.eat_kw("for"):
+                trait_name = first
+                type_name = self.dotted_name()
+                if not self.ok():
+                    return -1
+                if self.at_sym("<"):
+                    self.generics(false, false)
+                    if not self.ok():
+                        return -1
+            if not self.expect_sym(":"):
+                return -1
+            if not self.expect_newline():
+                return -1
+            if not self.expect_indent():
+                return -1
+            let mut kids = [gens]
+            while not self.at_kind("dedent") and not self.at_kind("eof"):
+                self.skip_newlines()
+                if self.at_kind("dedent") or self.at_kind("eof"):
+                    break
+                let mattrs = self.attributes()
+                if not self.ok():
+                    return -1
+                let mpub = self.eat_kw("pub")
+                let method = self.fn_decl(mattrs, mpub, true)
+                if method < 0:
+                    return -1
+                kids.push(method)
+            self.eat_dedent()
+            let node = self.mk("impl", type_name, trait_name, line, col)
+            self.set_kids(node, kids)
+            self.set_pub(node, is_pub)
+            self.set_names(node, attrs)
+            return node
+        if self.at_kw("const"):
+            self.bump()
+            let name = self.ident()
+            if not self.ok():
+                return -1
+            let mut ty = self.none_at(line, col)
+            if self.eat_sym(":"):
+                ty = self.type_(true)
+                if ty < 0:
+                    return -1
+            if not self.expect_sym("="):
+                return -1
+            let value = self.expr()
+            if value < 0:
+                return -1
+            if not self.expect_newline():
+                return -1
+            let node = self.mk("const", name, "", line, col)
+            self.set_kids(node, [ty, value])
+            self.set_pub(node, is_pub)
+            self.set_names(node, attrs)
+            return node
+        if self.at_kw("extern"):
+            self.bump()
+            if self.cur_kind() != "str":
+                return self.fail_here("expected a library name string after extern, like extern \"C\":")
+            let lib = self.str_literal_text(self.bump())
+            if not self.expect_sym(":"):
+                return -1
+            if not self.expect_newline():
+                return -1
+            if not self.expect_indent():
+                return -1
+            let mut kids: Vec<Int> = []
+            while not self.at_kind("dedent") and not self.at_kind("eof"):
+                self.skip_newlines()
+                if self.at_kind("dedent") or self.at_kind("eof"):
+                    break
+                let no_attrs: Vec<String> = []
+                let f = self.fn_decl(no_attrs, false, false)
+                if f < 0:
+                    return -1
+                kids.push(f)
+            self.eat_dedent()
+            let node = self.mk("extern", lib, "", line, col)
+            self.set_kids(node, kids)
+            self.set_pub(node, is_pub)
+            self.set_names(node, attrs)
+            return node
+        if self.at_kw("macro"):
+            self.bump()
+            let name = self.ident()
+            if not self.ok():
+                return -1
+            if not self.expect_sym("("):
+                return -1
+            let mut params: Vec<String> = []
+            if not self.at_sym(")"):
+                while true:
+                    let param = self.ident()
+                    if not self.ok():
+                        return -1
+                    params.push(param)
+                    if not self.eat_sym(","):
+                        break
+            if not self.expect_sym(")"):
+                return -1
+            if not self.expect_sym(":"):
+                return -1
+            if not self.expect_newline():
+                return -1
+            if not self.expect_indent():
+                return -1
+            let body = self.expr()
+            if body < 0:
+                return -1
+            if not self.expect_newline():
+                return -1
+            self.eat_dedent()
+            let node = self.mk("macro", name, "", line, col)
+            self.set_kids(node, [body])
+            self.set_pub(node, is_pub)
+            self.set_names(node, params)
+            return node
+        if self.at_kw("comptime"):
+            // Rust parses the block first (errors inside it win),
+            // then rejects the top-level comptime itself.
+            self.bump()
+            if not self.expect_sym(":"):
+                return -1
+            let body = self.block()
+            if body < 0:
+                return -1
+            return self.fail(line, col, "E2003", "top-level comptime: blocks are not supported; use comptime inside a function or const values", "write const NAME = value at top level; it is evaluated at compile time")
+        return self.fail_here("expected a declaration (fn, struct, enum, trait, impl, const, import, extern, macro), found " + self.describe())
+
+    fn field_block(mut self) -> Vec<Int>:
+        let mut fields: Vec<Int> = []
+        if not self.expect_newline():
+            return fields
+        if not self.expect_indent():
+            return fields
+        while not self.at_kind("dedent") and not self.at_kind("eof"):
+            self.skip_newlines()
+            if self.at_kind("dedent") or self.at_kind("eof"):
+                break
+            let fpub = self.eat_kw("pub")
+            let line = self.cur_line()
+            let col = self.cur_col()
+            let name = self.ident()
+            if not self.ok():
+                return fields
+            if not self.expect_sym(":"):
+                return fields
+            let ty = self.type_(true)
+            if ty < 0:
+                return fields
+            if not self.expect_newline():
+                return fields
+            let field = self.mk("field", name, "", line, col)
+            self.set_kids(field, [ty])
+            self.set_pub(field, fpub)
+            fields.push(field)
+        self.eat_dedent()
+        return fields
+
+    fn variant_block(mut self) -> Vec<Int>:
+        let mut variants: Vec<Int> = []
+        if not self.expect_newline():
+            return variants
+        if not self.expect_indent():
+            return variants
+        while not self.at_kind("dedent") and not self.at_kind("eof"):
+            self.skip_newlines()
+            if self.at_kind("dedent") or self.at_kind("eof"):
+                break
+            let line = self.cur_line()
+            let col = self.cur_col()
+            let name = self.ident()
+            if not self.ok():
+                return variants
+            let mut payload: Vec<Int> = []
+            if self.eat_sym("("):
+                if not self.at_sym(")"):
+                    while true:
+                        let pline = self.cur_line()
+                        let pcol = self.cur_col()
+                        // named payload: amount: Int, or a positional
+                        // type. A capitalized name before ':' is a
+                        // type, not a field name (is_type_name rule).
+                        let mut field_name = ""
+                        if self.cur_kind() == "ident":
+                            let peek = self.peek_tok()
+                            if peek.kind == "sym" and peek.text == ":" and not par_is_type_name(self.cur_text()):
+                                field_name = self.cur_text()
+                                self.bump()
+                                self.bump()
+                        let ty = self.type_(true)
+                        if ty < 0:
+                            return variants
+                        let field = self.mk("field", field_name, "", pline, pcol)
+                        self.set_kids(field, [ty])
+                        payload.push(field)
+                        if not self.eat_sym(","):
+                            break
+                if not self.expect_sym(")"):
+                    return variants
+            if not self.expect_newline():
+                return variants
+            let variant = self.mk("variant", name, "", line, col)
+            self.set_kids(variant, payload)
+            variants.push(variant)
+        self.eat_dedent()
+        return variants
+
+    // fn / unsafe fn. body_required is false in trait and extern
+    // blocks, where a signature alone (no ':') is allowed; a body
+    // is still parsed when ':' is present, as in Rust.
+    fn fn_decl(mut self, attrs: Vec<String>, is_pub: Bool, body_required: Bool) -> Int:
+        let line = self.cur_line()
+        let col = self.cur_col()
+        let is_unsafe = self.eat_kw("unsafe")
+        if not self.eat_kw("fn"):
+            return self.fail_here("expected 'fn', found " + self.describe())
+        let name = self.ident()
+        if not self.ok():
+            return -1
+        let gens = self.generics(true, true)
+        if gens < 0:
+            return -1
+        let params = self.mk("params", "", "", self.cur_line(), self.cur_col())
+        if not self.expect_sym("("):
+            return -1
+        if not self.at_sym(")"):
+            while true:
+                let pline = self.cur_line()
+                let pcol = self.cur_col()
+                let mut pname = ""
+                let mut ty = self.none_at(pline, pcol)
+                let mut default = self.none_at(pline, pcol)
+                if self.at_kw("self"):
+                    self.bump()
+                    pname = "self"
+                elif self.at_kw("mut"):
+                    self.bump()
+                    let n = self.ident()
+                    if not self.ok():
+                        return -1
+                    pname = "mut " + n
+                    if self.eat_sym(":"):
+                        ty = self.type_(true)
+                        if ty < 0:
+                            return -1
+                    // Rust parses no default for mut params.
+                else:
+                    pname = self.ident()
+                    if not self.ok():
+                        return -1
+                    if self.eat_sym(":"):
+                        ty = self.type_(true)
+                        if ty < 0:
+                            return -1
+                    if self.eat_sym("="):
+                        default = self.expr()
+                        if default < 0:
+                            return -1
+                let param = self.mk("param", pname, "", pline, pcol)
+                self.set_kids(param, [ty, default])
+                self.add_kid(params, param)
+                if not self.eat_sym(","):
+                    break
+        if not self.expect_sym(")"):
+            return -1
+        let mut ret = self.none_at(line, col)
+        if self.eat_sym("->"):
+            ret = self.type_(true)
+            if ret < 0:
+                return -1
+        let mut body = self.none_at(line, col)
+        if self.at_sym(":"):
+            self.bump()
+            body = self.block()
+            if body < 0:
+                return -1
+        elif body_required:
+            return self.fail_here_hint("expected ':' and an indented body for fn " + name, "Bone functions look like:  fn name(x: Int) -> Int:  then indented lines")
+        else:
+            if not self.expect_newline():
+                return -1
+        let mut text = ""
+        if is_unsafe:
+            text = "unsafe"
+        let node = self.mk("fn", name, text, line, col)
+        self.set_kids(node, [gens, params, ret, body])
+        self.set_pub(node, is_pub)
+        self.set_names(node, attrs)
+        return node
+
+    // Block after ':' already consumed: either one statement on the
+    // same line, or newline + indent + statements + dedent.
+    fn block(mut self) -> Int:
+        let node = self.mk("block", "", "", self.cur_line(), self.cur_col())
+        if self.at_kind("newline"):
+            self.bump()
+            if not self.expect_indent():
+                return -1
+            while not self.at_kind("dedent") and not self.at_kind("eof"):
+                self.skip_newlines()
+                if self.at_kind("dedent") or self.at_kind("eof"):
+                    break
+                let before = self.pos
+                let stmt = self.stmt()
+                if stmt < 0:
+                    return -1
+                if self.pos == before:
+                    return self.fail_here("expected a statement, found " + self.describe())
+                self.add_kid(node, stmt)
+            self.eat_dedent()
+            return node
+        let stmt = self.stmt()
+        if stmt < 0:
+            return -1
+        self.add_kid(node, stmt)
+        return node
+
+    // Optional loop label: a bare identifier after the header
+    // expression (while cond label:, for x in xs label:, loop label:).
+    fn opt_label(mut self) -> String:
+        if self.cur_kind() == "ident":
+            return self.ident()
+        return ""
+
+    fn stmt(mut self) -> Int:
+        let line = self.cur_line()
+        let col = self.cur_col()
+        if self.at_kw("let"):
+            self.bump()
+            let mutable = self.eat_kw("mut")
+            let pattern = self.pattern()
+            if pattern < 0:
+                return -1
+            let mut ty = self.none_at(line, col)
+            if self.eat_sym(":"):
+                ty = self.type_(true)
+                if ty < 0:
+                    return -1
+            if not self.expect_sym("="):
+                return -1
+            let value = self.expr()
+            if value < 0:
+                return -1
+            if self.eat_kw("else"):
+                // let-else. Rust's LetElse has no type slot, so a
+                // written type was parsed above and is dropped
+                // here; its node stays in the arena, unreachable
+                // from the root.
+                if not self.expect_sym(":"):
+                    return -1
+                let else_block = self.block()
+                if else_block < 0:
+                    return -1
+                let node = self.mk("letelse", "", "", line, col)
+                self.set_kids(node, [pattern, value, else_block])
+                return node
+            if not self.expect_newline():
+                return -1
+            let mut text = ""
+            if mutable:
+                text = "mut"
+            let node = self.mk("let", "", text, line, col)
+            self.set_kids(node, [pattern, ty, value])
+            return node
+        if self.at_kw("const"):
+            // Local const: an immutable let, checked later.
+            self.bump()
+            let nline = self.cur_line()
+            let ncol = self.cur_col()
+            let name = self.ident()
+            if not self.ok():
+                return -1
+            let mut ty = self.none_at(line, col)
+            if self.eat_sym(":"):
+                ty = self.type_(true)
+                if ty < 0:
+                    return -1
+            if not self.expect_sym("="):
+                return -1
+            let value = self.expr()
+            if value < 0:
+                return -1
+            if not self.expect_newline():
+                return -1
+            let pattern = self.mk("pat_bind", name, "", nline, ncol)
+            let node = self.mk("let", "", "", line, col)
+            self.set_kids(node, [pattern, ty, value])
+            return node
+        if self.at_kw("if"):
+            self.bump()
+            if self.eat_kw("let"):
+                let pattern = self.pattern()
+                if pattern < 0:
+                    return -1
+                if not self.expect_sym("="):
+                    return -1
+                let value = self.expr()
+                if value < 0:
+                    return -1
+                if not self.expect_sym(":"):
+                    return -1
+                let then_block = self.block()
+                if then_block < 0:
+                    return -1
+                let mut else_block = self.none_at(line, col)
+                if self.at_kw("else"):
+                    self.bump()
+                    if not self.expect_sym(":"):
+                        return -1
+                    else_block = self.block()
+                    if else_block < 0:
+                        return -1
+                let node = self.mk("iflet", "", "", line, col)
+                self.set_kids(node, [pattern, value, then_block, else_block])
+                return node
+            let cond = self.expr()
+            if cond < 0:
+                return -1
+            if not self.expect_sym(":"):
+                return -1
+            let then_block = self.block()
+            if then_block < 0:
+                return -1
+            let mut kids = [cond, then_block]
+            while self.at_kw("elif"):
+                let eline = self.cur_line()
+                let ecol = self.cur_col()
+                self.bump()
+                let elif_cond = self.expr()
+                if elif_cond < 0:
+                    return -1
+                if not self.expect_sym(":"):
+                    return -1
+                let elif_block = self.block()
+                if elif_block < 0:
+                    return -1
+                let elif_node = self.mk("elif", "", "", eline, ecol)
+                self.set_kids(elif_node, [elif_cond, elif_block])
+                kids.push(elif_node)
+            let mut else_block = self.none_at(line, col)
+            if self.at_kw("else"):
+                self.bump()
+                if not self.expect_sym(":"):
+                    return -1
+                else_block = self.block()
+                if else_block < 0:
+                    return -1
+            kids.push(else_block)
+            let node = self.mk("if", "", "", line, col)
+            self.set_kids(node, kids)
+            return node
+        if self.at_kw("while"):
+            self.bump()
+            if self.eat_kw("let"):
+                let pattern = self.pattern()
+                if pattern < 0:
+                    return -1
+                if not self.expect_sym("="):
+                    return -1
+                let value = self.expr()
+                if value < 0:
+                    return -1
+                let label = self.opt_label()
+                if not self.ok():
+                    return -1
+                if not self.expect_sym(":"):
+                    return -1
+                let body = self.block()
+                if body < 0:
+                    return -1
+                let node = self.mk("whilelet", label, "", line, col)
+                self.set_kids(node, [pattern, value, body])
+                return node
+            let cond = self.expr()
+            if cond < 0:
+                return -1
+            let label = self.opt_label()
+            if not self.ok():
+                return -1
+            if not self.expect_sym(":"):
+                return -1
+            let body = self.block()
+            if body < 0:
+                return -1
+            let node = self.mk("while", label, "", line, col)
+            self.set_kids(node, [cond, body])
+            return node
+        if self.at_kw("for"):
+            self.bump()
+            let pattern = self.pattern()
+            if pattern < 0:
+                return -1
+            if not self.eat_kw("in"):
+                return self.fail_here("expected 'in' after the for variable, like: for x in items:")
+            let iter = self.expr()
+            if iter < 0:
+                return -1
+            let label = self.opt_label()
+            if not self.ok():
+                return -1
+            if not self.expect_sym(":"):
+                return -1
+            let body = self.block()
+            if body < 0:
+                return -1
+            let node = self.mk("for", label, "", line, col)
+            self.set_kids(node, [pattern, iter, body])
+            return node
+        if self.at_kw("loop"):
+            self.bump()
+            let label = self.opt_label()
+            if not self.ok():
+                return -1
+            if not self.expect_sym(":"):
+                return -1
+            let body = self.block()
+            if body < 0:
+                return -1
+            let node = self.mk("loop", label, "", line, col)
+            self.set_kids(node, [body])
+            return node
+        if self.at_kw("match"):
+            self.bump()
+            let scrut = self.expr()
+            if scrut < 0:
+                return -1
+            if not self.expect_sym(":"):
+                return -1
+            let arms = self.match_arms()
+            if not self.ok():
+                return -1
+            let node = self.mk("match", "", "", line, col)
+            let mut kids = [scrut]
+            for arm in arms:
+                kids.push(arm)
+            self.set_kids(node, kids)
+            return node
+        if self.at_kw("return"):
+            self.bump()
+            let mut value = self.none_at(line, col)
+            if self.at_kind("newline") or self.at_kind("dedent") or self.at_kind("eof"):
+                if not self.expect_newline():
+                    return -1
+            else:
+                value = self.expr()
+                if value < 0:
+                    return -1
+                if not self.expect_newline():
+                    return -1
+            let node = self.mk("return", "", "", line, col)
+            self.set_kids(node, [value])
+            return node
+        if self.at_kw("break"):
+            self.bump()
+            let label = self.opt_label()
+            if not self.ok():
+                return -1
+            if not self.expect_newline():
+                return -1
+            return self.mk("break", label, "", line, col)
+        if self.at_kw("continue"):
+            self.bump()
+            let label = self.opt_label()
+            if not self.ok():
+                return -1
+            if not self.expect_newline():
+                return -1
+            return self.mk("continue", label, "", line, col)
+        if self.at_kw("unsafe"):
+            self.bump()
+            if not self.expect_sym(":"):
+                return -1
+            let body = self.block()
+            if body < 0:
+                return -1
+            let node = self.mk("unsafe", "", "", line, col)
+            self.set_kids(node, [body])
+            return node
+        if self.at_kw("comptime"):
+            self.bump()
+            if not self.expect_sym(":"):
+                return -1
+            let body = self.block()
+            if body < 0:
+                return -1
+            let node = self.mk("comptime", "", "", line, col)
+            self.set_kids(node, [body])
+            return node
+        // Expression statement or assignment.
+        let target = self.expr()
+        if target < 0:
+            return -1
+        let assign_ops = ["=", "+=", "-=", "*=", "/=", "%="]
+        let mut assign_op = ""
+        for op in assign_ops:
+            if self.at_sym(op):
+                assign_op = op
+                break
+        if assign_op != "":
+            self.bump()
+            let value = self.expr()
+            if value < 0:
+                return -1
+            if not self.expect_newline():
+                return -1
+            let mut text = ""
+            if assign_op != "=":
+                text = assign_op.slice(0, 1)
+            let node = self.mk("assign", "", text, line, col)
+            self.set_kids(node, [target, value])
+            return node
+        if not self.expect_newline():
+            return -1
+        let node = self.mk("exprstmt", "", "", line, col)
+        self.set_kids(node, [target])
+        return node
+
+    // Arms after 'match scrut:' — newline, indent, then
+    // pattern [if guard]: block per arm. At least one arm.
+    fn match_arms(mut self) -> Vec<Int>:
+        let mut arms: Vec<Int> = []
+        if not self.expect_newline():
+            return arms
+        if not self.expect_indent():
+            return arms
+        while not self.at_kind("dedent") and not self.at_kind("eof"):
+            self.skip_newlines()
+            if self.at_kind("dedent") or self.at_kind("eof"):
+                break
+            let line = self.cur_line()
+            let col = self.cur_col()
+            let pattern = self.pattern()
+            if pattern < 0:
+                return arms
+            let mut guard = self.none_at(line, col)
+            if self.eat_kw("if"):
+                guard = self.expr()
+                if guard < 0:
+                    return arms
+            if not self.expect_sym(":"):
+                return arms
+            let body = self.block()
+            if body < 0:
+                return arms
+            let arm = self.mk("arm", "", "", line, col)
+            self.set_kids(arm, [pattern, guard, body])
+            arms.push(arm)
+        self.eat_dedent()
+        if arms.len() == 0 and self.ok():
+            self.fail_here("match needs at least one arm")
+        return arms
+
+    fn pattern(mut self) -> Int:
+        let line = self.cur_line()
+        let col = self.cur_col()
+        let first = self.pattern_atom()
+        if first < 0:
+            return -1
+        if self.at_sym("|"):
+            let mut pats = [first]
+            while self.eat_sym("|"):
+                let pat = self.pattern_atom()
+                if pat < 0:
+                    return -1
+                pats.push(pat)
+            let node = self.mk("pat_or", "", "", line, col)
+            self.set_kids(node, pats)
+            return node
+        return first
+
+    fn pattern_atom(mut self) -> Int:
+        let line = self.cur_line()
+        let col = self.cur_col()
+        let kind = self.cur_kind()
+        if kind == "int":
+            let text = self.cur_text()
+            self.bump()
+            if self.eat_sym("..="):
+                let hi = self.int_lit_text()
+                if not self.ok():
+                    return -1
+                return self.mk("pat_range", "", text + "..=" + hi, line, col)
+            if self.eat_sym(".."):
+                let hi = self.int_lit_text()
+                if not self.ok():
+                    return -1
+                return self.mk("pat_range", "", text + ".." + hi, line, col)
+            return self.mk("pat_int", "", text, line, col)
+        if self.at_sym("-"):
+            self.bump()
+            let value = self.int_lit_text()
+            if not self.ok():
+                return -1
+            return self.mk("pat_int", "", par_negate_text(value), line, col)
+        if kind == "float":
+            let text = self.cur_text()
+            self.bump()
+            return self.mk("pat_float", "", text, line, col)
+        if kind == "str":
+            let tok = self.bump()
+            for part in tok.parts:
+                if part.is_expr:
+                    return self.fail(line, col, "E2004", "string patterns cannot contain interpolation", "")
+            return self.mk("pat_str", "", self.str_literal_text(tok), line, col)
+        if kind == "char":
+            let text = self.cur_text()
+            self.bump()
+            return self.mk("pat_char", "", text, line, col)
+        if self.at_sym("("):
+            self.bump()
+            let mut pats: Vec<Int> = []
+            if not self.at_sym(")"):
+                while true:
+                    let pat = self.pattern()
+                    if pat < 0:
+                        return -1
+                    pats.push(pat)
+                    if not self.eat_sym(","):
+                        break
+            if not self.expect_sym(")"):
+                return -1
+            if pats.len() == 1:
+                return pats[0]
+            let node = self.mk("pat_tuple", "", "", line, col)
+            self.set_kids(node, pats)
+            return node
+        if kind == "ident":
+            let name = self.cur_text()
+            if name == "_":
+                self.bump()
+                return self.mk("pat_wild", "", "", line, col)
+            if name == "true" or name == "false":
+                self.bump()
+                return self.mk("pat_bool", "", name, line, col)
+            // Variant path: Enum.Variant(bindings), Some(x), or a
+            // bare binding. Rust does not keyword-check pattern
+            // names, so neither do we.
+            let mut path = name
+            let mut segments = 1
+            self.bump()
+            while self.at_sym("."):
+                let save = self.pos
+                self.bump()
+                if self.cur_kind() == "ident":
+                    path += "." + self.cur_text()
+                    segments += 1
+                    self.bump()
+                else:
+                    self.pos = save
+                    break
+            if self.at_sym("("):
+                self.bump()
+                let mut bindings: Vec<Int> = []
+                if not self.at_sym(")"):
+                    while true:
+                        let binding = self.pattern()
+                        if binding < 0:
+                            return -1
+                        bindings.push(binding)
+                        if not self.eat_sym(","):
+                            break
+                if not self.expect_sym(")"):
+                    return -1
+                let node = self.mk("pat_variant", path, "", line, col)
+                self.set_kids(node, bindings)
+                return node
+            if segments > 1:
+                // Unit variant pattern like Event.LevelUp.
+                return self.mk("pat_variant", path, "", line, col)
+            if par_is_upper_first(name):
+                // Capitalized bare name = unit variant (e.g. None).
+                return self.mk("pat_variant", name, "", line, col)
+            return self.mk("pat_bind", name, "", line, col)
+        return self.fail_here("expected a pattern, found " + self.describe())
+
+    // Signed integer literal as decimal text, for pattern ranges,
+    // negative patterns, and array lengths. Rust returns i64 and
+    // recurses on '-', so --5 is 5.
+    fn int_lit_text(mut self) -> String:
+        if self.cur_kind() == "int":
+            let text = self.cur_text()
+            self.bump()
+            return text
+        if self.at_sym("-"):
+            self.bump()
+            let inner = self.int_lit_text()
+            if not self.ok():
+                return ""
+            return par_negate_text(inner)
+        self.fail_here("expected an integer")
+        return ""
+
+    // Type node: name is the Rust Type display head (Int, Vec,
+    // a.Point, Ptr/PtrMut, Ref/RefMut, Array with text = length,
+    // Slice, Tuple, Fn with params then return last, Unit), kids
+    // are type arguments. A named type keeps its dotted name and
+    // argument kids whether or not it is a builtin head, matching
+    // how Rust's Named fallback stores e.g. Vec with wrong arity.
+    // With build false the type is parsed and discarded (let-else
+    // types, which Rust drops) and 0 is returned on success.
+    fn type_(mut self, build: Bool) -> Int:
+        let line = self.cur_line()
+        let col = self.cur_col()
+        if self.eat_sym("&"):
+            let mutable = self.eat_kw("mut")
+            let inner = self.type_(build)
+            if not self.ok():
+                return -1
+            if not build:
+                return 0
+            let mut name = "Ref"
+            if mutable:
+                name = "RefMut"
+            let node = self.mk("type", name, "", line, col)
+            self.set_kids(node, [inner])
+            return node
+        if self.eat_sym("*"):
+            let mutable = self.eat_kw("mut")
+            let inner = self.type_(build)
+            if not self.ok():
+                return -1
+            if not build:
+                return 0
+            let mut name = "Ptr"
+            if mutable:
+                name = "PtrMut"
+            let node = self.mk("type", name, "", line, col)
+            self.set_kids(node, [inner])
+            return node
+        if self.eat_sym("["):
+            let inner = self.type_(build)
+            if not self.ok():
+                return -1
+            if self.eat_sym(";"):
+                let len_text = self.int_lit_text()
+                if not self.ok():
+                    return -1
+                if len_text.starts_with("-"):
+                    return self.fail(line, col, "E2005", "array length cannot be negative", "")
+                if not self.expect_sym("]"):
+                    return -1
+                if not build:
+                    return 0
+                let node = self.mk("type", "Array", len_text, line, col)
+                self.set_kids(node, [inner])
+                return node
+            if not self.expect_sym("]"):
+                return -1
+            if not build:
+                return 0
+            let node = self.mk("type", "Slice", "", line, col)
+            self.set_kids(node, [inner])
+            return node
+        if self.eat_sym("("):
+            if self.eat_sym(")"):
+                if not build:
+                    return 0
+                return self.mk("type", "Unit", "", line, col)
+            let mut types: Vec<Int> = []
+            let first = self.type_(build)
+            if not self.ok():
+                return -1
+            types.push(first)
+            while self.eat_sym(","):
+                let next = self.type_(build)
+                if not self.ok():
+                    return -1
+                types.push(next)
+            if not self.expect_sym(")"):
+                return -1
+            if not build:
+                return 0
+            if types.len() == 1:
+                return types[0]
+            let node = self.mk("type", "Tuple", "", line, col)
+            self.set_kids(node, types)
+            return node
+        if self.at_kw("fn"):
+            self.bump()
+            if not self.expect_sym("("):
+                return -1
+            let mut types: Vec<Int> = []
+            if not self.at_sym(")"):
+                while true:
+                    let param = self.type_(build)
+                    if not self.ok():
+                        return -1
+                    types.push(param)
+                    if not self.eat_sym(","):
+                        break
+            if not self.expect_sym(")"):
+                return -1
+            if self.eat_sym("->"):
+                let ret = self.type_(build)
+                if not self.ok():
+                    return -1
+                types.push(ret)
+            else:
+                // No return written: Rust uses Unit, stored last.
+                if build:
+                    types.push(self.mk("type", "Unit", "", line, col))
+                else:
+                    types.push(0)
+            if not build:
+                return 0
+            let node = self.mk("type", "Fn", "", line, col)
+            self.set_kids(node, types)
+            return node
+        // Qualified type: a.Point, game.player.Player<T>. Nested
+        // generics need the spaced form Vec<Vec<Int> > so the
+        // lexer does not produce a >> token; that is lexical and
+        // matches Rust.
+        let name = self.dotted_name()
+        if not self.ok():
+            return -1
+        let mut args: Vec<Int> = []
+        if self.eat_sym("<"):
+            while true:
+                let arg = self.type_(build)
+                if not self.ok():
+                    return -1
+                args.push(arg)
+                if not self.eat_sym(","):
+                    break
+            if not self.expect_gt():
+                return -1
+        if not build:
+            return 0
+        let node = self.mk("type", name, "", line, col)
+        self.set_kids(node, args)
+        return node
+
+    // ---- expressions, loosest binding first, as in Rust:
+    // ternary, range, or, and, comparison (no chaining), bit or,
+    // bit xor, bit and, shift, additive, multiplicative, unary,
+    // cast, postfix, primary.
+    fn expr(mut self) -> Int:
+        return self.ternary()
+
+    fn ternary(mut self) -> Int:
+        let line = self.cur_line()
+        let col = self.cur_col()
+        let value = self.range_expr()
+        if value < 0:
+            return -1
+        if self.at_kw("if"):
+            self.bump()
+            let cond = self.range_expr()
+            if cond < 0:
+                return -1
+            if not self.eat_kw("else"):
+                return self.fail_here("expected 'else' in conditional expression: value if cond else other")
+            let else_expr = self.ternary()
+            if else_expr < 0:
+                return -1
+            let node = self.mk("ternary", "", "", line, col)
+            self.set_kids(node, [value, cond, else_expr])
+            return node
+        return value
+
+    fn range_expr(mut self) -> Int:
+        let line = self.cur_line()
+        let col = self.cur_col()
+        let lo = self.bin_level(0)
+        if lo < 0:
+            return -1
+        if self.at_sym("..=") or self.at_sym(".."):
+            let mut text = ".."
+            if self.at_sym("..="):
+                text = "..="
+            self.bump()
+            let hi = self.bin_level(0)
+            if hi < 0:
+                return -1
+            let node = self.mk("range", "", text, line, col)
+            self.set_kids(node, [lo, hi])
+            return node
+        return lo
+
+    // Binary operator levels. Level 2 is comparison (its own
+    // method, chaining is an error) and level 9 is unary; the
+    // rest share this left-associative loop. Keyword operators
+    // and/or are stored as && / ||, as in Rust.
+    fn level_ops(self, level: Int) -> Vec<String>:
+        if level == 0:
+            return ["||", "or"]
+        if level == 1:
+            return ["&&", "and"]
+        if level == 3:
+            return ["|"]
+        if level == 4:
+            return ["^"]
+        if level == 5:
+            return ["&"]
+        if level == 6:
+            return ["<<", ">>"]
+        if level == 7:
+            return ["+", "-"]
+        return ["*", "/", "%"]
+
+    fn next_level(mut self, level: Int) -> Int:
+        if level == 2:
+            return self.comparison()
+        if level >= 9:
+            return self.unary()
+        return self.bin_level(level)
+
+    fn bin_level(mut self, level: Int) -> Int:
+        let mut lhs = self.next_level(level + 1)
+        if lhs < 0:
+            return -1
+        let ops = self.level_ops(level)
+        while true:
+            let mut op = ""
+            for candidate in ops:
+                if self.at_sym(candidate) or self.at_kw(candidate):
+                    op = candidate
+                    break
+            if op == "":
+                break
+            let line = self.cur_line()
+            let col = self.cur_col()
+            self.bump()
+            let rhs = self.next_level(level + 1)
+            if rhs < 0:
+                return -1
+            let mut stored = op
+            if op == "and":
+                stored = "&&"
+            elif op == "or":
+                stored = "||"
+            let node = self.mk("binary", stored, "", line, col)
+            self.set_kids(node, [lhs, rhs])
+            lhs = node
+        return lhs
+
+    fn comparison(mut self) -> Int:
+        let lhs = self.bin_level(3)
+        if lhs < 0:
+            return -1
+        let ops = ["==", "!=", "<=", ">=", "<", ">"]
+        let mut op = ""
+        for candidate in ops:
+            if self.at_sym(candidate):
+                op = candidate
+                break
+        if op == "":
+            return lhs
+        let line = self.cur_line()
+        let col = self.cur_col()
+        self.bump()
+        let rhs = self.bin_level(3)
+        if rhs < 0:
+            return -1
+        for candidate in ops:
+            if self.at_sym(candidate):
+                return self.fail(line, col, "E2006", "comparisons cannot be chained in Bone", "write a < b && b < c instead of a < b < c")
+        let node = self.mk("binary", op, "", line, col)
+        self.set_kids(node, [lhs, rhs])
+        return node
+
+    fn unary(mut self) -> Int:
+        let line = self.cur_line()
+        let col = self.cur_col()
+        if self.at_kw("not"):
+            self.bump()
+            let inner = self.unary()
+            if inner < 0:
+                return -1
+            let node = self.mk("unary", "!", "", line, col)
+            self.set_kids(node, [inner])
+            return node
+        if self.at_sym("!") or self.at_sym("-") or self.at_sym("~"):
+            let op = self.cur_text()
+            self.bump()
+            let inner = self.unary()
+            if inner < 0:
+                return -1
+            let node = self.mk("unary", op, "", line, col)
+            self.set_kids(node, [inner])
+            return node
+        if self.at_sym("*"):
+            self.bump()
+            let inner = self.unary()
+            if inner < 0:
+                return -1
+            let node = self.mk("deref", "", "", line, col)
+            self.set_kids(node, [inner])
+            return node
+        if self.at_sym("&"):
+            self.bump()
+            let mutable = self.eat_kw("mut")
+            let inner = self.unary()
+            if inner < 0:
+                return -1
+            let mut text = ""
+            if mutable:
+                text = "mut"
+            let node = self.mk("ref", "", text, line, col)
+            self.set_kids(node, [inner])
+            return node
+        let mut inner = self.postfix()
+        if inner < 0:
+            return -1
+        if self.at_kw("as"):
+            self.bump()
+            let ty = self.type_(true)
+            if ty < 0:
+                return -1
+            let node = self.mk("cast", "", "", line, col)
+            self.set_kids(node, [inner, ty])
+            inner = node
+        return inner
+
+    fn postfix(mut self) -> Int:
+        let mut inner = self.primary()
+        if inner < 0:
+            return -1
+        while true:
+            let line = self.cur_line()
+            let col = self.cur_col()
+            if self.at_sym("("):
+                let args = self.call_args()
+                if not self.ok():
+                    return -1
+                let node = self.mk("call", "", "", line, col)
+                let mut kids = [inner]
+                for arg in args:
+                    kids.push(arg)
+                self.set_kids(node, kids)
+                inner = node
+            elif self.at_sym("["):
+                self.bump()
+                let index = self.expr()
+                if index < 0:
+                    return -1
+                if not self.expect_sym("]"):
+                    return -1
+                let node = self.mk("index", "", "", line, col)
+                self.set_kids(node, [inner, index])
+                inner = node
+            elif self.at_sym("."):
+                self.bump()
+                if self.cur_kind() == "int":
+                    // Tuple index: pair.0
+                    let name = self.cur_text()
+                    self.bump()
+                    let node = self.mk("field", name, "", line, col)
+                    self.set_kids(node, [inner])
+                    inner = node
+                    continue
+                let name = self.any_ident()
+                if not self.ok():
+                    return -1
+                if self.at_sym("("):
+                    let args = self.call_args()
+                    if not self.ok():
+                        return -1
+                    let node = self.mk("method", name, "", line, col)
+                    let mut kids = [inner]
+                    for arg in args:
+                        kids.push(arg)
+                    self.set_kids(node, kids)
+                    inner = node
+                else:
+                    let node = self.mk("field", name, "", line, col)
+                    self.set_kids(node, [inner])
+                    inner = node
+            elif self.at_sym("?"):
+                self.bump()
+                let node = self.mk("try", "", "", line, col)
+                self.set_kids(node, [inner])
+                inner = node
+            else:
+                break
+        return inner
+
+    // Call arguments: positional, named (name = expr), and the
+    // struct-update form ..base, stored as an arg named "..".
+    fn call_args(mut self) -> Vec<Int>:
+        let mut args: Vec<Int> = []
+        if not self.expect_sym("("):
+            return args
+        if not self.at_sym(")"):
+            while true:
+                let line = self.cur_line()
+                let col = self.cur_col()
+                let mut name = ""
+                let mut named = false
+                if self.cur_kind() == "ident":
+                    let peek = self.peek_tok()
+                    if peek.kind == "sym" and peek.text == "=":
+                        name = self.cur_text()
+                        named = true
+                        self.bump()
+                        self.bump()
+                let mut arg_name = name
+                let mut value = -1
+                if self.at_sym("..") and not named:
+                    self.bump()
+                    value = self.expr()
+                    arg_name = ".."
+                else:
+                    value = self.expr()
+                if value < 0:
+                    return args
+                let arg = self.mk("arg", arg_name, "", line, col)
+                self.set_kids(arg, [value])
+                args.push(arg)
+                if not self.eat_sym(","):
+                    break
+                if self.at_sym(")"):
+                    break
+        if not self.expect_sym(")"):
+            return args
+        return args
+
+    // String interpolation: lex the embedded source and parse one
+    // expression from it with this same parser (token stream
+    // swapped, arena shared), then stamp every created node with
+    // the interpolation's line. Rust does not check for trailing
+    // tokens after the expression, and neither do we.
+    fn parse_interp(mut self, src: String, line: Int) -> Int:
+        let lexed = lexer.lex(src, self.file)
+        if not diag.is_ok(lexed.diag):
+            if self.ok():
+                self.diag = lexed.diag
+            return -1
+        let saved_toks = self.toks
+        let saved_pos = self.pos
+        self.toks = lexed.tokens
+        self.pos = 0
+        let start = self.arena.nodes.len()
+        let inner = self.expr()
+        self.toks = saved_toks
+        self.pos = saved_pos
+        if inner < 0:
+            return -1
+        for idx in start..self.arena.nodes.len():
+            self.arena.nodes[idx].line = line
+        return inner
+
+    fn primary(mut self) -> Int:
+        let line = self.cur_line()
+        let col = self.cur_col()
+        if self.at_kw("comptime"):
+            self.bump()
+            if not self.expect_sym(":"):
+                return -1
+            let body = self.block()
+            if body < 0:
+                return -1
+            let node = self.mk("comptime_expr", "", "", line, col)
+            self.set_kids(node, [body])
+            return node
+        let kind = self.cur_kind()
+        if kind == "int":
+            let text = self.cur_text()
+            self.bump()
+            return self.mk("int", "", text, line, col)
+        if kind == "float":
+            let text = self.cur_text()
+            self.bump()
+            return self.mk("float", "", text, line, col)
+        if kind == "char":
+            let text = self.cur_text()
+            self.bump()
+            return self.mk("char", "", text, line, col)
+        if kind == "str":
+            let tok = self.bump()
+            let node = self.mk("str", "", "", line, col)
+            for part in tok.parts:
+                if part.is_expr:
+                    let inner = self.parse_interp(part.text, part.line)
+                    if inner < 0:
+                        return -1
+                    let strpart = self.mk("strpart", "", "", part.line, part.col)
+                    self.set_kids(strpart, [inner])
+                    self.add_kid(node, strpart)
+                else:
+                    let strpart = self.mk("strpart", "", part.text, part.line, part.col)
+                    self.add_kid(node, strpart)
+            return node
+        if self.at_sym("("):
+            self.bump()
+            if self.eat_sym(")"):
+                return self.mk("tuple", "", "", line, col)
+            let first = self.expr()
+            if first < 0:
+                return -1
+            if self.eat_sym(","):
+                let mut items = [first]
+                if not self.at_sym(")"):
+                    while true:
+                        let item = self.expr()
+                        if item < 0:
+                            return -1
+                        items.push(item)
+                        if not self.eat_sym(","):
+                            break
+                        if self.at_sym(")"):
+                            break
+                if not self.expect_sym(")"):
+                    return -1
+                let node = self.mk("tuple", "", "", line, col)
+                self.set_kids(node, items)
+                return node
+            if not self.expect_sym(")"):
+                return -1
+            return first
+        if self.at_sym("["):
+            self.bump()
+            let mut items: Vec<Int> = []
+            if not self.at_sym("]"):
+                while true:
+                    let item = self.expr()
+                    if item < 0:
+                        return -1
+                    items.push(item)
+                    if not self.eat_sym(","):
+                        break
+                    if self.at_sym("]"):
+                        break
+            if not self.expect_sym("]"):
+                return -1
+            let node = self.mk("vec", "", "", line, col)
+            self.set_kids(node, items)
+            return node
+        if self.at_sym("\{"):
+            self.bump()
+            let mut pairs: Vec<Int> = []
+            if not self.at_sym("\}"):
+                while true:
+                    let pline = self.cur_line()
+                    let pcol = self.cur_col()
+                    let key = self.expr()
+                    if key < 0:
+                        return -1
+                    if not self.expect_sym(":"):
+                        return -1
+                    let value = self.expr()
+                    if value < 0:
+                        return -1
+                    let pair = self.mk("pair", "", "", pline, pcol)
+                    self.set_kids(pair, [key, value])
+                    pairs.push(pair)
+                    if not self.eat_sym(","):
+                        break
+                    if self.at_sym("\}"):
+                        break
+            if not self.expect_sym("\}"):
+                return -1
+            let node = self.mk("map", "", "", line, col)
+            self.set_kids(node, pairs)
+            return node
+        if self.at_sym("|"):
+            // Closure |x: Int, y| expr.
+            self.bump()
+            let params = self.mk("params", "", "", line, col)
+            if not self.at_sym("|"):
+                while true:
+                    let pline = self.cur_line()
+                    let pcol = self.cur_col()
+                    let name = self.ident()
+                    if not self.ok():
+                        return -1
+                    let mut ty = self.none_at(pline, pcol)
+                    if self.eat_sym(":"):
+                        ty = self.type_(true)
+                        if ty < 0:
+                            return -1
+                    let param = self.mk("param", name, "", pline, pcol)
+                    self.set_kids(param, [ty, self.none_at(pline, pcol)])
+                    self.add_kid(params, param)
+                    if not self.eat_sym(","):
+                        break
+            if not self.expect_sym("|"):
+                return -1
+            let body = self.expr()
+            if body < 0:
+                return -1
+            let node = self.mk("closure", "", "", line, col)
+            self.set_kids(node, [params, body])
+            return node
+        if self.at_sym("||"):
+            self.bump()
+            let body = self.expr()
+            if body < 0:
+                return -1
+            let params = self.mk("params", "", "", line, col)
+            let node = self.mk("closure", "", "", line, col)
+            self.set_kids(node, [params, body])
+            return node
+        if kind == "ident":
+            let name = self.cur_text()
+            if name == "true" or name == "false":
+                self.bump()
+                return self.mk("bool", "", name, line, col)
+            if name == "match":
+                self.bump()
+                let scrut = self.expr()
+                if scrut < 0:
+                    return -1
+                if not self.expect_sym(":"):
+                    return -1
+                let arms = self.match_arms()
+                if not self.ok():
+                    return -1
+                let node = self.mk("matchexpr", "", "", line, col)
+                let mut kids = [scrut]
+                for arm in arms:
+                    kids.push(arm)
+                self.set_kids(node, kids)
+                return node
+            if name == "asm!":
+                self.bump()
+                if not self.expect_sym("("):
+                    return -1
+                if self.cur_kind() != "str":
+                    return self.fail_here("asm! takes a string, like asm!(\"nop\")")
+                let text = self.str_literal_text(self.bump())
+                if not self.expect_sym(")"):
+                    return -1
+                return self.mk("asm", "", text, line, col)
+            if name == "size_of" or name == "align_of":
+                self.bump()
+                if not self.expect_sym("<"):
+                    return -1
+                let ty = self.type_(true)
+                if ty < 0:
+                    return -1
+                if not self.expect_gt():
+                    return -1
+                if not self.expect_sym("("):
+                    return -1
+                if not self.expect_sym(")"):
+                    return -1
+                let mut node_kind = "sizeof"
+                if name == "align_of":
+                    node_kind = "alignof"
+                let node = self.mk(node_kind, "", "", line, col)
+                self.set_kids(node, [ty])
+                return node
+            self.bump()
+            return self.mk("ident", name, "", line, col)
+        return self.fail_here("expected an expression, found " + self.describe())
+
+// Parse a whole source file. On error root is -1 and diag holds
+// the first diagnostic (lexer errors pass through unchanged).
+pub fn parse(src: String, file: String) -> ast.ParseResult:
+    let lexed = lexer.lex(src, file)
+    if not diag.is_ok(lexed.diag):
+        return ast.ParseResult(arena=ast.Arena(nodes=[]), root=-1, diag=lexed.diag)
+    let mut toks = lexed.tokens
+    if toks.len() == 0:
+        toks.push(ast.Token(kind="eof", text="", line=1, col=1, parts=[]))
+    let mut parser = Parser(toks=toks, pos=0, file=file, arena=ast.Arena(nodes=[]), diag=diag.ok_diag())
+    let root = parser.program()
+    return ast.ParseResult(arena=parser.arena, root=root, diag=parser.diag)

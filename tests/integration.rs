@@ -808,3 +808,11 @@ fn cross_target_artifacts() {
     assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 183, "aarch64 machine");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// Regression (self-host Stage 1): nested generics Vec<Vec<Int>> lex the
+// closing >> as one shift token; the parser must split it in type context.
+run_test!(nested_generics_no_space, "fn main():\n    let mut grid: Vec<Vec<Int>> = [[1, 2], [3]]\n    grid[0].push(4)\n    let m: Map<String, Vec<Int>> = {\"a\": [1]}\n    println(grid)\n    println(m.get(\"a\").unwrap())\n", "[[1, 2, 4], [3]]\n[1]");
+
+// Regression (self-host Stage 1): Vec<Char>.join typechecked but crashed
+// at runtime; join is Vec<String> only and must be a compile error.
+error_test!(join_non_string_vec_error, "fn main():\n    println(['a', 'b'].join(\"-\"))\n", "join works on Vec<String>");

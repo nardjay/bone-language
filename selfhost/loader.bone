@@ -1,0 +1,142 @@
+// Module loader for the Bone-written frontend (Stage 1).
+// Mirrors src/loader.rs: load main file plus local imports recursively
+// (import game.player -> game/player.bone), imported decls first,
+// circular imports are an error, std.* imports are not files.
+// Decl nodes get their defining module in Node.module ("" for main).
+
+import ast
+import diag
+import parser
+import std.file
+
+pub struct LoadResult:
+    pub arena: ast.Arena
+    pub root: Int
+    pub diag: diag.Diag
+
+struct Loader:
+    arena: ast.Arena
+    decls: Vec<Int>
+    visited: Vec<String>
+    stack: Vec<String>
+    root_dir: String
+    diag: diag.Diag
+
+fn dirname(path: String) -> String:
+    let parts = path.split("/")
+    if parts.len() <= 1:
+        return "."
+    let head = parts.slice(0, parts.len() - 1).join("/")
+    if head == "":
+        return "/"
+    return head
+
+fn join_path(dir: String, rel: String) -> String:
+    if dir == "/":
+        return "/" + rel
+    return dir + "/" + rel
+
+// Textual path normalization for visited/stack identity (no symlinks).
+fn normalize(path: String) -> String:
+    let absolute = path.starts_with("/")
+    let mut parts: Vec<String> = []
+    for part in path.split("/"):
+        if part == "" or part == ".":
+            continue
+        if part == "..":
+            if parts.len() > 0 and parts[parts.len() - 1] != "..":
+                parts.pop()
+            elif not absolute:
+                parts.push(part)
+        else:
+            parts.push(part)
+    let joined = parts.join("/")
+    if absolute:
+        return "/" + joined
+    return joined
+
+impl Loader:
+    fn load_file(mut self, path: String, module: String):
+        if not diag.is_ok(self.diag):
+            return
+        let key = normalize(path)
+        if self.stack.contains(key):
+            self.diag = diag.make(path, 1, 1, "E4002", "circular import involving {path}", "break the cycle: move shared code into a third module")
+            return
+        if self.visited.contains(key):
+            return
+        if not file.exists(path):
+            self.diag = diag.make(path, 1, 1, "E4001", "cannot open file {path}", "check the path exists")
+            return
+        self.visited.push(key)
+        self.stack.push(key)
+        let src_result = file.read(path)
+        if src_result.is_err():
+            self.diag = diag.make(path, 1, 1, "E4001", "cannot read {path}", "")
+            self.stack.pop()
+            return
+        let parsed = parser.parse(src_result.unwrap(), path)
+        if not diag.is_ok(parsed.diag):
+            self.diag = parsed.diag
+            self.stack.pop()
+            return
+        // Resolve imports first so imported decls come first.
+        // Copy decl indices elementwise: struct/Vec assignment aliases
+        // in Bone, and the merge below rewrites kids in place, so
+        // reading prog.kids afterwards would double-apply the offset.
+        let prog = parsed.arena.nodes[parsed.root]
+        let mut decl_ids: Vec<Int> = []
+        for decl_idx in prog.kids:
+            decl_ids.push(decl_idx)
+        for decl_idx in decl_ids:
+            let decl = parsed.arena.nodes[decl_idx]
+            if decl.kind == "import":
+                self.load_import(decl, path)
+                if not diag.is_ok(self.diag):
+                    self.stack.pop()
+                    return
+        // Merge this file's arena into ours with an index offset.
+        let offset = self.arena.nodes.len()
+        for node in parsed.arena.nodes:
+            let mut merged = node
+            let mut kids: Vec<Int> = []
+            for kid in node.kids:
+                kids.push(kid + offset)
+            merged.kids = kids
+            self.arena.nodes.push(merged)
+        for decl_idx in decl_ids:
+            let merged_idx = decl_idx + offset
+            self.arena.nodes[merged_idx].module = module
+            self.decls.push(merged_idx)
+        self.stack.pop()
+
+    fn load_import(mut self, decl: ast.Node, from_path: String):
+        let segments = decl.name.split(".")
+        if segments.len() > 0 and segments[0] == "std":
+            return
+        // Candidates, mirroring src/loader.rs: full path from root,
+        // drop-last-segment from root, full path relative to importer.
+        let mut candidates: Vec<String> = []
+        let mut modules: Vec<String> = []
+        candidates.push(join_path(self.root_dir, segments.join("/") + ".bone"))
+        modules.push(decl.name)
+        if segments.len() > 1:
+            let head = segments.slice(0, segments.len() - 1)
+            candidates.push(join_path(self.root_dir, head.join("/") + ".bone"))
+            modules.push(head.join("."))
+        candidates.push(join_path(dirname(from_path), segments.join("/") + ".bone"))
+        modules.push(decl.name)
+        for i in 0..candidates.len():
+            if file.exists(candidates[i]):
+                self.load_file(candidates[i], modules[i])
+                return
+        self.diag = diag.make(decl.file, decl.line, decl.col, "E4003", "cannot find module {decl.name}", "expected a file like {segments.join(\"/\")}.bone next to your main file")
+
+pub fn load(path: String) -> LoadResult:
+    let mut loader = Loader(arena=ast.Arena(nodes=[]), decls=[], visited=[], stack=[], root_dir=dirname(path), diag=diag.ok_diag())
+    loader.load_file(path, "")
+    if not diag.is_ok(loader.diag):
+        return LoadResult(arena=loader.arena, root=-1, diag=loader.diag)
+    let root = loader.arena.add("program", "", "", path, 1, 1)
+    loader.arena.set_kids(root, loader.decls)
+    return LoadResult(arena=loader.arena, root=root, diag=diag.ok_diag())

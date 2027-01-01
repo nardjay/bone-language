@@ -1,0 +1,28 @@
+macro double_it(x):
+    x + x
+
+const MAX_HP: Int = 100
+
+fn greet(name: String, punct: String = "!") -> String:
+    return "Hello {name}{punct}"
+
+fn main():
+    let raw = r"C:\path\file"
+    let ch = 'x'
+    let flags = (0b1010 << 4) | 0b0011
+    let hex = 0xFF
+    let big = 1_000_000
+    let f = 2.5e3
+    let m: Map<String, Int> = {"a": 1, "b": 2}
+    let v = [1, 2, 3].map(|n| n * 10).filter(|n| n > 10)
+    println("{raw} {ch} {flags} {hex} {big} {f}")
+    println(m.get_or("a", 0))
+    println(v)
+    println(greet("Elon", punct="?"))
+    println(double_it!(21))
+    println(MAX_HP)
+    let answer = comptime:
+        6 * 7
+    println(answer)
+    let casted = 44 as U8
+    println(casted)

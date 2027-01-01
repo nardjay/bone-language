@@ -1,0 +1,644 @@
+// Lexer for the Bone-written frontend (self-host Stage 1).
+//
+// Mirrors src/lexer.rs exactly: 4-space INDENT/DEDENT, pending-newline
+// flushing, newline suppression inside brackets (bracket_depth),
+// blank/comment-only lines, nested block comments, line comments,
+// raw strings, string interpolation parts, escapes, char literals,
+// hex/bin/oct/decimal/float numbers, macro idents (name!), the
+// longest-first symbol table, and the same E1001-E1012 error codes,
+// messages, hints, and line/col positions. Columns count codepoints
+// (work happens on Vec<Char>, like Rust's Vec<char>), and a literal
+// NUL behaves as EOF, exactly like the Rust peek() sentinel.
+//
+// Known deviations from the Rust lexer:
+// - Char classification: ASCII ranges plus code >= 128 treated as
+//   alphabetic/alphanumeric. Rust uses full Unicode tables, so a
+//   non-ASCII symbol (e.g. an em dash) lexes as an ident here but is
+//   E1007 in Rust; non-ASCII digits are not digits here.
+// - Float token text is the Rust f64 Display form, built from
+//   parse_float(clean).to_string() with the scientific form expanded
+//   to plain decimal (Bone's Float to_string uses e+NN notation for
+//   large/small exponents, Rust Display never does). Overflow such
+//   as 1e999 becomes "inf", like Rust's f64 parse; Bone's parse_float
+//   reports Err there, so it is mapped back instead of unwrapping.
+// - On error, LexResult.tokens holds the tokens lexed before the
+//   error (Rust returns only the error); check diag first.
+// - Text StrParts carry line/col 0; expr parts carry the position of
+//   the opening brace, like Rust's ExprSrc span.
+
+import ast
+import diag
+
+// ---- char classification (see deviation note above) ----
+
+fn lex_is_digit(c: Char) -> Bool:
+    let code = c.code()
+    return code >= 48 && code <= 57
+
+fn lex_is_alpha(c: Char) -> Bool:
+    let code = c.code()
+    if code >= 65 && code <= 90:
+        return true
+    if code >= 97 && code <= 122:
+        return true
+    return code >= 128
+
+fn lex_is_alnum(c: Char) -> Bool:
+    return lex_is_alpha(c) || lex_is_digit(c)
+
+// Digit value for radix literals, or -1 when not a digit letter.
+fn lex_digit_val(c: Char) -> Int:
+    let code = c.code()
+    if code >= 48 && code <= 57:
+        return code - 48
+    if code >= 97 && code <= 122:
+        return code - 87
+    if code >= 65 && code <= 90:
+        return code - 55
+    return -1
+
+pub fn is_keyword(name: String) -> Bool:
+    let keywords = ["fn", "let", "mut", "const", "struct", "enum", "trait", "impl", "match", "if", "elif", "else", "while", "for", "loop", "in", "return", "break", "continue", "import", "pub", "as", "unsafe", "extern", "comptime", "macro", "true", "false", "self", "Self", "type", "where", "async", "await"]
+    for kw in keywords:
+        if kw == name:
+            return true
+    return false
+
+// Expand Bone's scientific float text (1e+20, 1.5e-05) to the plain
+// decimal form Rust's f64 Display produces. Plain text, "inf", and
+// "NaN" pass through unchanged.
+fn lex_expand_float(s: String) -> String:
+    let chars = s.chars()
+    let mut e_idx = -1
+    let mut i = 0
+    while i < chars.len():
+        if chars[i] == 'e':
+            e_idx = i
+            break
+        i += 1
+    if e_idx < 0:
+        return s
+    let neg = chars[0] == '-'
+    let mut digits = ""
+    i = 0
+    while i < e_idx:
+        if chars[i] != '.' && chars[i] != '-':
+            digits += chars[i].to_string()
+        i += 1
+    i = e_idx + 1
+    let mut exp_neg = false
+    if chars[i] == '+':
+        i += 1
+    elif chars[i] == '-':
+        exp_neg = true
+        i += 1
+    let mut exp = 0
+    while i < chars.len():
+        exp = exp * 10 + (chars[i].code() - 48)
+        i += 1
+    if exp_neg:
+        exp = -exp
+    // Digits before the decimal point in plain form.
+    let point = exp + 1
+    let dchars = digits.chars()
+    let mut out = "-" if neg else ""
+    if point >= dchars.len():
+        out += digits
+        let mut z = point - dchars.len()
+        while z > 0:
+            out += "0"
+            z -= 1
+    elif point > 0:
+        i = 0
+        while i < dchars.len():
+            if i == point:
+                out += "."
+            out += dchars[i].to_string()
+            i += 1
+    else:
+        out += "0."
+        let mut z = -point
+        while z > 0:
+            out += "0"
+            z -= 1
+        out += digits
+    return out
+
+// Normalized float token text. The literal syntax is already valid
+// by construction, so a parse_float error means overflow, which
+// Rust's f64 parse turns into infinity.
+fn lex_float_text(clean: String) -> String:
+    let v = parse_float(clean).unwrap_or(parse_float("inf").unwrap())
+    return lex_expand_float(v.to_string())
+
+struct LexerState:
+    chars: Vec<Char>
+    pos: Int
+    line: Int
+    col: Int
+    file: String
+    tokens: Vec<ast.Token>
+    indent_stack: Vec<Int>
+    bracket_depth: Int
+    square_depth: Int
+    at_line_start: Bool
+    pending_newline: Bool
+    err: diag.Diag
+
+impl LexerState:
+    fn peek_at(self, offset: Int) -> Char:
+        let idx = self.pos + offset
+        if idx < self.chars.len():
+            return self.chars[idx]
+        return '\0'
+
+    fn peek(self) -> Char:
+        return self.peek_at(0)
+
+    fn peek2(self) -> Char:
+        return self.peek_at(1)
+
+    fn bump(mut self) -> Char:
+        let c = self.peek()
+        if c != '\0':
+            self.pos += 1
+            if c == '\n':
+                self.line += 1
+                self.col = 1
+            else:
+                self.col += 1
+        return c
+
+    fn set_err(mut self, line: Int, col: Int, code: String, message: String, hint: String):
+        self.err = diag.make(self.file, line, col, code, message, hint)
+
+    fn tab_err(mut self):
+        self.set_err(self.line, self.col, "E1001", "tab character is not allowed in Bone", "use 4 spaces per indent level; run `bone fmt` to fix indentation")
+
+    fn push_token(mut self, kind: String, text: String, line: Int, col: Int):
+        self.tokens.push(ast.Token(kind=kind, text=text, line=line, col=col, parts=[]))
+
+    fn push_str_token(mut self, line: Int, col: Int, parts: Vec<ast.StrPart>):
+        self.tokens.push(ast.Token(kind="str", text="", line=line, col=col, parts=parts))
+
+    // Flush a pending newline before a real token / indent change /
+    // EOF, avoiding leading and duplicate newlines.
+    fn flush_pending(mut self, line: Int, col: Int):
+        if self.pending_newline:
+            if self.tokens.len() > 0:
+                let last_kind = self.tokens[self.tokens.len() - 1].kind
+                if last_kind != "newline" && last_kind != "indent":
+                    self.push_token("newline", "", line, col)
+            self.pending_newline = false
+
+    fn run(mut self):
+        while true:
+            if self.at_line_start && self.bracket_depth == 0:
+                let r = self.handle_indent()
+                if r < 0:
+                    return
+                if r == 0:
+                    break
+                continue
+            let c = self.peek()
+            if c == '\0':
+                break
+            if c == '\n':
+                self.bump()
+                self.at_line_start = true
+                if self.bracket_depth == 0:
+                    self.pending_newline = true
+                continue
+            if c == ' ' || c == '\r':
+                self.bump()
+                continue
+            if c == '\t':
+                self.tab_err()
+                return
+            if c == '/' && self.peek2() == '/':
+                while self.peek() != '\n' && self.peek() != '\0':
+                    self.bump()
+                continue
+            if c == '/' && self.peek2() == '*':
+                if !self.block_comment():
+                    return
+                continue
+            // A real token on this line: flush pending newline first.
+            self.flush_pending(self.line, self.col)
+            if !self.token():
+                return
+        // EOF: newline + dedents.
+        let eof_line = self.line
+        let eof_col = self.col
+        self.flush_pending(eof_line, eof_col)
+        while self.indent_stack.len() > 1:
+            self.indent_stack.pop()
+            self.push_token("dedent", "", eof_line, eof_col)
+        self.push_token("eof", "", eof_line, eof_col)
+
+    // At start of a logical line. Returns 1 for a code line, 0 at
+    // EOF, -1 on error (self.err set).
+    fn handle_indent(mut self) -> Int:
+        while true:
+            let mut indent = 0
+            while true:
+                let c0 = self.peek()
+                if c0 == ' ':
+                    indent += 1
+                    self.bump()
+                elif c0 == '\t':
+                    self.tab_err()
+                    return -1
+                elif c0 == '\r':
+                    self.bump()
+                else:
+                    break
+            let c = self.peek()
+            if c == '\0':
+                return 0
+            if c == '\n':
+                self.bump()
+                continue
+            if c == '/' && self.peek2() == '/':
+                while self.peek() != '\n' && self.peek() != '\0':
+                    self.bump()
+                continue
+            if c == '/' && self.peek2() == '*':
+                // Block comment may span lines; if the rest of the
+                // line is only comment, treat it as blank.
+                if !self.block_comment():
+                    return -1
+                let mut p = self.pos
+                while p < self.chars.len() && (self.chars[p] == ' ' || self.chars[p] == '\r'):
+                    p += 1
+                if p >= self.chars.len() || self.chars[p] == '\n':
+                    continue
+                // Comment then code on the same line: fall through
+                // with the indent measured before the comment.
+            let span_line = self.line
+            let span_col = self.col
+            self.flush_pending(span_line, span_col)
+            let cur = self.indent_stack[self.indent_stack.len() - 1]
+            if indent > cur:
+                if indent % 4 != 0:
+                    self.set_err(span_line, span_col, "E1002", "indent is {indent} spaces, Bone uses 4 spaces per level", "indent this block by exactly 4 spaces more than its parent")
+                    return -1
+                // One INDENT per 4-space step beyond current.
+                let mut level = cur
+                while level < indent:
+                    level += 4
+                    self.indent_stack.push(level)
+                    self.push_token("indent", "", span_line, span_col)
+            elif indent < cur:
+                while self.indent_stack[self.indent_stack.len() - 1] > indent:
+                    self.indent_stack.pop()
+                    self.push_token("dedent", "", span_line, span_col)
+                if self.indent_stack[self.indent_stack.len() - 1] != indent:
+                    self.set_err(span_line, span_col, "E1003", "indent of {indent} spaces does not match any outer block", "align this line with the block it belongs to (multiples of 4 spaces)")
+                    return -1
+            self.at_line_start = false
+            return 1
+        return 0
+
+    fn block_comment(mut self) -> Bool:
+        let start_line = self.line
+        let start_col = self.col
+        self.bump()
+        self.bump()
+        let mut depth = 1
+        while depth > 0:
+            let c = self.peek()
+            if c == '\0':
+                self.set_err(start_line, start_col, "E1004", "unterminated block comment", "close the comment with */")
+                return false
+            if c == '/' && self.peek2() == '*':
+                depth += 1
+                self.bump()
+                self.bump()
+            elif c == '*' && self.peek2() == '/':
+                depth -= 1
+                self.bump()
+                self.bump()
+            else:
+                self.bump()
+        return true
+
+    fn starts_with_sym(self, sym: String) -> Bool:
+        let sc = sym.chars()
+        let mut i = 0
+        while i < sc.len():
+            if self.peek_at(i) != sc[i]:
+                return false
+            i += 1
+        return true
+
+    fn token(mut self) -> Bool:
+        let span_line = self.line
+        let span_col = self.col
+        let c = self.peek()
+        // Raw string r"..."
+        if c == 'r' && self.peek2() == '"':
+            self.bump()
+            self.bump()
+            let mut text = ""
+            while true:
+                let ch = self.peek()
+                if ch == '\0' || ch == '\n':
+                    self.set_err(span_line, span_col, "E1005", "unterminated raw string", "close the string with a double quote on the same line")
+                    return false
+                if ch == '"':
+                    self.bump()
+                    break
+                text += self.bump().to_string()
+            let mut parts: Vec<ast.StrPart> = []
+            parts.push(ast.StrPart(is_expr=false, text=text, line=0, col=0))
+            self.push_str_token(span_line, span_col, parts)
+            return true
+        if lex_is_alpha(c) || c == '_':
+            let mut name = ""
+            while lex_is_alnum(self.peek()) || self.peek() == '_':
+                name += self.bump().to_string()
+            // Macro call name! (but not !=)
+            if self.peek() == '!' && self.peek2() != '=':
+                name += self.bump().to_string()
+            self.push_token("ident", name, span_line, span_col)
+            return true
+        if lex_is_digit(c):
+            return self.number(span_line, span_col)
+        if c == '"':
+            return self.lex_string(span_line, span_col)
+        if c == '\'':
+            return self.char_lit(span_line, span_col)
+        // Symbols, longest first.
+        let syms = ["..=", "...", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", ".."]
+        for sym in syms:
+            if self.starts_with_sym(sym):
+                let mut i = 0
+                while i < sym.len():
+                    self.bump()
+                    i += 1
+                self.push_token("sym", sym, span_line, span_col)
+                return true
+        let singles = "()[]\{\},:.<>=+-*/%&|^!~?#;@"
+        let mut is_single = false
+        for sc in singles:
+            if sc == c:
+                is_single = true
+        if is_single:
+            self.bump()
+            if c == '(' || c == '[' || c == '{':
+                self.bracket_depth += 1
+                if c == '[':
+                    self.square_depth += 1
+            elif c == ')' || c == ']' || c == '}':
+                self.bracket_depth -= 1
+                if c == ']':
+                    self.square_depth -= 1
+            if c == ';' && self.square_depth == 0:
+                self.set_err(span_line, span_col, "E1006", "semicolons are not used in Bone", "remove the ';' — one statement per line")
+                return false
+            self.push_token("sym", c.to_string(), span_line, span_col)
+            return true
+        self.set_err(span_line, span_col, "E1007", "unexpected character '{c}'", "remove this character or check for a typo")
+        return false
+
+    fn number(mut self, span_line: Int, span_col: Int) -> Bool:
+        let p2 = self.peek2()
+        if self.peek() == '0' && (p2 == 'x' || p2 == 'X' || p2 == 'b' || p2 == 'B' || p2 == 'o' || p2 == 'O'):
+            let mut radix = 8
+            if p2 == 'x' || p2 == 'X':
+                radix = 16
+            elif p2 == 'b' || p2 == 'B':
+                radix = 2
+            self.bump()
+            self.bump()
+            let mut digits = ""
+            while lex_is_alnum(self.peek()) || self.peek() == '_':
+                digits += self.bump().to_string()
+            let mut value = 0
+            let mut seen = false
+            let mut valid = true
+            for ch in digits:
+                if ch == '_':
+                    continue
+                seen = true
+                let d = lex_digit_val(ch)
+                if d < 0 || d >= radix:
+                    valid = false
+                    break
+                if value > (9223372036854775807 - d) / radix:
+                    valid = false
+                    break
+                value = value * radix + d
+            if !seen:
+                valid = false
+            if !valid:
+                // Message mirrors the Rust format bug: the radix
+                // number is printed where the x/b/o letter belongs.
+                self.set_err(span_line, span_col, "E1008", "invalid integer literal '0{radix}{digits}'", "check the digits for this number base")
+                return false
+            self.push_token("int", value.to_string(), span_line, span_col)
+            return true
+        let mut text = ""
+        let mut is_float = false
+        while lex_is_digit(self.peek()) || self.peek() == '_':
+            text += self.bump().to_string()
+        // Fraction: '.' followed by a digit (not the range ..).
+        if self.peek() == '.' && lex_is_digit(self.peek2()):
+            is_float = true
+            text += self.bump().to_string()
+            while lex_is_digit(self.peek()) || self.peek() == '_':
+                text += self.bump().to_string()
+        let e = self.peek()
+        if e == 'e' || e == 'E':
+            let save_pos = self.pos
+            let save_line = self.line
+            let save_col = self.col
+            let mut exp = ""
+            exp += self.bump().to_string()
+            if self.peek() == '+' || self.peek() == '-':
+                exp += self.bump().to_string()
+            if lex_is_digit(self.peek()):
+                is_float = true
+                text += exp
+                while lex_is_digit(self.peek()) || self.peek() == '_':
+                    text += self.bump().to_string()
+            else:
+                self.pos = save_pos
+                self.line = save_line
+                self.col = save_col
+        let mut clean = ""
+        for ch in text:
+            if ch != '_':
+                clean += ch.to_string()
+        if is_float:
+            self.push_token("float", lex_float_text(clean), span_line, span_col)
+            return true
+        let mut value = 0
+        for ch in clean:
+            let d = ch.code() - 48
+            if value > (9223372036854775807 - d) / 10:
+                self.set_err(span_line, span_col, "E1008", "integer literal '{text}' is too large for Int (64-bit)", "Int holds -9223372036854775808..9223372036854775807")
+                return false
+            value = value * 10 + d
+        self.push_token("int", value.to_string(), span_line, span_col)
+        return true
+
+    // Current char is the backslash. On error self.err is set and
+    // the returned char is NUL (a valid escape can also yield NUL,
+    // so callers must check self.err).
+    fn escape(mut self, span_line: Int, span_col: Int) -> Char:
+        self.bump()
+        let c = self.bump()
+        if c == 'n':
+            return '\n'
+        if c == 't':
+            return '\t'
+        if c == 'r':
+            return '\r'
+        if c == '0':
+            return '\0'
+        if c == '\\':
+            return '\\'
+        if c == '"':
+            return '"'
+        if c == '\'':
+            return '\''
+        if c == '{':
+            return '{'
+        if c == '}':
+            return '}'
+        if c == 'u':
+            if self.peek() != '{':
+                self.set_err(span_line, span_col, "E1009", "expected \\u\{...} unicode escape", "")
+                return '\0'
+            self.bump()
+            let mut hex = ""
+            while self.peek() != '}' && self.peek() != '\0':
+                hex += self.bump().to_string()
+            if self.peek() == '}':
+                self.bump()
+            let hchars = hex.chars()
+            let mut i = 0
+            // Rust's u32::from_str_radix accepts a leading '+'.
+            if i < hchars.len() && hchars[0] == '+':
+                i = 1
+            let mut v = 0
+            let mut valid = i < hchars.len()
+            while valid && i < hchars.len():
+                let d = lex_digit_val(hchars[i])
+                if d < 0 || d >= 16:
+                    valid = false
+                elif v > (4294967295 - d) / 16:
+                    valid = false
+                else:
+                    v = v * 16 + d
+                i += 1
+            if !valid:
+                self.set_err(span_line, span_col, "E1009", "invalid unicode escape \\u\{{hex}}", "")
+                return '\0'
+            if v > 1114111 || (v >= 55296 && v <= 57343):
+                self.set_err(span_line, span_col, "E1009", "\\u\{{hex}} is not a valid character", "")
+                return '\0'
+            return v as Char
+        self.set_err(span_line, span_col, "E1009", "unknown escape '\\{c}'", "valid escapes: \\n \\t \\r \\\\ \\\" \\' \\\{ \\\} \\u\{...}")
+        return '\0'
+
+    fn lex_string(mut self, span_line: Int, span_col: Int) -> Bool:
+        self.bump()
+        let mut parts: Vec<ast.StrPart> = []
+        let mut text = ""
+        while true:
+            let c = self.peek()
+            if c == '\0' || c == '\n':
+                self.set_err(span_line, span_col, "E1010", "unterminated string", "close the string with a double quote on the same line")
+                return false
+            if c == '"':
+                self.bump()
+                break
+            if c == '\\':
+                let ch = self.escape(span_line, span_col)
+                if !diag.is_ok(self.err):
+                    return false
+                text += ch.to_string()
+                continue
+            if c == '{':
+                // Interpolation {expr}
+                if text != "":
+                    parts.push(ast.StrPart(is_expr=false, text=text, line=0, col=0))
+                    text = ""
+                let expr_line = self.line
+                let expr_col = self.col
+                self.bump()
+                let mut depth = 1
+                let mut src = ""
+                while true:
+                    let ch = self.peek()
+                    if ch == '\0' || ch == '\n':
+                        self.set_err(span_line, span_col, "E1011", "unterminated string interpolation", "close the interpolation with }")
+                        return false
+                    if ch == '\\' && self.peek2() == '"':
+                        // \" inside interpolation starts an inner string.
+                        self.bump()
+                        self.bump()
+                        src += "\""
+                        while true:
+                            if self.peek() == '\\' && self.peek2() == '"':
+                                self.bump()
+                                self.bump()
+                                src += "\""
+                                break
+                            if self.peek() == '\0' || self.peek() == '\n':
+                                break
+                            src += self.bump().to_string()
+                        continue
+                    if ch == '"':
+                        // String inside interpolation: copy verbatim.
+                        src += self.bump().to_string()
+                        while self.peek() != '"' && self.peek() != '\0' && self.peek() != '\n':
+                            if self.peek() == '\\':
+                                src += self.bump().to_string()
+                            src += self.bump().to_string()
+                        if self.peek() == '"':
+                            src += self.bump().to_string()
+                        continue
+                    if ch == '{':
+                        depth += 1
+                    if ch == '}':
+                        depth -= 1
+                        if depth == 0:
+                            self.bump()
+                            break
+                    src += self.bump().to_string()
+                parts.push(ast.StrPart(is_expr=true, text=src, line=expr_line, col=expr_col))
+                continue
+            text += self.bump().to_string()
+        if text != "" || parts.len() == 0:
+            parts.push(ast.StrPart(is_expr=false, text=text, line=0, col=0))
+        self.push_str_token(span_line, span_col, parts)
+        return true
+
+    fn char_lit(mut self, span_line: Int, span_col: Int) -> Bool:
+        self.bump()
+        let mut c = '\0'
+        if self.peek() == '\\':
+            c = self.escape(span_line, span_col)
+            if !diag.is_ok(self.err):
+                return false
+        else:
+            let ch = self.bump()
+            if ch == '\n' || ch == '\0':
+                self.set_err(span_line, span_col, "E1012", "unterminated character literal", "")
+                return false
+            c = ch
+        if self.peek() != '\'':
+            self.set_err(span_line, span_col, "E1012", "character literal must hold exactly one character", "use double quotes for strings: \"ab\"")
+            return false
+        self.bump()
+        self.push_token("char", c.to_string(), span_line, span_col)
+        return true
+
+pub fn lex(src: String, file: String) -> ast.LexResult:
+    let mut lx = LexerState(chars=src.chars(), pos=0, line=1, col=1, file=file, tokens=[], indent_stack=[0], bracket_depth=0, square_depth=0, at_line_start=true, pending_newline=false, err=diag.ok_diag())
+    lx.run()
+    return ast.LexResult(tokens=lx.tokens, diag=lx.err)

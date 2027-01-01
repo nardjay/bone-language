@@ -1,0 +1,5 @@
+fn f() -> Int:
+    return "nope"
+
+fn main():
+    println(f())

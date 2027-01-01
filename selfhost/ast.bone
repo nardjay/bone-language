@@ -1,0 +1,172 @@
+// Arena AST + token types for the Bone-written frontend (Stage 1).
+//
+// Design: Bone has no borrow checker and closures capture by value, so
+// the AST is an arena: Vec<Node> plus Int indices instead of recursive
+// boxed types. Every construct is one Node; `kids` are node indices
+// whose meaning depends on `kind` (documented below), `names` holds
+// plain string lists (generic params, macro params, attribute args).
+//
+// Node kinds and kid layout (parser.bone builds these, checker.bone
+// and the Rust `dump-ast` parity mode produce/consume the same shape):
+//
+//   program     kids = decls
+//   import      name = dotted path, text = alias or ""
+//   fn          name, text = "unsafe" or "", kids = [generics, params,
+//               ret-or-none, body-block-or-none]; attrs in names as
+//               "attr:name" / "attr:name=arg"
+//   generics    kids = generic nodes (name, names = trait bounds)
+//   params      kids = param nodes
+//   param       name ("self" / "mut self" / plain), kids = [type-or-none,
+//               default-or-none]
+//   struct      name, kids = [generics, field...]
+//   field       name, is_pub, kids = [type]
+//   enum        name, kids = [generics, variant...]
+//   variant     name, kids = [field...] (payload; field name may be "")
+//   trait       name, kids = [generics, fn...]
+//   impl        name = type name (dotted), text = trait name or "",
+//               kids = [generics, fn...]
+//   const       name, kids = [type-or-none, value]
+//   extern      name = library, kids = [fn...]
+//   macro       name, names = params, kids = [body expr]
+//   block       kids = stmts
+//   let         text = "mut" or "", kids = [pattern, type-or-none, value]
+//   letelse     kids = [pattern, value, else-block]
+//   assign      text = op ("", "+", "-", "*", "/", "%"),
+//               kids = [target, value]
+//   if          kids = [cond, then-block, elif..., else-block-or-none]
+//   elif        kids = [cond, block]
+//   iflet       kids = [pattern, value, then-block, else-block-or-none]
+//   while       name = label or "", kids = [cond, block]
+//   whilelet    name = label or "", kids = [pattern, value, block]
+//   for         name = label or "", kids = [pattern, iter, block]
+//   loop        name = label or "", kids = [block]
+//   match       kids = [scrut, arm...]
+//   arm         kids = [pattern, guard-or-none, block]
+//   return      kids = [expr-or-none]
+//   break       name = label or ""
+//   continue    name = label or ""
+//   unsafe      kids = [block]
+//   comptime    kids = [block]           (statement form)
+//   exprstmt    kids = [expr]
+//   pat_wild / pat_bind(name) / pat_int(text) / pat_float(text) /
+//   pat_str(text) / pat_bool(text) / pat_char(text) /
+//   pat_range(text = "lo..hi" or "lo..=hi") / pat_or(kids) /
+//   pat_variant(name = dotted path, kids = bindings) / pat_tuple(kids)
+//   int(text) float(text, raw literal) bool(text) char(text)
+//   str         kids = strpart nodes
+//   strpart     text = literal text, or kids = [expr] for interpolation
+//   ident(name)   (dotted access is field/method chains, as in Rust)
+//   binary      name = op, kids = [lhs, rhs]
+//   unary       name = op, kids = [expr]
+//   call        kids = [callee, arg...]
+//   arg         name = arg name or ".." or "", kids = [value]
+//   method      name, kids = [recv, arg...]
+//   field       name, kids = [recv]      (field access expression)
+//   index       kids = [recv, index]
+//   vec / tuple kids = items
+//   map         kids = pair nodes; pair kids = [key, value]
+//   closure     kids = [params, body expr]
+//   ternary     kids = [value, cond, else]
+//   range       text = ".." or "..=", kids = [lo, hi]
+//   matchexpr   kids = [scrut, arm...]
+//   cast        kids = [expr, type]
+//   try         kids = [expr]
+//   ref         text = "mut" or "", kids = [expr]
+//   deref       kids = [expr]  (struct update is a call with a ".." arg)
+//   asm         text = asm string
+//   comptime_expr kids = [block]
+//   sizeof / alignof  kids = [type]
+//   type        name = display form ("Int", "Vec", "a.Point", "Ptr",
+//               "PtrMut", "Ref", "RefMut", "Array", "Slice", "Tuple",
+//               "Fn", "Unit", "Never"), text = array length or "",
+//               kids = type arguments (Fn: params then return last)
+//   none        placeholder for an absent optional child
+//
+// `module` is the defining module ("" for main), set by the loader.
+// `is_pub` mirrors pub visibility. Dump format (parity with the Rust
+// compiler's dump-ast): (kind[!][@module] "name" "text" kid...)
+// where ! marks is_pub and @module appears only when module != "".
+
+import diag
+
+pub struct Node:
+    pub kind: String
+    pub name: String
+    pub text: String
+    pub module: String
+    pub file: String
+    pub line: Int
+    pub col: Int
+    pub is_pub: Bool
+    pub kids: Vec<Int>
+    pub names: Vec<String>
+
+pub struct Arena:
+    pub nodes: Vec<Node>
+
+impl Arena:
+    pub fn add(mut self, kind: String, name: String, text: String, file: String, line: Int, col: Int) -> Int:
+        self.nodes.push(Node(kind=kind, name=name, text=text, module="", file=file, line=line, col=col, is_pub=false, kids=[], names=[]))
+        return self.nodes.len() - 1
+
+    pub fn add_kid(mut self, parent: Int, child: Int):
+        self.nodes[parent].kids.push(child)
+
+    pub fn set_kids(mut self, parent: Int, kids: Vec<Int>):
+        self.nodes[parent].kids = kids
+
+    pub fn none_node(mut self, file: String, line: Int, col: Int) -> Int:
+        return self.add("none", "", "", file, line, col)
+
+    pub fn dump(self, idx: Int) -> String:
+        let n = self.nodes[idx]
+        let mut out = "(" + n.kind
+        if n.is_pub:
+            out += "!"
+        if n.module != "":
+            out += "@" + n.module
+        out += " " + diag.json_escape(n.name)
+        out += " " + diag.json_escape(n.text)
+        for name in n.names:
+            out += " [" + diag.json_escape(name) + "]"
+        for kid in n.kids:
+            out += " " + self.dump(kid)
+        out += ")"
+        return out
+
+// ---- tokens (lexer.bone produces, parser.bone consumes) ----
+// kind: "ident" "int" "float" "str" "char" "sym" "newline" "indent"
+//       "dedent" "eof". text: ident/sym text, int value as decimal
+//       string, float raw literal, char as string, "" otherwise.
+// For "str", parts holds literal/interpolation pieces in order.
+
+pub struct StrPart:
+    pub is_expr: Bool
+    pub text: String
+    pub line: Int
+    pub col: Int
+
+pub struct Token:
+    pub kind: String
+    pub text: String
+    pub line: Int
+    pub col: Int
+    pub parts: Vec<StrPart>
+
+pub struct LexResult:
+    pub tokens: Vec<Token>
+    pub diag: diag.Diag
+
+pub struct ParseResult:
+    pub arena: Arena
+    pub root: Int
+    pub diag: diag.Diag
+
+pub fn token_dump(t: Token) -> String:
+    let mut out = "{t.kind} {diag.json_escape(t.text)} {t.line}:{t.col}"
+    for part in t.parts:
+        if part.is_expr:
+            out += " expr{diag.json_escape(part.text)}@{part.line}:{part.col}"
+        else:
+            out += " text{diag.json_escape(part.text)}"
+    return out

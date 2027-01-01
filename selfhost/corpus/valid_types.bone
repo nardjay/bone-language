@@ -1,0 +1,42 @@
+struct Box<T>:
+    value: T
+
+trait Named:
+    fn name(self) -> String
+    fn shout(self) -> String:
+        return self.name().upper() + "!"
+
+struct Hero:
+    title: String
+    scores: Vec<Vec<Int>>
+
+impl Named for Hero:
+    fn name(self) -> String:
+        return self.title
+
+enum Shape:
+    Circle(radius: Float)
+    Rect(w: Float, h: Float)
+    Point
+
+fn area(s: Shape) -> Float:
+    match s:
+        Shape.Circle(r):
+            return 3.14159 * r * r
+        Shape.Rect(w, h):
+            return w * h
+        Shape.Point:
+            return 0.0
+
+fn identity<T>(x: T) -> T:
+    return x
+
+fn main():
+    let hero = Hero(title="bone", scores=[[1, 2], [3]])
+    println(hero.shout())
+    println(area(Shape.Circle(2.0)))
+    println(identity(Box(value=7)).value)
+    let pair: (Int, String) = (1, "one")
+    println(pair.1)
+    let arr: [Int; 3] = [1, 2, 3]
+    println(arr[0])

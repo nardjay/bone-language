@@ -634,6 +634,11 @@ impl Checker {
                         rt.clone()
                     }
                     "join" => {
+                        if !matches!(elem, Type::StringT) {
+                            return Err(Diagnostic::new(span.clone(), "E3112",
+                                format!("join works on Vec<String>, found Vec<{}>", elem.display()))
+                                .hint("convert the elements to String first, e.g. with map(|x| x.to_string())"));
+                        }
                         self.arg_tys(args, &[Type::StringT], span, name)?;
                         Type::StringT
                     }

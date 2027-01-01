@@ -1,0 +1,14 @@
+enum Event:
+    Damage(amount: Int)
+    Heal(amount: Int)
+    LevelUp
+
+fn apply(e: Event) -> Int:
+    match e:
+        Event.Damage(a):
+            return a
+        Event.Heal(a):
+            return a
+
+fn main():
+    println(apply(Event.LevelUp))

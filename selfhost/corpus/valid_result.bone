@@ -1,0 +1,22 @@
+fn maybe_div(a: Int, b: Int) -> Result<Int, String>:
+    if b == 0:
+        return Err("div by zero")
+    return Ok(a / b)
+
+fn compute() -> Result<Int, String>:
+    let x = maybe_div(10, 2)?
+    return Ok(x + 1)
+
+fn main():
+    println(compute().unwrap_or(0))
+    let o: Option<Int> = Some(5)
+    if let Some(v) = o:
+        println(v)
+    let Some(w) = o else:
+        panic("missing")
+    println(w)
+    let grade = match 85:
+        90..100: "A"
+        80..89: "B"
+        _: "C"
+    println(grade)

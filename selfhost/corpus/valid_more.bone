@@ -1,0 +1,45 @@
+#[deprecated("use new_fn")]
+fn old_fn() -> Int:
+    return 1
+
+fn new_fn() -> Int:
+    return 2
+
+trait Show:
+    fn show(self) -> String
+
+fn render(x: Tag) -> String:
+    return x.show()
+
+struct Tag:
+    text: String
+
+impl Show for Tag:
+    fn show(self) -> String:
+        return self.text
+
+unsafe fn raw() -> Int:
+    return 7
+
+fn main():
+    let f = |x: Int| x * 3
+    let g: fn(Int) -> Int = f
+    println(g(4))
+    println(render(Tag(text="hi")))
+    println(new_fn())
+    let mut i = 0
+    loop done:
+        i += 1
+        if i < 3:
+            continue done
+        break done
+    match i:
+        1 | 2:
+            println("small")
+        n if n > 10:
+            println("big")
+        _:
+            println("mid {i}")
+    let t = (1, "two", true)
+    println(t.0)
+    println(t.2)

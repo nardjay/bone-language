@@ -1,0 +1,7 @@
+struct Player:
+    name: String
+    hp: Int
+
+fn main():
+    let p = Player(name="Elon")
+    println(p.hp)

@@ -106,10 +106,13 @@ In `examples/`: `hello`, `player` (struct/enum/match), `calculator` (args),
 
 ## Self-hosting roadmap
 
-Stage 0 (this release): compiler written in Rust. Stage 1: rewrite the Bone
-compiler in Bone (FFI to Cranelift first, later Bone-written native codegen).
-Stage 2: Bone compiler compiles itself, full tests + fixed-point check.
-Stage 3: Rust retired to a frozen seed.
+Stage 0 (this release): compiler written in Rust. Stage 1 (done, frontend):
+lexer, parser, AST, diagnostics, module loader, and a core type checker
+written in Bone under `selfhost/`, verified against Stage 0 by a parity
+harness (141/141 comparisons; see `selfhost/README.md`). Codegen is still
+Rust + Cranelift. Stage 2: Bone-written codegen, then the Bone compiler
+compiles itself with a fixed-point check. Stage 3: Rust retired to a
+frozen seed.
 
 ## Name note
 

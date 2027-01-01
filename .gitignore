@@ -1,6 +1,7 @@
 # Build output
 /target
 /bone
+/selfhost/bone-frontend
 *.zip
 /out/
 

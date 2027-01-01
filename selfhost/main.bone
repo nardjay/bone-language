@@ -1,0 +1,67 @@
+// Bone-written compiler frontend CLI (self-host Stage 1).
+//
+//   bone-frontend tokens <file.bone>   print lexer tokens
+//   bone-frontend ast <file.bone>      print AST S-expression
+//   bone-frontend check <file.bone> [--json]
+//   bone-frontend <file.bone> [--json] same as check
+//
+// Output formats match Stage 0 `bone dump-tokens` / `bone dump-ast` /
+// `bone check --json` so selfhost/parity.py can diff them directly.
+// This is a frontend only: no codegen yet (Stage 1), so it cannot
+// compile programs to executables — that is still the Rust compiler.
+
+import ast
+import checker
+import diag
+import lexer
+import loader
+import std.file
+
+fn report_error(d: diag.Diag, json: Bool) -> Int:
+    if json:
+        println("\{\"ok\":false,\"diagnostics\":[{diag.to_json(d)}]\}")
+    else:
+        eprintln(diag.display(d))
+    return 1
+
+fn main(args: Vec<String>) -> Int:
+    let mut mode = "check"
+    let mut path = ""
+    let mut json = false
+    for arg in args:
+        if arg == "--json":
+            json = true
+        elif arg == "tokens" or arg == "ast" or arg == "check":
+            mode = arg
+        elif path == "":
+            path = arg
+        else:
+            eprintln("usage: bone-frontend [tokens|ast|check] <file.bone> [--json]")
+            return 1
+    if path == "":
+        eprintln("usage: bone-frontend [tokens|ast|check] <file.bone> [--json]")
+        return 1
+    if mode == "tokens":
+        let src_result = file.read(path)
+        if src_result.is_err():
+            return report_error(diag.make(path, 1, 1, "E4001", "cannot open file {path}", "check the path exists"), json)
+        let result = lexer.lex(src_result.unwrap(), path)
+        if not diag.is_ok(result.diag):
+            return report_error(result.diag, json)
+        for token in result.tokens:
+            println(ast.token_dump(token))
+        return 0
+    let loaded = loader.load(path)
+    if not diag.is_ok(loaded.diag):
+        return report_error(loaded.diag, json)
+    if mode == "ast":
+        println(loaded.arena.dump(loaded.root))
+        return 0
+    let d = checker.check(loaded.arena, loaded.root)
+    if not diag.is_ok(d):
+        return report_error(d, json)
+    if json:
+        println("\{\"ok\":true,\"diagnostics\":[]\}")
+    else:
+        println("{path}: ok")
+    return 0

@@ -101,7 +101,9 @@ implemented and tested, a real documented subset, or listed as not-yet.
 
 ## Not yet (roadmap, not in v0.1.0)
 
-- Self-hosting (Stage 1–3, see README) — the current compiler is Rust (Stage 0)
+- Self-hosting Stage 2–3 — Stage 1 frontend (lexer/parser/checker in
+  Bone, `selfhost/`, parity-verified vs Stage 0) is done; codegen is
+  still Rust + Cranelift, so Bone does not yet compile itself
 - Full inline assembly per target
 - Full comptime (arbitrary code at compile time)
 - Dynamic trait objects, async, threads, networking stdlib

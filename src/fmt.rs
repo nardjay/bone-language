@@ -51,6 +51,7 @@ fn fix_commas(line: &str) -> String {
     let mut out = String::new();
     let mut chars = line.chars().peekable();
     let mut in_str = false;
+    let mut in_char = false;
     let mut prev = '\0';
     while let Some(c) = chars.next() {
         if in_str {
@@ -62,6 +63,25 @@ fn fix_commas(line: &str) -> String {
             } else if c == '"' {
                 in_str = false;
             }
+            prev = c;
+            continue;
+        }
+        if in_char {
+            out.push(c);
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            } else if c == '\'' {
+                in_char = false;
+            }
+            prev = c;
+            continue;
+        }
+        if c == '\'' {
+            // char literal: copy verbatim (',' and '"' are not syntax)
+            in_char = true;
+            out.push(c);
             prev = c;
             continue;
         }
@@ -123,6 +143,17 @@ mod tests {
         let src = "\n\nfn main():\n\tprintln(1)\n\n\n\n";
         let out = format_source(src);
         assert_eq!(out, "fn main():\n    println(1)\n");
+    }
+    #[test]
+    fn char_literal_commas_untouched() {
+        // Regression (self-host Stage 1): fmt rewrote ',' to ', ',
+        // breaking the literal; '"' char literals also toggled in_str.
+        let src = "fn main():\n    let a = ','\n    let b = '\"'\n    let c = [1,2]\n";
+        let out = format_source(src);
+        assert!(out.contains("let a = ','"), "{}", out);
+        assert!(out.contains("let b = '\"'"), "{}", out);
+        assert!(out.contains("[1, 2]"), "{}", out);
+        assert_eq!(out, format_source(&out));
     }
     #[test]
     fn string_commas_untouched() {

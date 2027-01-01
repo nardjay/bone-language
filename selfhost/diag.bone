@@ -1,0 +1,55 @@
+// Diagnostics for the Bone-written frontend (self-host Stage 1).
+// Mirrors src/diag.rs: file:line:column, error code, message, hint,
+// and the same JSON shape as `bone check --json`.
+
+pub struct Diag:
+    pub file: String
+    pub line: Int
+    pub col: Int
+    pub code: String
+    pub message: String
+    pub hint: String
+
+// The empty diagnostic (code == "") means "no error".
+pub fn ok_diag() -> Diag:
+    return Diag(file="", line=0, col=0, code="", message="", hint="")
+
+pub fn make(file: String, line: Int, col: Int, code: String, message: String, hint: String) -> Diag:
+    return Diag(file=file, line=line, col=col, code=code, message=message, hint=hint)
+
+pub fn is_ok(d: Diag) -> Bool:
+    return d.code == ""
+
+pub fn json_escape(s: String) -> String:
+    let mut out = "\""
+    for ch in s:
+        let code = ch.code()
+        if ch == '"':
+            out += "\\\""
+        elif ch == '\\':
+            out += "\\\\"
+        elif ch == '\n':
+            out += "\\n"
+        elif ch == '\r':
+            out += "\\r"
+        elif ch == '\t':
+            out += "\\t"
+        elif code < 32:
+            out += "\\u00"
+            let hex = "0123456789abcdef"
+            out += hex[code / 16].to_string()
+            out += hex[code % 16].to_string()
+        else:
+            out += ch.to_string()
+    out += "\""
+    return out
+
+pub fn to_json(d: Diag) -> String:
+    let hint_json = "null" if d.hint == "" else json_escape(d.hint)
+    return "\{\"file\":{json_escape(d.file)},\"line\":{d.line},\"column\":{d.col},\"code\":{json_escape(d.code)},\"message\":{json_escape(d.message)},\"hint\":{hint_json}\}"
+
+pub fn display(d: Diag) -> String:
+    let mut out = "{d.file}:{d.line}:{d.col}: error[{d.code}]: {d.message}"
+    if d.hint != "":
+        out += "\n  hint: {d.hint}"
+    return out

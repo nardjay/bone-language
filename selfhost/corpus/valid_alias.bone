@@ -1,0 +1,5 @@
+import helper as h
+
+fn main():
+    let p: h.Point = h.origin()
+    println(p.x)

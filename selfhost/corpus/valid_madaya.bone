@@ -1,0 +1,19 @@
+#[repr(C)]
+struct Header:
+    magic: U32
+    version: U16
+    flags: U16
+
+extern "C":
+    fn strlen(s: *Byte) -> Int
+
+fn main():
+    let mut hp = 100
+    unsafe:
+        let p: *mut Int = ptr_mut_of(hp)
+        *p = 9999
+        asm!("nop")
+        println(strlen("hello".as_ptr()))
+    println(hp)
+    println(size_of<Header>())
+    println(align_of<Header>())

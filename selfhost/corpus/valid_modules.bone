@@ -1,0 +1,9 @@
+import helper
+
+struct Point:
+    name: String
+
+fn main():
+    let p: helper.Point = helper.origin()
+    let mine = Point(name="mine")
+    println("{p.x} {p.y} {mine.name}")

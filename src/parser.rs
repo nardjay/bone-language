@@ -212,6 +212,30 @@ impl Parser {
         Ok(attrs)
     }
 
+
+    /// Consume a closing '>' of a generic argument list. The lexer emits
+    /// '>>' as one shift token, so nested generics like Vec<Vec<Int>>
+    /// arrive as a single '>>': split it, consuming one '>' and leaving
+    /// the other for the outer list.
+    fn eat_gt(&mut self) -> bool {
+        if self.at_sym(">") {
+            self.bump();
+            true
+        } else if self.at_sym(">>") {
+            let span = self.span();
+            self.tokens[self.pos] = Token { tok: Tok::Sym(">".to_string()), span };
+            true
+        } else {
+            false
+        }
+    }
+    fn expect_gt(&mut self) -> BResult<()> {
+        if self.eat_gt() {
+            Ok(())
+        } else {
+            Err(self.err_here(&format!("expected '>', found {}", self.describe())))
+        }
+    }
     fn generics(&mut self) -> BResult<Vec<(String, Vec<String>)>> {
         let mut out = Vec::new();
         if self.eat_sym("<") {
@@ -237,7 +261,7 @@ impl Parser {
                     break;
                 }
             }
-            self.expect_sym(">")?;
+            self.expect_gt()?;
         }
         Ok(out)
     }
@@ -994,7 +1018,7 @@ impl Parser {
                     break;
                 }
             }
-            self.expect_sym(">")?;
+            self.expect_gt()?;
         }
         Ok(match (name.as_str(), args.len()) {
             ("Int", 0) => Type::Int,
@@ -1398,7 +1422,7 @@ impl Parser {
                     self.bump();
                     self.expect_sym("<")?;
                     let ty = self.type_()?;
-                    self.expect_sym(">")?;
+                    self.expect_gt()?;
                     self.expect_sym("(")?;
                     self.expect_sym(")")?;
                     return Ok(Expr::new(
