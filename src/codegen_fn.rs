@@ -1006,13 +1006,14 @@ impl<'a> FnGen<'a> {
             "Some" | "Ok" => return 1,
             _ => {}
         }
-        let enum_name = if path.len() >= 2 {
-            path[path.len() - 2].clone()
-        } else {
-            match ty {
-                Type::Named(n, _) => n.clone(),
-                _ => return 0,
-            }
+        // The scrutinee type carries the canonical enum name; the pattern
+        // path is source form (Color.Red, a.Color.Red) and its enum
+        // segment alone cannot distinguish same-named enums. The checker
+        // already verified the pattern enum matches the scrutinee.
+        let enum_name = match ty {
+            Type::Named(n, _) if self.cg.checked.enums.contains_key(n) => n.clone(),
+            _ if path.len() >= 2 => path[path.len() - 2].clone(),
+            _ => return 0,
         };
         if let Some(info) = self.cg.checked.enums.get(&enum_name) {
             for (i, (v, _)) in info.variants.iter().enumerate() {

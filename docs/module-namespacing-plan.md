@@ -67,122 +67,136 @@ Known residual limits of the fn implementation:
   registers qualifier `player`; it does not bring `heal` into unqualified
   scope beyond the unique-`pub` fallback.
 
-## Deferred: types, traits, methods, consts, macros, externs
+## Implemented: types, traits, and methods are namespaced by module
 
-These still share one global namespace. Duplicate type names across
-modules are still an error (`type 'Point' is already defined`); duplicate
-macro/extern/trait/const names silently overwrite (last wins) — that
-silent overwrite should become an error or namespacing, not stay.
+Duplicate struct/enum/trait names in different modules now work,
+including same-name types in the main module and a module. Summary of
+the change (following the design below, which is kept as history):
 
-### Why types were not done in the same pass (blocker evidence)
+- Canonical type identity is `module::Name` (main module: `::Name`) in
+  `Type::Named`; source syntax is `module.Name` / `game.player.Player`
+  in annotations, struct literals, impl headers (`impl a.Show for
+  b.Point:`), trait bounds (`T: a.Show`), `size_of<a.Header>()`, and
+  patterns (`a.Color.Red`). Diagnostics and `to_string` show the
+  `module.Name` form, never the canonical form
+  (`display_type_name` in `src/ast.rs`).
+- Checker tables are keyed by canonical name: `structs`/`enums`/
+  `traits`, `trait_impls` by (canonical trait, canonical type),
+  `methods` by (canonical type, method). A duplicate type/trait in the
+  *same* module is still an error. Impl headers are resolved after all
+  decls are collected, so an impl may precede its type.
+- Resolution (`resolve_type_in` / `resolve_trait_in`) mirrors fns:
+  unqualified = own module, then main module, then a unique `pub`
+  candidate; several `pub` candidates is an ambiguity error with a
+  qualify hint; only private candidates (or a qualified private type)
+  is a private error. Canonicalization (`canon_type_in`) rewrites every
+  source type in struct/enum fields, fn/trait/impl/extern signatures,
+  let annotations, casts, closure params, and `size_of`/`align_of`
+  (the latter via `Annotations.sizeof_types` for codegen layout) in the
+  module where it was written. Generic parameters are never rewritten.
+- Passing module A's `Point` where module B's `Point` is expected is a
+  type error naming both (`expected a.Point, found b.Point`).
+  Exhaustiveness is per canonical enum; arms for another module's enum
+  are an error, not coverage. Private-field construction from another
+  module is now also an error (was a silent privacy hole).
+- Method symbols are injective: `bone_method_q{len}_{escaped}_{name}`
+  over the canonical type key (`method_symbol` in `src/ast.rs`, same
+  escaping as fns plus `:` as `_c`); codegen distinguishes methods from
+  qualified fn calls by the `Resolved` variant, not symbol prefix.
+  Qualified struct literals (`a.Point(x=1)`) reach codegen as a Method
+  expr with `Resolved::StructCtor`. Trait default methods are copied
+  per canonical type and checked in the trait's module; generic impls
+  (`impl<T> Box<T>`) substitute receiver type arguments at dispatch
+  (this also fixed generic-impl methods, which previously failed with
+  "unknown type 'T'").
+- Tests: `duplicate_struct_names_across_modules`,
+  `duplicate_enum_names_across_modules`,
+  `duplicate_type_private_and_ambiguous`,
+  `duplicate_type_main_module_and_nested`,
+  `qualified_impl_and_alias_types`,
+  `duplicate_generic_box_across_modules`,
+  `duplicate_trait_names_across_modules`,
+  `duplicate_macro_const_extern_definitions` in `tests/integration.rs`.
 
-Type identity is a plain string everywhere, and there is no qualified
+Known residual limits of the type implementation:
+
+- Module identity is still the dotted path string (same residual as
+  fns): two files the loader assigns the same module name merge into
+  one namespace.
+- A constructor path wins over a same-named qualified fn
+  (`a.Point(...)` constructs the struct even if module `a` also has
+  `fn Point`), mirroring unqualified struct-vs-fn precedence.
+- Struct update (`a.Point(x=9, ..base)`) may copy private fields from
+  an existing value; naming a private field in a literal is an error.
+- Impl-header generic bounds (`impl<T: Show> Box<T>`) are still dropped
+  by the parser (pre-existing); fn/method generic bounds are checked.
+- Calling a trait method on a generic `T: Show` value is still
+  unsupported (pre-existing); the bound itself is checked at call
+  sites against the canonical trait.
+
+## Deferred: consts, macros, externs (duplicate overwrite fixed)
+
+Consts and macros still share one global namespace: there is no
+`mod.CONST` access and no `mod.macro!(...)` syntax, and cross-module
+namespacing for them is deferred. What changed: duplicate definitions
+no longer silently overwrite. A duplicate const or macro name — in the
+same module or across modules — is now an error
+("const 'SHARED' is already defined in module a"). Externs keep the C
+symbol as the link name: redeclaring the same symbol with the same
+signature is allowed (two modules may both declare a libc fn); a
+different signature is an error.
+
+### Why types were not done in the fn pass (blocker evidence, historical)
+
+Type identity was a plain string everywhere, and there was no qualified
 type syntax to disambiguate with:
 
-- `Type::Named(String, Vec<Type>)` (`src/ast.rs:18`); unification compares
-  the strings (`src/checker.rs` `unify`, `Named` arm), so two modules'
-  `Point` would be the *same* type, not just a table collision.
-- The parser's `type_()` (`src/parser.rs:913`) accepts a single identifier
-  only — `let p: greeter.Point` does not parse. Same for `impl` type
-  names, trait names, and generic bounds (single `any_ident`).
-- Checker tables are plain-name keyed: `structs`/`enums`/`traits`
-  (`src/checker.rs:91-93`), `trait_impls: HashSet<(String, String)>`
-  (line 94), `methods: HashMap<(String, String), FnDecl>` (line 95,
-  keyed by `(type, method)`), `externs`/`macros` (lines 101-102).
-  Duplicate struct/enum is rejected at collect (lines ~580/596);
-  trait/macro/extern inserts overwrite silently.
-- Method symbols encode only type+method: `bone_method_{ty}_{name}`
-  (`src/checker.rs:692` trait defaults, `src/checker.rs:988` impls,
-  `src/checker_expr.rs:889` call sites), and codegen distinguishes
-  methods from module fns by that prefix (`src/codegen_call.rs`
-  `method_gen`). Duplicate type names would collide symbols even if the
-  checker tables were rekeyed.
-- `Resolved::StructCtor(String)` / `VariantCtor(String, usize)` carry the
-  plain type name into codegen, which looks layouts up by name:
-  `src/codegen.rs:428/439/468` (layout size/align),
-  `src/codegen_call.rs:55` (struct ctor), `src/codegen_expr.rs:781/792`
-  (equality), `src/codegen_expr.rs:1075/1092` (to_string),
-  `src/codegen_fn.rs:1017` (pattern variant tag). Field access,
-  `variant_payload`, exhaustiveness, `self_type`, and `type_name_of` in
-  the checker are likewise plain-name based, and pattern paths take
-  `path[len-2]` as the enum name, ignoring any module prefix.
-- Consts live in `Annotations.consts: HashMap<String, ConstVal>` keyed by
-  plain name and are read by plain name in codegen
-  (`src/codegen_expr.rs:47`, `src/codegen_fn.rs:529`); comptime `let`
-  bindings share the same map. There is no `mod.CONST` syntax resolution
-  (field access on a module only resolves fns and std constants).
-- Generic parameters are also `Type::Named`, so canonicalizing type names
-  must not rewrite generic params, builtin `Range`, or `Json`-style
-  names; `subst_generics` matches by string.
+- `Type::Named(String, Vec<Type>)`; unification compared the strings,
+  so two modules' `Point` would have been the *same* type, not just a
+  table collision.
+- The parser's `type_()` accepted a single identifier only —
+  `let p: greeter.Point` did not parse. Same for `impl` type names,
+  trait names, and generic bounds.
+- Checker tables were plain-name keyed (`structs`/`enums`/`traits`,
+  `trait_impls`, `methods` by `(type, method)`); duplicate struct/enum
+  was rejected at collect; trait/macro/extern inserts overwrote
+  silently.
+- Method symbols encoded only type+method (`bone_method_{ty}_{name}`),
+  and codegen distinguished methods from module fns by that prefix.
+  Duplicate type names would have collided symbols even if the checker
+  tables were rekeyed.
+- `Resolved::StructCtor` / `VariantCtor` carried the plain type name
+  into codegen layout/equality/to_string/pattern lookups, all keyed by
+  plain name; pattern paths took `path[len-2]` as the enum name,
+  ignoring any module prefix.
+- Generic parameters are also `Type::Named`, so canonicalizing type
+  names must not rewrite generic params or builtin `Range`.
 
-Doing this safely is a cross-cutting change (parser syntax + type
-canonicalization at every type occurrence + all codegen layout lookups +
-display names in diagnostics/to_string), not a table rekey. Half-doing it
-risks silently treating two different types as one, which is worse than
-the current explicit duplicate-type error.
-
-### Design for the follow-up
+### Design that was followed
 
 Canonicalize type identity internally while keeping source syntax
 source-level, mirroring the fn approach:
 
-1. Parser: accept dotted type paths (`mod.Point`, `game.player.Player`)
-   in `type_()`, `impl` headers, trait bounds, `size_of<...>` (already
-   goes through `type_()`), and struct-update/ctor positions. Store the
-   path segments in `Type::Named` as a dotted string initially.
-2. Checker: rekey `structs`/`enums`/`traits` by `(module, name)`;
-   `methods` by `(canonical_type, method)`; `trait_impls` by
-   `(canonical_trait, canonical_type)`. Add `resolve_type_name_in(module,
-   segments)` analogous to `lookup_fn_in` (own module, main module,
-   unique pub, ambiguous/private errors) and a canonicalization pass that
-   rewrites every `Type::Named` in decls/signatures/lets/casts to a
-   canonical `module::Name` form (main module: `::Name` or plain) in the
-   context of the module where the type was written. Struct/enum field
-   types canonicalize in their defining module; fn params/returns in the
-   fn's module; defaults already switch module context.
-3. Keep a display name on `StructInfo`/`EnumInfo` (source name +
-   module) so diagnostics, `Type::display`, and `to_string` output do not
-   leak canonical names (or deliberately show `module.Name` when
-   ambiguous).
+1. Parser: dotted type paths in `type_()`, `impl` headers, and trait
+   bounds, stored as a dotted string.
+2. Checker: tables rekeyed by canonical name; `resolve_type_in`
+   analogous to `lookup_fn_in`; canonicalization of every source type
+   in the module where it was written. Struct/enum field types
+   canonicalize in their defining module; fn params/returns in the
+   fn's module.
+3. Display names via `display_type_name` so diagnostics and
+   `to_string` show `module.Name`, not the canonical form.
 4. `Resolved::StructCtor`/`VariantCtor` carry the canonical name;
-   codegen layout/equality/to_string/pattern lookups key by canonical
-   name. Method symbols become
-   `bone_method_q{len}_{escaped_canonical_type}_{name}` using the same
-   injective escaping as fns; update the `bone_method_` prefix check in
-   `method_gen` accordingly (or better, split `Resolved::Method` handling
-   from `Resolved::Function` instead of sniffing the prefix).
-5. Patterns: variant paths may be `Enum.Variant`, `mod.Enum.Variant`, or
-   bare variant; resolve the enum part through the same type resolution,
-   using the scrutinee type to disambiguate bare forms. Exhaustiveness
-   keyed by canonical enum.
-6. Consts/macros/externs: rekey by `(module, name)`; `mod.CONST` field
-   resolution and qualified macro invocation syntax decision needed
-   (`mod.macro!(...)` does not parse today); externs keep the C symbol as
-   the link name, so duplicate extern declarations of the same C fn in
-   two modules should be allowed if signatures match. Until then, at
-   minimum make duplicate macro/trait/const definitions an error instead
-   of silent overwrite.
-7. Trait default methods: record trait module (done for fn resolution);
-   canonical trait/type keys make duplicate trait names and impls for
-   same-named types in different modules distinct. Generic bounds
-   resolve trait names in the fn's module.
-
-### Test plan for the follow-up
-
-- Duplicate struct names in two modules with different fields, both
-  constructed (qualified ctor), field access, passed to fns typed with
-  qualified and unqualified (own-module) types; passing one module's
-  `Point` where the other's is expected is a type error.
-- Duplicate enum names with different variants/tags; qualified variant
-  construction and match patterns; exhaustiveness per enum.
-- Duplicate trait names + impls for same-named types; method calls
-  dispatch to the right impl; trait default method bodies resolve in the
-  trait's module.
-- `pub` enforcement for types (private struct ctor/field/type annotation
-  from another module), ambiguous unqualified type name error, unique
-  pub type unqualified compat.
-- Duplicate const/macro names; `mod.CONST` access; generic struct/enum
-  duplicates (`Box<T>` in two modules); `size_of<mod.Header>()` layout
-  for same-named repr(C) structs with different fields.
-- Existing suite must stay green; circular import and privacy tests
-  unchanged.
+   codegen lookups key by canonical name. Method symbols use the
+   injective length-prefixed escaping; codegen splits
+   `Resolved::Method` from `Resolved::Function` instead of sniffing
+   the symbol prefix.
+5. Patterns: `Enum.Variant`, `mod.Enum.Variant`, or bare variant;
+   the enum part resolves through type resolution, bare forms use the
+   scrutinee type. Exhaustiveness keyed by canonical enum.
+6. Consts/macros/externs: duplicate definitions are errors (above);
+   full `(module, name)` keying plus `mod.CONST` / qualified macro
+   syntax remain deferred.
+7. Trait default methods record the trait module; canonical trait/type
+   keys make duplicate trait names and impls for same-named types
+   distinct. Generic bounds resolve trait names in the fn's module.

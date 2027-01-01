@@ -1,6 +1,7 @@
 use crate::ast::*;
 use crate::checker::{
     flatten_path, subst_generics, Checker, ConstVal, FnLookup, QualifierLookup, Resolved,
+    TypeLookup,
 };
 use crate::diag::{BResult, Diagnostic};
 use std::collections::HashSet;
@@ -127,10 +128,9 @@ impl Checker {
                 Ok(Type::Ref(Box::new(t), *mutable))
             }
             ExprKind::Cast(inner, target) => {
-                self.validate_type(target, &e.span)?;
+                let target = self.canon_type(target, &e.span)?;
                 let t = self.expr(inner, None)?;
                 let t = self.resolve(&t);
-                let target = target.clone();
                 if matches!(target, Type::Ptr(_, _)) {
                     self.require_unsafe(&e.span, "casting to a raw pointer")?;
                 }
@@ -238,31 +238,17 @@ impl Checker {
                         return Err(Diagnostic::new(e.span.clone(), "E3107",
                             format!("std.{} has no constant '{}'", module, field)));
                     }
-                    // Enum.Variant unit value
-                    if self.enums.contains_key(name) {
-                        let ty = match expected {
-                            Some(t) => t.clone(),
-                            None => {
-                                let n = self.enums.get(name).map(|i| i.generics.len()).unwrap_or(0);
-                                Type::Named(name.clone(), (0..n).map(|_| self.fresh()).collect())
-                            }
-                        };
-                        let (payload, enum_name, tag) =
-                            self.variant_payload(&[name.clone(), field.clone()], &ty, &e.span)?;
-                        if !payload.is_empty() {
-                            return Err(Diagnostic::new(e.span.clone(), "E3108",
-                                format!("variant {}.{} needs {} value(s): {}.{}(...)",
-                                    name, field, payload.len(), name, field)));
-                        }
-                        self.ann.calls.insert(e.id, Resolved::VariantCtor(enum_name, tag));
-                        return Ok(ty);
-                    }
                 }
-                // qualified function as value: greeter.greet, game.player.heal
-                if let Some(segments) = flatten_path(recv) {
-                    let root_is_var = self.lookup(&segments[0]).is_some();
-                    if !root_is_var {
-                        let fn_exists = match self.resolve_qualifier(&segments) {
+                // Enum.Variant / mod.Enum.Variant unit value, and
+                // qualified function as value (greeter.greet,
+                // game.player.heal). A variant that actually exists wins;
+                // otherwise a qualified fn wins over type errors so
+                // module paths are not mistaken for enum paths.
+                if let Some(segments) = flatten_path(e) {
+                    if self.lookup(&segments[0]).is_none() {
+                        let type_path = &segments[..segments.len() - 1];
+                        let fn_segments = type_path;
+                        let fn_exists = match self.resolve_qualifier(fn_segments) {
                             QualifierLookup::Module(target) => {
                                 self.functions.contains_key(&(target, field.clone()))
                             }
@@ -271,13 +257,64 @@ impl Checker {
                                 .any(|m| self.functions.contains_key(&(m.clone(), field.clone()))),
                             QualifierLookup::NotModule => false,
                         };
+                        let type_lookup = self.resolve_type(type_path);
+                        let variant_exists = match &type_lookup {
+                            TypeLookup::Found(canon, false) => self
+                                .enums
+                                .get(canon)
+                                .map(|info| info.variants.iter().any(|(v, _)| v == field))
+                                .unwrap_or(false),
+                            _ => false,
+                        };
+                        if variant_exists {
+                            let canon = match &type_lookup {
+                                TypeLookup::Found(canon, _) => canon.clone(),
+                                _ => unreachable!(),
+                            };
+                            let ty = match expected {
+                                Some(t) => t.clone(),
+                                None => {
+                                    let n = self
+                                        .enums
+                                        .get(&canon)
+                                        .map(|i| i.generics.len())
+                                        .unwrap_or(0);
+                                    Type::Named(canon, (0..n).map(|_| self.fresh()).collect())
+                                }
+                            };
+                            let (payload, enum_name, tag) =
+                                self.variant_payload(&segments, &ty, &e.span)?;
+                            if !payload.is_empty() {
+                                return Err(Diagnostic::new(e.span.clone(), "E3108",
+                                    format!("variant {}.{} needs {} value(s): {}.{}(...)",
+                                        segments[..segments.len() - 1].join("."),
+                                        field,
+                                        payload.len(),
+                                        segments[..segments.len() - 1].join("."),
+                                        field)));
+                            }
+                            self.ann.calls.insert(e.id, Resolved::VariantCtor(enum_name, tag));
+                            return Ok(ty);
+                        }
                         if fn_exists {
                             let from = self.current_module.clone();
                             if let Some(f) =
-                                self.lookup_qualified_fn_in(&from, &segments, field, &e.span)?
+                                self.lookup_qualified_fn_in(&from, fn_segments, field, &e.span)?
                             {
                                 return Ok(self.fn_value_type(e, &f));
                             }
+                        }
+                        // No fn either: surface the type error (missing
+                        // variant, private, ambiguous) when the path
+                        // really names an enum type.
+                        match &type_lookup {
+                            TypeLookup::Found(_, false)
+                            | TypeLookup::Private(_)
+                            | TypeLookup::Ambiguous(_) => {
+                                let ty = self.fresh();
+                                self.variant_payload(&segments, &ty, &e.span)?;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -371,11 +408,13 @@ impl Checker {
                 self.push_scope();
                 let mut param_types = Vec::new();
                 for (i, p) in params.iter().enumerate() {
-                    let ty = p
-                        .ty
-                        .clone()
-                        .or_else(|| exp_params.get(i).cloned())
-                        .unwrap_or_else(|| self.fresh());
+                    let ty = match &p.ty {
+                        Some(t) => self.canon_type(t, &p.span)?,
+                        None => exp_params
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| self.fresh()),
+                    };
                     self.declare(&p.name, ty.clone(), false, &p.span)?;
                     param_types.push(ty);
                 }
@@ -471,7 +510,8 @@ impl Checker {
                 Ok(Type::Unit)
             }
             ExprKind::SizeOf(ty) | ExprKind::AlignOf(ty) => {
-                self.validate_type(ty, &e.span)?;
+                let canon = self.canon_type(ty, &e.span)?;
+                self.ann.sizeof_types.insert(e.id, canon);
                 Ok(Type::Int)
             }
             ExprKind::Call { callee, args } => self.call(e, callee, args, expected),
@@ -512,11 +552,17 @@ impl Checker {
             let gt = self.resolve(gt);
             for b in bounds {
                 if let Some(tn) = type_name_of(&gt) {
-                    if !self.trait_impls.contains(&(b.clone(), tn.clone()))
+                    if !self.trait_impls.contains_key(&(b.clone(), tn.clone()))
                         && !self.generic_params.contains(&tn)
                     {
                         return Err(Diagnostic::new(e.span.clone(), "E3116",
-                            format!("{} does not implement trait {} (required by {}: {})", tn, b, g, b)));
+                            format!(
+                                "{} does not implement trait {} (required by {}: {})",
+                                display_type_name(&tn),
+                                display_type_name(b),
+                                g,
+                                display_type_name(b)
+                            )));
                     }
                 }
             }
@@ -602,7 +648,7 @@ impl Checker {
             ExprKind::Ident(name) => {
                 // macro expansion
                 if let Some(macro_name) = name.strip_suffix('!') {
-                    if let Some((params, body)) = self.macros.get(macro_name).cloned() {
+                    if let Some((params, body, _module)) = self.macros.get(macro_name).cloned() {
                         if args.len() != params.len() {
                             return Err(Diagnostic::new(e.span.clone(), "E3114",
                                 format!("macro {}! takes {} argument(s), found {}", macro_name, params.len(), args.len())));
@@ -628,9 +674,29 @@ impl Checker {
                     return Err(Diagnostic::new(e.span.clone(), "E3114",
                         format!("unknown macro {}!", macro_name)));
                 }
-                // struct constructor
-                if self.structs.contains_key(name) {
-                    return self.struct_ctor(e, name, args, expected);
+                // struct constructor (own module, then main, then unique
+                // pub; ambiguous/private are errors unless a fn of the
+                // same name is what was meant)
+                match self.resolve_type(std::slice::from_ref(name)) {
+                    TypeLookup::Found(canon, true) => {
+                        return self.struct_ctor(e, &canon, args, expected);
+                    }
+                    TypeLookup::Ambiguous(modules) => {
+                        if matches!(self.lookup_fn(name), FnLookup::NotFound) {
+                            return Err(self.ambiguous_type_err(&e.span, "type", name, &modules));
+                        }
+                    }
+                    TypeLookup::Private(canon) => {
+                        if matches!(self.lookup_fn(name), FnLookup::NotFound) {
+                            let kind = if self.structs.contains_key(&canon) {
+                                "struct"
+                            } else {
+                                "enum"
+                            };
+                            return Err(self.private_type_err(&e.span, kind, &canon));
+                        }
+                    }
+                    _ => {}
                 }
                 // Some/Ok/Err
                 if matches!(name.as_str(), "Some" | "Ok" | "Err") {
@@ -692,34 +758,17 @@ impl Checker {
                 Err(Diagnostic::new(e.span.clone(), "E3117", format!("unknown function '{}'", name))
                     .hint("check the spelling, or define it with fn"))
             }
-            ExprKind::Field(recv, field) => {
-                // Enum.Variant(...)
-                if let ExprKind::Ident(enum_name) = &recv.kind {
-                    if self.enums.contains_key(enum_name) {
-                        let ty = match expected {
-                            Some(t) => t.clone(),
-                            None => {
-                                let n = self.enums.get(enum_name).map(|i| i.generics.len()).unwrap_or(0);
-                                Type::Named(enum_name.clone(), (0..n).map(|_| self.fresh()).collect())
-                            }
-                        };
-                        let (payload, en, tag) = self.variant_payload(
-                            &[enum_name.clone(), field.clone()],
-                            &ty,
-                            &e.span,
-                        )?;
-                        if args.len() != payload.len() {
-                            return Err(Diagnostic::new(e.span.clone(), "E3112",
-                                format!("{}.{} takes {} value(s), found {}", enum_name, field, payload.len(), args.len())));
+            ExprKind::Field(_, _) => {
+                // (Enum.Variant)(...), (mod.Enum.Variant)(...),
+                // (mod.Point)(...) — parenthesized path constructors.
+                // Unparenthesized forms parse as Method and are handled
+                // in method_call.
+                if let Some(segments) = flatten_path(callee) {
+                    if self.lookup(&segments[0]).is_none() {
+                        if let Some(result) = self.try_path_ctor(e, &segments, args, expected) {
+                            return result;
                         }
-                        for (a, pt) in args.iter().zip(payload.iter()) {
-                            let at = self.expr(&a.value, Some(pt))?;
-                            self.unify(pt, &at, &a.value.span, "in variant value")?;
-                        }
-                        self.ann.calls.insert(e.id, Resolved::VariantCtor(en, tag));
-                        return Ok(ty);
                     }
-                    // std module function via field call is parsed as Method, not here
                 }
                 // generic call through field value (closure in struct field etc.)
                 let ct = self.expr(callee, None)?;
@@ -751,11 +800,125 @@ impl Checker {
         }
     }
 
+    /// Try to interpret a callee path as a constructor: `mod.Point(...)`
+    /// (struct), `Enum.Variant(...)` / `mod.Enum.Variant(...)` (variant).
+    /// Returns None when the path is not a constructor, so the caller can
+    /// fall through to qualified-fn / method handling. Private and
+    /// ambiguous type names that clearly name a constructor are errors,
+    /// not fallthroughs.
+    fn try_path_ctor(
+        &mut self,
+        e: &Expr,
+        segments: &[String],
+        args: &[Arg],
+        expected: Option<&Type>,
+    ) -> Option<BResult<Type>> {
+        // Struct constructor: the whole path is the type.
+        match self.resolve_type(segments) {
+            TypeLookup::Found(canon, true) => {
+                return Some(self.struct_ctor(e, &canon, args, expected));
+            }
+            TypeLookup::Private(canon) if self.structs.contains_key(&canon) => {
+                return Some(Err(self.private_type_err(&e.span, "struct", &canon)));
+            }
+            _ => {}
+        }
+        if segments.len() < 2 {
+            return None;
+        }
+        // Variant constructor: all but the last segment is the enum.
+        let type_path = &segments[..segments.len() - 1];
+        let variant = segments.last().unwrap();
+        let fn_exists = match self.resolve_qualifier(type_path) {
+            QualifierLookup::Module(target) => {
+                self.functions.contains_key(&(target, variant.clone()))
+            }
+            QualifierLookup::Ambiguous(modules) => modules
+                .iter()
+                .any(|m| self.functions.contains_key(&(m.clone(), variant.clone()))),
+            QualifierLookup::NotModule => false,
+        };
+        match self.resolve_type(type_path) {
+            TypeLookup::Found(canon, false) => {
+                let variant_exists = self
+                    .enums
+                    .get(&canon)
+                    .map(|info| info.variants.iter().any(|(v, _)| v == variant))
+                    .unwrap_or(false);
+                if variant_exists {
+                    Some(self.variant_ctor(e, segments, &canon, args, expected))
+                } else if fn_exists {
+                    None
+                } else {
+                    // Clearly an enum path with a bad variant name.
+                    let ty = self.fresh();
+                    Some(self.variant_payload(segments, &ty, &e.span).map(|_| Type::Unit))
+                }
+            }
+            TypeLookup::Private(canon) => {
+                let variant_exists = self
+                    .enums
+                    .get(&canon)
+                    .map(|info| info.variants.iter().any(|(v, _)| v == variant))
+                    .unwrap_or(false);
+                if variant_exists {
+                    Some(Err(self.private_type_err(&e.span, "enum", &canon)))
+                } else {
+                    None
+                }
+            }
+            TypeLookup::Ambiguous(modules) => {
+                // Unqualified enum name defined pub in several modules:
+                // ambiguous unless a qualified fn reading exists.
+                if type_path.len() == 1 && !fn_exists {
+                    Some(Err(self.ambiguous_type_err(
+                        &e.span,
+                        "type",
+                        type_path.last().unwrap(),
+                        &modules,
+                    )))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn variant_ctor(
+        &mut self,
+        e: &Expr,
+        segments: &[String],
+        canon: &str,
+        args: &[Arg],
+        expected: Option<&Type>,
+    ) -> BResult<Type> {
+        let ty = match expected {
+            Some(t) => t.clone(),
+            None => {
+                let n = self.enums.get(canon).map(|i| i.generics.len()).unwrap_or(0);
+                Type::Named(canon.to_string(), (0..n).map(|_| self.fresh()).collect())
+            }
+        };
+        let (payload, en, tag) = self.variant_payload(segments, &ty, &e.span)?;
+        if args.len() != payload.len() {
+            return Err(Diagnostic::new(e.span.clone(), "E3112",
+                format!("{} takes {} value(s), found {}", segments.join("."), payload.len(), args.len())));
+        }
+        for (a, pt) in args.iter().zip(payload.iter()) {
+            let at = self.expr(&a.value, Some(pt))?;
+            self.unify(pt, &at, &a.value.span, "in variant value")?;
+        }
+        self.ann.calls.insert(e.id, Resolved::VariantCtor(en, tag));
+        Ok(ty)
+    }
+
     fn struct_ctor(&mut self, e: &Expr, name: &str, args: &[Arg], expected: Option<&Type>) -> BResult<Type> {
         let info = self.structs.get(name).cloned().unwrap();
         if info.module != self.current_module && !info.module.is_empty() && !info.pub_ {
             return Err(Diagnostic::new(e.span.clone(), "E3115",
-                format!("struct {} is private to its module", name)));
+                format!("struct {} is private to its module", display_type_name(name)))
+                .hint("mark it pub struct in its file"));
         }
         let generic_args: Vec<Type> = match expected {
             Some(Type::Named(n, a)) if n == name && a.len() == info.generics.len() => a.clone(),
@@ -778,9 +941,14 @@ impl Checker {
                 Some(n) => {
                     let field = info.fields.iter().find(|(fname, _, _)| fname == n).ok_or_else(|| {
                         Diagnostic::new(a.value.span.clone(), "E3119",
-                            format!("struct {} has no field '{}'", name, n))
+                            format!("struct {} has no field '{}'", display_type_name(name), n))
                             .hint(format!("fields are: {}", info.fields.iter().map(|f| f.0.clone()).collect::<Vec<_>>().join(", ")))
                     })?;
+                    if info.module != self.current_module && !info.module.is_empty() && !field.2 {
+                        return Err(Diagnostic::new(a.value.span.clone(), "E3022",
+                            format!("field {}.{} is private", display_type_name(name), n))
+                            .hint("mark the field pub in its struct, or use a constructor fn from its module"));
+                    }
                     let fty = subst_generics(&field.1, &info.generics, &generic_args);
                     let at = self.expr(&a.value, Some(&fty))?;
                     self.unify(&fty, &at, &a.value.span, &format!("in field {}", n))?;
@@ -788,7 +956,7 @@ impl Checker {
                 }
                 None => {
                     return Err(Diagnostic::new(a.value.span.clone(), "E3120",
-                        format!("struct {} fields must be named: {}(field=value)", name, name)));
+                        format!("struct {} fields must be named: {}(field=value)", display_type_name(name), display_type_name(name))));
                 }
             }
         }
@@ -796,7 +964,7 @@ impl Checker {
             for (fname, _, _) in &info.fields {
                 if !seen.contains(fname) {
                     return Err(Diagnostic::new(e.span.clone(), "E3121",
-                        format!("missing field '{}' in {}(...)", fname, name))
+                        format!("missing field '{}' in {}(...)", fname, display_type_name(name)))
                         .hint("give every field, or use ..base to copy the rest"));
                 }
             }
@@ -813,36 +981,22 @@ impl Checker {
         args: &[Arg],
         expected: Option<&Type>,
     ) -> BResult<Type> {
-        // Enum.Variant(...) is parsed as a method call
-        if let ExprKind::Ident(enum_name) = &recv.kind {
-            if self.enums.contains_key(enum_name) && self.lookup(enum_name).is_none() {
-                let ty = match expected {
-                    Some(t) => t.clone(),
-                    None => {
-                        let n = self.enums.get(enum_name).map(|i| i.generics.len()).unwrap_or(0);
-                        Type::Named(enum_name.clone(), (0..n).map(|_| self.fresh()).collect())
-                    }
-                };
-                let (payload, en, tag) =
-                    self.variant_payload(&[enum_name.clone(), name.to_string()], &ty, &e.span)?;
-                if args.len() != payload.len() {
-                    return Err(Diagnostic::new(e.span.clone(), "E3112",
-                        format!("{}.{} takes {} value(s), found {}", enum_name, name, payload.len(), args.len())));
-                }
-                for (a, pt) in args.iter().zip(payload.iter()) {
-                    let at = self.expr(&a.value, Some(pt))?;
-                    self.unify(pt, &at, &a.value.span, "in variant value")?;
-                }
-                self.ann.calls.insert(e.id, Resolved::VariantCtor(en, tag));
-                return Ok(ty);
-            }
-        }
         // std module imported by this module: math.max(...)
         if let ExprKind::Ident(alias) = &recv.kind {
             if self.lookup(alias).is_none() {
                 if let Some(module) = self.std_alias_current(alias) {
                     let canon = format!("{}.{}", module, name);
                     return self.std_call(e, &canon, args, expected);
+                }
+            }
+        }
+        // Constructors parsed as method calls: Enum.Variant(...),
+        // mod.Enum.Variant(...), mod.Point(...) struct literal.
+        if let Some(mut segments) = flatten_path(recv) {
+            if self.lookup(&segments[0]).is_none() {
+                segments.push(name.to_string());
+                if let Some(result) = self.try_path_ctor(e, &segments, args, expected) {
+                    return result;
                 }
             }
         }
@@ -870,23 +1024,33 @@ impl Checker {
         }
         let rt = self.expr(recv, None)?;
         let rt = self.resolve(&rt);
-        // impl method
+        // impl method, keyed by the receiver's canonical type so
+        // same-named types in different modules dispatch distinctly
         let tname = type_name_of(&rt);
         if let Some(tn) = &tname {
-            if let Some(m) = self.methods.get(&(tn.clone(), name.to_string())).cloned() {
+            if let Some((m, impl_generics, _)) =
+                self.methods.get(&(tn.clone(), name.to_string())).cloned()
+            {
                 // mut self check
                 let needs_mut = m.params.first().map(|p| p.name == "mut self").unwrap_or(false);
                 if needs_mut {
                     self.check_mutable_root(recv, &e.span)?;
                 }
-                let generic_map: Vec<(String, Type)> = m
+                // Method generics are fresh; impl generics substitute
+                // from the receiver's type arguments (impl<T> Box<T>).
+                let mut generic_map: Vec<(String, Type)> = m
                     .generics
                     .iter()
                     .map(|(g, _)| (g.clone(), self.fresh()))
                     .collect();
+                if let Type::Named(_, recv_args) = &rt {
+                    for (g, arg) in impl_generics.iter().zip(recv_args.iter()) {
+                        generic_map.push((g.clone(), arg.clone()));
+                    }
+                }
                 let rest_params: Vec<Param> = m.params.iter().skip(1).cloned().collect();
                 self.check_args(&rest_params, args, &e.span, name, &generic_map, &m.module.clone())?;
-                let symbol = format!("bone_method_{}_{}", tn, name);
+                let symbol = method_symbol(tn, name);
                 self.ann.calls.insert(e.id, Resolved::Method(symbol));
                 let ret = subst_generics(
                     &m.ret.clone().unwrap_or(Type::Unit),

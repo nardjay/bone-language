@@ -16,7 +16,9 @@ here.
 - [x] **README claims** — alpha status note up top, "in the spirit of
   Rust", inline caveats for `asm!` (nop-only), `comptime` (consts +
   in-function), macros (expression-only), security limits stated.
-- [ ] **Repo description/topics** — parent/GitHub-side, not done here.
+- [ ] **Repo description/topics** — exact text/topics ready in
+  `docs/github-setup.md`; owner must paste in GitHub settings (connector
+  cannot set them).
 - [x] **`.gitignore` expanded** — editor/OS/compiled artifacts, `/out/`.
 - [ ] **Distinct name decision** (Bone Lisp conflict) — user decision,
   still open.
@@ -30,24 +32,35 @@ here.
 ### 3. CI/CD & distribution
 - [x] `.github/workflows/ci.yml` — `cargo test`, release build, Windows
   player.exe under Wine, ARM64 player under QEMU, output asserted.
-  YAML validated locally. **CI itself UNVERIFIED until pushed/run.**
-- [ ] **Release/tag + prebuilt binaries** — parent/user step after push
-  (suggested tag `v0.1.0`, zip name `Bone-v0.1.0-alpha.zip`).
+  YAML validated locally; the Wine/QEMU cross-runs were **VERIFIED
+  locally** 2027-01-01 (Wine 9.0, QEMU 8.2.2, both exit 0, exact output
+  `Elon is strong: HP 75 level 2`). Fixed a real bug: Ubuntu's loader
+  command is `wine`, not `wine64` (package `wine` added to install
+  line). **GitHub CI itself UNVERIFIED** until the owner adds the
+  workflow file via the web UI (connector 403 on workflows; steps in
+  `docs/github-setup.md`).
+- [ ] **Release/tag + prebuilt binaries** — owner step; exact title/
+  notes ready in `docs/github-setup.md` (tag `v0.1.0`, zip
+  `Bone-v0.1.0-alpha.zip`).
 - [x] Smaller commits going forward — process note for parent push.
 
 ### 4. Core compiler, runtime & security
-- [~] **Module namespace** — duplicate *function* names across modules
-  now work (per-module function namespacing; `pub` + circular checks
-  intact; integration tests + manual two-module check VERIFIED).
-  Duplicate *type* names deferred: exact blocker/design in
-  `docs/module-namespacing-plan.md`.
+- [x] **Module namespace** — duplicate *function* and *type*
+  (struct/enum/trait) names across modules now work: canonical
+  `module::Name` identity, qualified `module.Type` syntax, own-module →
+  main → unique-pub resolution, ambiguity/private errors, injective
+  method symbols, `pub` + circular checks intact. Duplicate const/macro
+  names are an error (was silent overwrite); cross-module const/macro
+  namespacing deferred. Detail + residual limits in
+  `docs/module-namespacing-plan.md`. VERIFIED by 8 new integration
+  tests.
 - [x] **PIE/ASLR Linux x86_64 + ARM64** — PIC codegen/runtime, static
   PIE link (`-pie --no-dynamic-linker`), self-relocating `_start`
   (auxv AT_PHDR − PT_PHDR bias, RELATIVE relocs). Linux x86_64 player:
   ET_DYN static-pie, 61,072 B, runs (`Elon is strong: HP 75 level 2`)
-  VERIFIED. ARM64: ET_DYN static-pie, 52,816 B, format/relocs verified;
-  execution UNVERIFIED here (CI QEMU pending). Windows .exe 62,464 B
-  format-verified; execution UNVERIFIED here (CI Wine pending).
+  VERIFIED. ARM64: ET_DYN static-pie, 52,816 B, **run under QEMU
+  VERIFIED** (exit 0). Windows .exe 62,464 B PE32+, **run under Wine
+  VERIFIED** (exit 0). Real Windows/ARM64 hardware still UNVERIFIED.
 - [x] **Stack overflow protection** — call-depth counter in every
   function/closure prologue, limit 10000, clean panic + file:line, exit
   101 (unbounded recursion test VERIFIED, was segfault class). Depth-,
@@ -63,28 +76,31 @@ here.
 ### 5. Longer-term roadmap
 - [ ] comptime/asm! expansion, dyn/capture-by-ref, networking/threads/
   package manager, LSP, self-hosting Stage 1 — unchanged roadmap items,
-  not in this pass. Self-hosting still gated on module types + CI +
-  cross-target execution proof.
+  not in this pass. Self-hosting gates: module types DONE, cross-target
+  execution DONE locally (Wine/QEMU); GitHub CI run still pending the
+  owner adding the workflow file.
 
 ## Verification evidence (this pass)
-- `cargo test`: **94 passed, 0 failed** (15 unit + 79 integration; was 86).
+- `cargo test`: **102 passed, 0 failed** (15 unit + 87 integration;
+  was 94 before type namespacing, 86 originally).
 - `cargo build --release`: 0 warnings; `./bone --version` →
-  `bone 0.1.0-alpha`; compiler binary 6,670,648 B.
+  `bone 0.1.0-alpha`; compiler binary 6,776,424 B.
 - Runtime smoke (static-pie link): **144 checks, 0 failures, ALL PASS**.
 - All examples run (hello, player, calculator usage, sorting, json_demo,
   file_tool, madaya, modules_main, text_game via stdin).
-- Cross-builds: linux 61,072 B ET_DYN runs; windows 62,464 B PE32+;
-  arm64 52,816 B ET_DYN. Windows/ARM64 execution UNVERIFIED locally.
+- Cross-builds: linux 61,072 B ET_DYN runs natively; windows 62,464 B
+  PE32+ runs under Wine 9.0 (exit 0); arm64 52,816 B ET_DYN runs under
+  QEMU 8.2.2 (exit 0). GitHub CI run UNVERIFIED (workflow file not yet
+  added on GitHub).
 
 ## Push manifest for parent
-Push (changed/new; 43 files in tree incl. unchanged examples): `.github/workflows/ci.yml`, `.gitignore`,
-`CHANGELOG.md`, `Cargo.lock`, `Cargo.toml`, `FEATURES.md`, `LANGUAGE.md`,
-`README.md`, `REVIEW-FIXES.md`, `docs/AUDIT-v0.1.0.md`, `docs/SPEC.md`,
-`docs/SYNTAX.md`, `docs/archive/SYNTAX-braces-v1.md`,
-`docs/fmt-ast-plan.md`, `docs/module-namespacing-plan.md`,
-`examples/*.bone` (10, unchanged content — include or skip),
-`runtime/README.md`, `runtime/bone_runtime.c`, `runtime/test_main.c`,
-`src/*.rs` (14), `tests/integration.rs`.
-Exclude: `target/`, `bone` binary, zips.
-Remote deletes: `SPEC.md`, `SYNTAX.md`, `SYNTAX-braces-v1.md`,
-`AUDIT-v1.0.md` (root copies superseded by `docs/` versions).
+Push (changed in type-namespace + CI pass): `README.md`, `FEATURES.md`,
+`LANGUAGE.md`, `CHANGELOG.md`, `REVIEW-FIXES.md`,
+`docs/module-namespacing-plan.md`, `docs/github-setup.md` (new),
+`src/ast.rs`, `src/parser.rs`, `src/checker.rs`, `src/checker_expr.rs`,
+`src/codegen_call.rs`, `src/codegen_expr.rs`, `src/codegen_fn.rs`,
+`tests/integration.rs`.
+Exclude: `.github/workflows/ci.yml` (connector 403 on workflows — owner
+adds it via web UI, see `docs/github-setup.md`), `target/`, `bone`
+binary, zips.
+Remote deletes: none this pass.

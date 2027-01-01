@@ -9,8 +9,8 @@ pub enum Resolved {
     Builtin(String),           // canonical builtin name
     Method(String),            // mangled impl method symbol
     ClosureCall,               // call through closure value
-    StructCtor(String),        // struct name
-    VariantCtor(String, usize), // enum name, tag
+    StructCtor(String),        // canonical struct name (module::Name)
+    VariantCtor(String, usize), // canonical enum name (module::Name), tag
 }
 
 #[derive(Default)]
@@ -21,6 +21,10 @@ pub struct Annotations {
     pub closures: HashMap<u32, Vec<String>>, // expr id -> capture names
     pub consts: HashMap<String, ConstVal>,
     pub expansions: HashMap<u32, Expr>,
+    /// Canonicalized type argument of size_of/align_of, by expr id. The
+    /// AST keeps the source form (a.Point); codegen layout lookups need
+    /// the canonical name.
+    pub sizeof_types: HashMap<u32, Type>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +39,7 @@ pub enum ConstVal {
 #[allow(dead_code)]
 pub struct Checked {
     pub ann: Annotations,
+    /// Keyed by canonical type name (`module::Name`, main: `::Name`).
     pub structs: HashMap<String, StructInfo>,
     pub enums: HashMap<String, EnumInfo>,
     pub functions: Vec<FnDecl>, // all callable bodies incl methods (mangled names in .name via symbol map)
@@ -47,6 +52,7 @@ pub struct Checked {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct StructInfo {
+    pub name: String, // source name, for display (module is separate)
     pub generics: Vec<String>,
     pub fields: Vec<(String, Type, bool)>,
     pub attrs: Vec<Attribute>,
@@ -57,10 +63,20 @@ pub struct StructInfo {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct EnumInfo {
+    pub name: String, // source name, for display (module is separate)
     pub generics: Vec<String>,
     pub variants: Vec<(String, Vec<(Option<String>, Type)>)>,
     pub module: String,
     pub pub_: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TraitInfo {
+    pub(crate) name: String, // source name, for display
+    pub(crate) generics: Vec<String>,
+    pub(crate) methods: Vec<FnDecl>,
+    pub(crate) module: String,
+    pub(crate) pub_: bool,
 }
 
 #[derive(Clone)]
@@ -87,19 +103,57 @@ pub(crate) enum QualifierLookup {
     NotModule,
 }
 
+/// Result of resolving a struct/enum type name (unqualified or qualified).
+pub(crate) enum TypeLookup {
+    /// Canonical name (`module::Name`); the bool is true for a struct,
+    /// false for an enum.
+    Found(String, bool),
+    NotFound,
+    /// More than one pub candidate in other modules (sorted module paths).
+    Ambiguous(Vec<String>),
+    /// Only private candidate(s) in other modules; canonical name of the
+    /// first, for the error message.
+    Private(String),
+    /// The qualifier resolved to this module, but it has no such type.
+    NotInModule(String),
+}
+
+/// Result of resolving a trait name (unqualified or qualified).
+pub(crate) enum TraitLookup {
+    Found(String), // canonical trait name
+    NotFound,
+    Ambiguous(Vec<String>),
+    Private(String),
+    NotInModule(String),
+}
+
 pub struct Checker {
+    // Types and traits are namespaced by module: keys are canonical
+    // `module::Name` strings (main module: `::Name`), mirroring how
+    // Type::Named carries canonical identity after canonicalization.
+    // Duplicate struct/enum/trait names in different modules are allowed;
+    // the same name twice in one module is an error.
     pub(crate) structs: HashMap<String, StructInfo>,
     pub(crate) enums: HashMap<String, EnumInfo>,
-    pub(crate) traits: HashMap<String, Vec<FnDecl>>,
-    pub(crate) trait_impls: HashSet<(String, String)>, // (trait, type)
-    pub(crate) methods: HashMap<(String, String), FnDecl>,
+    pub(crate) traits: HashMap<String, TraitInfo>,
+    // (canonical trait, canonical type or builtin name) -> impl generics
+    pub(crate) trait_impls: HashMap<(String, String), Vec<String>>,
+    // (canonical type or builtin name, method) ->
+    // (decl, impl generics, extra generics in scope when checking the body)
+    pub(crate) methods: HashMap<(String, String), (FnDecl, Vec<String>, Vec<String>)>,
+    // Impl method bodies to check: (decl, self type key, impl generics).
+    // Recorded at collect time, when the impl header is resolved, so
+    // check_bodies does not re-resolve headers from the raw program.
+    pub(crate) impl_bodies: Vec<(FnDecl, String, Vec<String>)>,
     // Functions are namespaced by module: key is (module, name), with ""
     // for the main module. Duplicate fn names in different modules are
-    // allowed; types/traits/methods/consts/macros/externs still share one
-    // global namespace (see docs/module-namespacing-plan.md).
+    // allowed. Consts/macros/externs still share one global namespace,
+    // but duplicate definitions are errors instead of silent overwrites
+    // (see docs/module-namespacing-plan.md).
     pub(crate) functions: HashMap<(String, String), FnDecl>,
     pub(crate) externs: HashMap<String, FnDecl>,
-    pub(crate) macros: HashMap<String, (Vec<String>, Expr)>,
+    pub(crate) extern_decls: Vec<FnDecl>, // pre-dedup, for signature check
+    pub(crate) macros: HashMap<String, (Vec<String>, Expr, String)>, // params, body, module
     pub(crate) const_decls: Vec<(String, Option<Type>, Expr, Span, String)>, // name, ty, value, span, module
     pub(crate) known_modules: HashSet<String>, // non-empty module paths present in the program
     // (importer module, qualifier) -> distinct target modules; >1 means the
@@ -128,10 +182,12 @@ pub fn check(program: &Program) -> BResult<Checked> {
         structs: HashMap::new(),
         enums: HashMap::new(),
         traits: HashMap::new(),
-        trait_impls: HashSet::new(),
+        trait_impls: HashMap::new(),
         methods: HashMap::new(),
+        impl_bodies: Vec::new(),
         functions: HashMap::new(),
         externs: HashMap::new(),
+        extern_decls: Vec::new(),
         macros: HashMap::new(),
         const_decls: Vec::new(),
         known_modules: HashSet::new(),
@@ -517,6 +573,395 @@ impl Checker {
         found
     }
 
+    /// (canonical name, is_struct, pub) for a type defined in `module`.
+    fn type_in_module(&self, module: &str, name: &str) -> Option<(String, bool, bool)> {
+        let canon = canonical_type_name(module, name);
+        if let Some(info) = self.structs.get(&canon) {
+            Some((canon, true, info.pub_))
+        } else if let Some(info) = self.enums.get(&canon) {
+            Some((canon, false, info.pub_))
+        } else {
+            None
+        }
+    }
+
+    /// Resolve a struct/enum type path written in `from_module`, mirroring
+    /// fn resolution: unqualified = own module, then main module, then a
+    /// unique pub type in another module (ambiguous/private otherwise);
+    /// qualified (`a.Point`, `game.player.Player`) = that module's type,
+    /// pub enforced.
+    pub(crate) fn resolve_type_in(&self, from_module: &str, segments: &[String]) -> TypeLookup {
+        if segments.len() > 1 {
+            let name = segments.last().unwrap();
+            return match self.resolve_qualifier_in(from_module, &segments[..segments.len() - 1]) {
+                QualifierLookup::Module(target) => match self.type_in_module(&target, name) {
+                    Some((canon, is_struct, pub_)) => {
+                        if target != from_module && !target.is_empty() && !pub_ {
+                            TypeLookup::Private(canon)
+                        } else {
+                            TypeLookup::Found(canon, is_struct)
+                        }
+                    }
+                    None => TypeLookup::NotInModule(target),
+                },
+                QualifierLookup::Ambiguous(modules) => {
+                    if modules.iter().any(|m| self.type_in_module(m, name).is_some()) {
+                        TypeLookup::Ambiguous(modules)
+                    } else {
+                        TypeLookup::NotFound
+                    }
+                }
+                QualifierLookup::NotModule => TypeLookup::NotFound,
+            };
+        }
+        let name = &segments[0];
+        if let Some((canon, is_struct, _)) = self.type_in_module(from_module, name) {
+            return TypeLookup::Found(canon, is_struct);
+        }
+        if !from_module.is_empty() {
+            if let Some((canon, is_struct, _)) = self.type_in_module("", name) {
+                return TypeLookup::Found(canon, is_struct);
+            }
+        }
+        let mut pub_candidates: Vec<(String, String, bool)> = Vec::new(); // module, canon, is_struct
+        let mut private_candidates: Vec<(String, String)> = Vec::new();
+        for (canon, info) in &self.structs {
+            if &info.name == name && info.module != from_module && !info.module.is_empty() {
+                if info.pub_ {
+                    pub_candidates.push((info.module.clone(), canon.clone(), true));
+                } else {
+                    private_candidates.push((info.module.clone(), canon.clone()));
+                }
+            }
+        }
+        for (canon, info) in &self.enums {
+            if &info.name == name && info.module != from_module && !info.module.is_empty() {
+                if info.pub_ {
+                    pub_candidates.push((info.module.clone(), canon.clone(), false));
+                } else {
+                    private_candidates.push((info.module.clone(), canon.clone()));
+                }
+            }
+        }
+        pub_candidates.sort();
+        private_candidates.sort();
+        match pub_candidates.len() {
+            1 => {
+                let (_, canon, is_struct) = pub_candidates.into_iter().next().unwrap();
+                TypeLookup::Found(canon, is_struct)
+            }
+            0 => match private_candidates.into_iter().next() {
+                Some((_, canon)) => TypeLookup::Private(canon),
+                None => TypeLookup::NotFound,
+            },
+            _ => TypeLookup::Ambiguous(pub_candidates.iter().map(|(m, _, _)| m.clone()).collect()),
+        }
+    }
+
+    pub(crate) fn resolve_type(&self, segments: &[String]) -> TypeLookup {
+        self.resolve_type_in(&self.current_module.clone(), segments)
+    }
+
+    /// Trait counterpart of `resolve_type_in`.
+    pub(crate) fn resolve_trait_in(&self, from_module: &str, segments: &[String]) -> TraitLookup {
+        if segments.len() > 1 {
+            let name = segments.last().unwrap();
+            return match self.resolve_qualifier_in(from_module, &segments[..segments.len() - 1]) {
+                QualifierLookup::Module(target) => {
+                    let canon = canonical_type_name(&target, name);
+                    match self.traits.get(&canon) {
+                        Some(info) => {
+                            if target != from_module && !target.is_empty() && !info.pub_ {
+                                TraitLookup::Private(canon)
+                            } else {
+                                TraitLookup::Found(canon)
+                            }
+                        }
+                        None => TraitLookup::NotInModule(target),
+                    }
+                }
+                QualifierLookup::Ambiguous(modules) => {
+                    if modules
+                        .iter()
+                        .any(|m| self.traits.contains_key(&canonical_type_name(m, name)))
+                    {
+                        TraitLookup::Ambiguous(modules)
+                    } else {
+                        TraitLookup::NotFound
+                    }
+                }
+                QualifierLookup::NotModule => TraitLookup::NotFound,
+            };
+        }
+        let name = &segments[0];
+        for module in [from_module, ""] {
+            let canon = canonical_type_name(module, name);
+            if self.traits.contains_key(&canon) {
+                return TraitLookup::Found(canon);
+            }
+            if from_module.is_empty() {
+                break;
+            }
+        }
+        let mut pub_candidates: Vec<(String, String)> = Vec::new();
+        let mut private_candidates: Vec<(String, String)> = Vec::new();
+        for (canon, info) in &self.traits {
+            if &info.name == name && info.module != from_module && !info.module.is_empty() {
+                if info.pub_ {
+                    pub_candidates.push((info.module.clone(), canon.clone()));
+                } else {
+                    private_candidates.push((info.module.clone(), canon.clone()));
+                }
+            }
+        }
+        pub_candidates.sort();
+        private_candidates.sort();
+        match pub_candidates.len() {
+            1 => TraitLookup::Found(pub_candidates.into_iter().next().unwrap().1),
+            0 => match private_candidates.into_iter().next() {
+                Some((_, canon)) => TraitLookup::Private(canon),
+                None => TraitLookup::NotFound,
+            },
+            _ => TraitLookup::Ambiguous(pub_candidates.iter().map(|(m, _)| m.clone()).collect()),
+        }
+    }
+
+    pub(crate) fn ambiguous_type_err(
+        &self,
+        span: &Span,
+        kind: &str,
+        name: &str,
+        modules: &[String],
+    ) -> Diagnostic {
+        Diagnostic::new(
+            span.clone(),
+            "E3115",
+            format!("{} '{}' is ambiguous: it is defined in {}", kind, name, modules.join(", ")),
+        )
+        .hint(format!(
+            "qualify it with its module, like {}.{}",
+            modules.first().cloned().unwrap_or_default(),
+            name
+        ))
+    }
+
+    pub(crate) fn private_type_err(&self, span: &Span, kind: &str, canon: &str) -> Diagnostic {
+        let (module, name) = canon.split_once("::").unwrap_or(("", canon));
+        Diagnostic::new(
+            span.clone(),
+            "E3115",
+            format!("{} {} is private to module {}", kind, name, module),
+        )
+        .hint(format!("mark it pub {} in its file", kind))
+    }
+
+    /// Canonicalize a source type written in `from_module`: every
+    /// `Type::Named` that refers to a struct/enum becomes its canonical
+    /// `module::Name` form. Generic parameters (in `generics`) and
+    /// already-canonical names pass through. Unknown/ambiguous/private
+    /// type names are errors here, replacing the old validate-only pass.
+    pub(crate) fn canon_type_in(
+        &self,
+        t: &Type,
+        from_module: &str,
+        generics: &HashSet<String>,
+        span: &Span,
+    ) -> BResult<Type> {
+        Ok(match t {
+            Type::Named(name, args) => {
+                let args: Vec<Type> = args
+                    .iter()
+                    .map(|a| self.canon_type_in(a, from_module, generics, span))
+                    .collect::<BResult<_>>()?;
+                if name.contains("::") || generics.contains(name) {
+                    Type::Named(name.clone(), args)
+                } else {
+                    let segments: Vec<String> = name.split('.').map(|s| s.to_string()).collect();
+                    match self.resolve_type_in(from_module, &segments) {
+                        TypeLookup::Found(canon, is_struct) => {
+                            let (kind, want) = if is_struct {
+                                ("struct", self.structs.get(&canon).map(|i| i.generics.len()))
+                            } else {
+                                ("enum", self.enums.get(&canon).map(|i| i.generics.len()))
+                            };
+                            if let Some(want) = want {
+                                if args.len() != want {
+                                    return Err(Diagnostic::new(span.clone(), "E3008",
+                                        format!("{} {} takes {} type argument(s), found {}",
+                                            kind, display_type_name(&canon), want, args.len())));
+                                }
+                            }
+                            Type::Named(canon, args)
+                        }
+                        TypeLookup::Ambiguous(modules) => {
+                            return Err(self.ambiguous_type_err(
+                                span,
+                                "type",
+                                segments.last().unwrap(),
+                                &modules,
+                            ));
+                        }
+                        TypeLookup::Private(canon) => {
+                            let kind = if self.structs.contains_key(&canon) { "struct" } else { "enum" };
+                            return Err(self.private_type_err(span, kind, &canon));
+                        }
+                        TypeLookup::NotInModule(module) => {
+                            return Err(Diagnostic::new(span.clone(), "E3008",
+                                format!("module {} has no type '{}'", module, segments.last().unwrap()))
+                                .hint("check the spelling, or define it with pub struct/enum in that module"));
+                        }
+                        TypeLookup::NotFound => {
+                            return Err(Diagnostic::new(span.clone(), "E3008",
+                                format!("unknown type '{}'", name))
+                                .hint("check the spelling, or define the struct/enum first"));
+                        }
+                    }
+                }
+            }
+            Type::VecT(a) => Type::VecT(Box::new(self.canon_type_in(a, from_module, generics, span)?)),
+            Type::MapT(k, v) => Type::MapT(
+                Box::new(self.canon_type_in(k, from_module, generics, span)?),
+                Box::new(self.canon_type_in(v, from_module, generics, span)?),
+            ),
+            Type::OptionT(a) => {
+                Type::OptionT(Box::new(self.canon_type_in(a, from_module, generics, span)?))
+            }
+            Type::ResultT(a, b) => Type::ResultT(
+                Box::new(self.canon_type_in(a, from_module, generics, span)?),
+                Box::new(self.canon_type_in(b, from_module, generics, span)?),
+            ),
+            Type::Array(a, n) => {
+                Type::Array(Box::new(self.canon_type_in(a, from_module, generics, span)?), *n)
+            }
+            Type::Slice(a) => Type::Slice(Box::new(self.canon_type_in(a, from_module, generics, span)?)),
+            Type::Tuple(ts) => Type::Tuple(
+                ts.iter()
+                    .map(|x| self.canon_type_in(x, from_module, generics, span))
+                    .collect::<BResult<_>>()?,
+            ),
+            Type::FnT(ps, r) => Type::FnT(
+                ps.iter()
+                    .map(|x| self.canon_type_in(x, from_module, generics, span))
+                    .collect::<BResult<_>>()?,
+                Box::new(self.canon_type_in(r, from_module, generics, span)?),
+            ),
+            Type::Ref(a, m) => Type::Ref(Box::new(self.canon_type_in(a, from_module, generics, span)?), *m),
+            Type::Ptr(a, m) => Type::Ptr(Box::new(self.canon_type_in(a, from_module, generics, span)?), *m),
+            other => other.clone(),
+        })
+    }
+
+    /// Canonicalize a type written in the current module/function context.
+    pub(crate) fn canon_type(&self, t: &Type, span: &Span) -> BResult<Type> {
+        self.canon_type_in(t, &self.current_module.clone(), &self.generic_params.clone(), span)
+    }
+
+    /// Canonicalize a fn signature (param/return types and trait bounds)
+    /// in the module where the fn was written. `extra_generics` are
+    /// impl/trait generics in scope for methods.
+    pub(crate) fn canon_fn_sig(&self, f: &mut FnDecl, extra_generics: &[String]) -> BResult<()> {
+        let mut generics: HashSet<String> = f.generics.iter().map(|(n, _)| n.clone()).collect();
+        generics.extend(extra_generics.iter().cloned());
+        for (g, bounds) in &mut f.generics {
+            for bound in bounds.iter_mut() {
+                if bound.contains("::") {
+                    continue;
+                }
+                let segments: Vec<String> = bound.split('.').map(|s| s.to_string()).collect();
+                *bound = match self.resolve_trait_in(&f.module, &segments) {
+                    TraitLookup::Found(canon) => canon,
+                    TraitLookup::Ambiguous(modules) => {
+                        return Err(self.ambiguous_type_err(
+                            &f.span,
+                            "trait",
+                            segments.last().unwrap(),
+                            &modules,
+                        ));
+                    }
+                    TraitLookup::Private(canon) => {
+                        return Err(self.private_type_err(&f.span, "trait", &canon));
+                    }
+                    TraitLookup::NotInModule(module) => {
+                        return Err(Diagnostic::new(f.span.clone(), "E3005",
+                            format!("module {} has no trait '{}'", module, segments.last().unwrap())));
+                    }
+                    TraitLookup::NotFound => {
+                        return Err(Diagnostic::new(f.span.clone(), "E3005",
+                            format!("unknown trait '{}' in bound {}: {}", bound, g, bound))
+                            .hint("check the spelling, or define the trait first"));
+                    }
+                };
+            }
+        }
+        for p in &mut f.params {
+            if let Some(ty) = &p.ty {
+                p.ty = Some(self.canon_type_in(ty, &f.module, &generics, &p.span)?);
+            }
+        }
+        if let Some(ret) = &f.ret {
+            f.ret = Some(self.canon_type_in(ret, &f.module, &generics, &f.span)?);
+        }
+        Ok(())
+    }
+
+    /// Resolve an impl header type (`impl Point`, `impl a.Point`,
+    /// `impl String`) to its method-table key: canonical name for
+    /// struct/enum, plain name for builtin types.
+    fn resolve_impl_type(&self, from_module: &str, dotted: &str, span: &Span) -> BResult<String> {
+        let segments: Vec<String> = dotted.split('.').map(|s| s.to_string()).collect();
+        match self.resolve_type_in(from_module, &segments) {
+            TypeLookup::Found(canon, _) => Ok(canon),
+            TypeLookup::Ambiguous(modules) => Err(self.ambiguous_type_err(
+                span,
+                "type",
+                segments.last().unwrap(),
+                &modules,
+            )),
+            TypeLookup::Private(canon) => {
+                let kind = if self.structs.contains_key(&canon) { "struct" } else { "enum" };
+                Err(self.private_type_err(span, kind, &canon))
+            }
+            TypeLookup::NotInModule(module) => Err(Diagnostic::new(span.clone(), "E3008",
+                format!("module {} has no type '{}'", module, segments.last().unwrap()))),
+            TypeLookup::NotFound => {
+                if segments.len() == 1
+                    && matches!(
+                        dotted,
+                        "String" | "Int" | "Float" | "Bool" | "Char" | "Vec" | "Map" | "Option"
+                            | "Result" | "Json"
+                    )
+                {
+                    Ok(dotted.to_string())
+                } else {
+                    Err(Diagnostic::new(span.clone(), "E3008",
+                        format!("impl for unknown type '{}'", dotted))
+                        .hint("check the spelling, or define the struct/enum first"))
+                }
+            }
+        }
+    }
+
+    /// Resolve an impl header trait (`impl Show for ...`,
+    /// `impl a.Show for ...`) to its canonical trait name.
+    fn resolve_impl_trait(&self, from_module: &str, dotted: &str, span: &Span) -> BResult<String> {
+        let segments: Vec<String> = dotted.split('.').map(|s| s.to_string()).collect();
+        match self.resolve_trait_in(from_module, &segments) {
+            TraitLookup::Found(canon) => Ok(canon),
+            TraitLookup::Ambiguous(modules) => Err(self.ambiguous_type_err(
+                span,
+                "trait",
+                segments.last().unwrap(),
+                &modules,
+            )),
+            TraitLookup::Private(canon) => Err(self.private_type_err(span, "trait", &canon)),
+            TraitLookup::NotInModule(module) => Err(Diagnostic::new(span.clone(), "E3005",
+                format!("module {} has no trait '{}'", module, segments.last().unwrap()))),
+            TraitLookup::NotFound => Err(Diagnostic::new(span.clone(), "E3005",
+                format!("impl of unknown trait '{}'", dotted))
+                .hint("check the spelling, or define the trait first")),
+        }
+    }
+
     fn collect(&mut self, program: &Program) -> BResult<()> {
         // Pre-pass: known modules + import qualifier maps, so resolution
         // does not depend on decl order (imported decls come first).
@@ -569,19 +1014,30 @@ impl Checker {
                 }
             }
         }
+        // Impl headers are resolved after the decl loop, once every
+        // struct/enum/trait is known (an impl may precede its type).
+        let mut impl_decls: Vec<Decl> = Vec::new();
         for decl in &program.decls {
             match &decl.kind {
                 DeclKind::Import { .. } => {
                     // handled in the pre-pass above
                 }
                 DeclKind::Struct { name, generics, fields } => {
-                    if self.structs.contains_key(name) || self.enums.contains_key(name) {
+                    let canon = canonical_type_name(&decl.module, name);
+                    if self.structs.contains_key(&canon) || self.enums.contains_key(&canon) {
+                        let where_ = if decl.module.is_empty() {
+                            "in the main module".to_string()
+                        } else {
+                            format!("in module {}", decl.module)
+                        };
                         return Err(Diagnostic::new(decl.span.clone(), "E3003",
-                            format!("type '{}' is already defined", name)));
+                            format!("type '{}' is already defined {}", name, where_))
+                            .hint("rename one of them; the same type name in a different module is fine"));
                     }
                     self.structs.insert(
-                        name.clone(),
+                        canon,
                         StructInfo {
+                            name: name.clone(),
                             generics: generics.clone(),
                             fields: fields.iter().map(|(n, t, p, _)| (n.clone(), t.clone(), *p)).collect(),
                             attrs: decl.attrs.clone(),
@@ -591,13 +1047,21 @@ impl Checker {
                     );
                 }
                 DeclKind::Enum { name, generics, variants } => {
-                    if self.structs.contains_key(name) || self.enums.contains_key(name) {
+                    let canon = canonical_type_name(&decl.module, name);
+                    if self.structs.contains_key(&canon) || self.enums.contains_key(&canon) {
+                        let where_ = if decl.module.is_empty() {
+                            "in the main module".to_string()
+                        } else {
+                            format!("in module {}", decl.module)
+                        };
                         return Err(Diagnostic::new(decl.span.clone(), "E3003",
-                            format!("type '{}' is already defined", name)));
+                            format!("type '{}' is already defined {}", name, where_))
+                            .hint("rename one of them; the same type name in a different module is fine"));
                     }
                     self.enums.insert(
-                        name.clone(),
+                        canon,
                         EnumInfo {
+                            name: name.clone(),
                             generics: generics.clone(),
                             variants: variants.iter().map(|(n, p, _)| (n.clone(), p.clone())).collect(),
                             module: decl.module.clone(),
@@ -605,15 +1069,35 @@ impl Checker {
                         },
                     );
                 }
-                DeclKind::Trait { name, methods, .. } => {
-                    // Trait names still share the global namespace; record the
-                    // defining module on methods so default-method bodies
-                    // resolve unqualified fns in the trait's module.
+                DeclKind::Trait { name, generics, methods } => {
+                    let canon = canonical_type_name(&decl.module, name);
+                    if self.traits.contains_key(&canon) {
+                        let where_ = if decl.module.is_empty() {
+                            "in the main module".to_string()
+                        } else {
+                            format!("in module {}", decl.module)
+                        };
+                        return Err(Diagnostic::new(decl.span.clone(), "E3003",
+                            format!("trait '{}' is already defined {}", name, where_))
+                            .hint("rename one of them; the same trait name in a different module is fine"));
+                    }
+                    // Record the defining module on methods so
+                    // default-method bodies resolve unqualified names in
+                    // the trait's module.
                     let mut methods = methods.clone();
                     for m in &mut methods {
                         m.module = decl.module.clone();
                     }
-                    self.traits.insert(name.clone(), methods);
+                    self.traits.insert(
+                        canon,
+                        TraitInfo {
+                            name: name.clone(),
+                            generics: generics.clone(),
+                            methods,
+                            module: decl.module.clone(),
+                            pub_: decl.pub_,
+                        },
+                    );
                 }
                 DeclKind::Fn(f) => {
                     let key = (decl.module.clone(), f.name.clone());
@@ -639,23 +1123,31 @@ impl Checker {
                     }
                     self.functions.insert(key, f);
                 }
-                DeclKind::Impl { trait_name, type_name, methods, .. } => {
-                    if let Some(tr) = trait_name {
-                        self.trait_impls.insert((tr.clone(), type_name.clone()));
-                    }
-                    for m in methods {
-                        let mut m = m.clone();
-                        m.module = decl.module.clone();
-                        // symbol name encodes type
-                        let key = (type_name.clone(), m.name.clone());
-                        if self.methods.contains_key(&key) {
-                            return Err(Diagnostic::new(m.span.clone(), "E3004",
-                                format!("method {}.{} is already defined", type_name, m.name)));
-                        }
-                        self.methods.insert(key, m);
-                    }
+                DeclKind::Impl { .. } => {
+                    impl_decls.push(decl.clone());
                 }
                 DeclKind::Const { name, ty, value } => {
+                    // Consts still share one global namespace (no
+                    // mod.CONST yet), so any duplicate name is an error
+                    // instead of the old silent last-wins overwrite.
+                    if let Some((_, _, _, _, prev_module)) =
+                        self.const_decls.iter().find(|(n, _, _, _, _)| n == name)
+                    {
+                        let where_ = if prev_module == &decl.module {
+                            if decl.module.is_empty() {
+                                "in the main module".to_string()
+                            } else {
+                                format!("in module {}", decl.module)
+                            }
+                        } else if prev_module.is_empty() {
+                            "in the main module".to_string()
+                        } else {
+                            format!("in module {}", prev_module)
+                        };
+                        return Err(Diagnostic::new(decl.span.clone(), "E3003",
+                            format!("const '{}' is already defined {}", name, where_))
+                            .hint("const names are not module-namespaced yet; rename one of them"));
+                    }
                     self.const_decls.push((
                         name.clone(),
                         ty.clone(),
@@ -666,34 +1158,193 @@ impl Checker {
                 }
                 DeclKind::Extern { fns, .. } => {
                     for f in fns {
-                        self.externs.insert(f.name.clone(), f.clone());
+                        let mut f = f.clone();
+                        f.module = decl.module.clone();
+                        // Duplicate extern declarations are checked after
+                        // signature canonicalization below: same C symbol
+                        // with the same signature is fine, a different
+                        // signature is an error (was silent overwrite).
+                        self.extern_decls.push(f);
                     }
                 }
                 DeclKind::Macro { name, params, body } => {
-                    self.macros.insert(name.clone(), (params.clone(), body.clone()));
+                    // Macros still share one global namespace (no
+                    // mod.macro! syntax yet), so any duplicate name is
+                    // an error instead of silent last-wins overwrite.
+                    if let Some((_, _, prev_module)) = self.macros.get(name) {
+                        let where_ = if prev_module == &decl.module {
+                            if decl.module.is_empty() {
+                                "in the main module".to_string()
+                            } else {
+                                format!("in module {}", decl.module)
+                            }
+                        } else if prev_module.is_empty() {
+                            "in the main module".to_string()
+                        } else {
+                            format!("in module {}", prev_module)
+                        };
+                        return Err(Diagnostic::new(decl.span.clone(), "E3003",
+                            format!("macro '{}' is already defined {}", name, where_))
+                            .hint("macro names are not module-namespaced yet; rename one of them"));
+                    }
+                    self.macros.insert(
+                        name.clone(),
+                        (params.clone(), body.clone(), decl.module.clone()),
+                    );
                 }
             }
         }
-        // trait impl completeness + default methods
-        let impls: Vec<(String, String)> = self.trait_impls.iter().cloned().collect();
-        for (tr, ty) in impls {
-            let trait_methods = match self.traits.get(&tr) {
-                Some(m) => m.clone(),
-                None => {
-                    return Err(Diagnostic::new(Span::dummy(), "E3005",
-                        format!("impl of unknown trait '{}'", tr)));
+        // Canonicalize struct field / enum payload types in their
+        // defining module (this also validates the type names).
+        let struct_keys: Vec<String> = self.structs.keys().cloned().collect();
+        for canon in struct_keys {
+            let info = self.structs.get(&canon).unwrap().clone();
+            let generics: HashSet<String> = info.generics.iter().cloned().collect();
+            let mut fields = Vec::new();
+            for (fname, fty, fpub) in &info.fields {
+                let fty = self
+                    .canon_type_in(fty, &info.module, &generics, &Span::dummy())
+                    .map_err(|mut d| {
+                        d.message = format!(
+                            "in struct {}.{}: {}",
+                            display_type_name(&canon),
+                            fname,
+                            d.message
+                        );
+                        d
+                    })?;
+                fields.push((fname.clone(), fty, *fpub));
+            }
+            self.structs.get_mut(&canon).unwrap().fields = fields;
+        }
+        let enum_keys: Vec<String> = self.enums.keys().cloned().collect();
+        for canon in enum_keys {
+            let info = self.enums.get(&canon).unwrap().clone();
+            let generics: HashSet<String> = info.generics.iter().cloned().collect();
+            let mut variants = Vec::new();
+            for (vname, payload) in &info.variants {
+                let mut new_payload = Vec::new();
+                for (pname, pty) in payload {
+                    let pty = self
+                        .canon_type_in(pty, &info.module, &generics, &Span::dummy())
+                        .map_err(|mut d| {
+                            d.message = format!(
+                                "in enum {}.{}: {}",
+                                display_type_name(&canon),
+                                vname,
+                                d.message
+                            );
+                            d
+                        })?;
+                    new_payload.push((pname.clone(), pty));
                 }
-            };
-            for tm in trait_methods {
+                variants.push((vname.clone(), new_payload));
+            }
+            self.enums.get_mut(&canon).unwrap().variants = variants;
+        }
+        // Canonicalize trait method, function, and extern signatures in
+        // their defining modules.
+        let trait_keys: Vec<String> = self.traits.keys().cloned().collect();
+        for canon in trait_keys {
+            let info = self.traits.get(&canon).unwrap().clone();
+            let mut methods = info.methods.clone();
+            for m in &mut methods {
+                self.canon_fn_sig(m, &info.generics)?;
+            }
+            self.traits.get_mut(&canon).unwrap().methods = methods;
+        }
+        let fn_keys: Vec<(String, String)> = self.functions.keys().cloned().collect();
+        for key in fn_keys {
+            let mut f = self.functions.get(&key).unwrap().clone();
+            self.canon_fn_sig(&mut f, &[])?;
+            self.functions.insert(key, f);
+        }
+        // Externs: canonicalize, then dedup by C symbol. The same symbol
+        // declared again with the same signature is fine (two modules may
+        // both declare a libc fn); a different signature is an error.
+        let extern_decls = std::mem::take(&mut self.extern_decls);
+        for mut f in extern_decls {
+            self.canon_fn_sig(&mut f, &[])?;
+            if let Some(prev) = self.externs.get(&f.name) {
+                let same_sig = prev.params.len() == f.params.len()
+                    && prev
+                        .params
+                        .iter()
+                        .zip(f.params.iter())
+                        .all(|(a, b)| a.ty == b.ty)
+                    && prev.ret == f.ret;
+                if !same_sig {
+                    return Err(Diagnostic::new(f.span.clone(), "E3003",
+                        format!("extern fn '{}' is already declared with a different signature", f.name))
+                        .hint("extern names are C symbols and share one namespace; make the signatures match or rename"));
+                }
+            } else {
+                self.externs.insert(f.name.clone(), f);
+            }
+        }
+        // Resolve impl headers now that all types/traits are known.
+        for decl in &impl_decls {
+            if let DeclKind::Impl { trait_name, type_name, generics, methods } = &decl.kind {
+                let type_key = self.resolve_impl_type(&decl.module, type_name, &decl.span)?;
+                if let Some(tr) = trait_name {
+                    let trait_key = self.resolve_impl_trait(&decl.module, tr, &decl.span)?;
+                    if self
+                        .trait_impls
+                        .insert((trait_key.clone(), type_key.clone()), generics.clone())
+                        .is_some()
+                    {
+                        return Err(Diagnostic::new(decl.span.clone(), "E3004",
+                            format!(
+                                "impl {} for {} is already defined",
+                                display_type_name(&trait_key),
+                                display_type_name(&type_key)
+                            )));
+                    }
+                }
+                for m in methods {
+                    let mut m = m.clone();
+                    m.module = decl.module.clone();
+                    m.symbol = method_symbol(&type_key, &m.name);
+                    self.canon_fn_sig(&mut m, generics)?;
+                    let key = (type_key.clone(), m.name.clone());
+                    if self.methods.contains_key(&key) {
+                        return Err(Diagnostic::new(m.span.clone(), "E3004",
+                            format!(
+                                "method {}.{} is already defined",
+                                display_type_name(&type_key),
+                                m.name
+                            )));
+                    }
+                    self.impl_bodies
+                        .push((m.clone(), type_key.clone(), generics.clone()));
+                    self.methods.insert(key, (m, generics.clone(), generics.clone()));
+                }
+            }
+        }
+        // Trait impl completeness + default methods. Defaults are copied
+        // per impl, keyed by the canonical type, so same-named types in
+        // different modules get distinct default-method symbols.
+        let impls: Vec<((String, String), Vec<String>)> =
+            self.trait_impls.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        for ((tr, ty), impl_generics) in impls {
+            let trait_info = self.traits.get(&tr).unwrap().clone();
+            for tm in &trait_info.methods {
                 let key = (ty.clone(), tm.name.clone());
                 if !self.methods.contains_key(&key) {
                     if tm.body.is_some() {
-                        let mut tm = tm;
-                        tm.symbol = format!("bone_method_{}_{}", ty, tm.name);
-                        self.methods.insert(key, tm);
+                        let mut tm = tm.clone();
+                        tm.symbol = method_symbol(&ty, &tm.name);
+                        let mut extra = impl_generics.clone();
+                        extra.extend(trait_info.generics.iter().cloned());
+                        self.methods.insert(key, (tm, impl_generics.clone(), extra));
                     } else {
                         return Err(Diagnostic::new(tm.span.clone(), "E3006",
-                            format!("impl {} for {} is missing method '{}'", tr, ty, tm.name))
+                            format!(
+                                "impl {} for {} is missing method '{}'",
+                                display_type_name(&tr),
+                                display_type_name(&ty),
+                                tm.name
+                            ))
                             .hint(format!("add fn {}(...) inside the impl block", tm.name)));
                     }
                 }
@@ -948,139 +1599,62 @@ impl Checker {
     }
 
     fn check_bodies(&mut self, program: &Program) -> BResult<()> {
-        // validate type names in struct/enum fields
-        let structs: Vec<(String, StructInfo)> = self.structs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        for (name, info) in structs {
-            self.generic_params = info.generics.iter().cloned().collect();
-            for (fname, fty, _) in &info.fields {
-                self.validate_type(fty, &Span::dummy()).map_err(|mut d| {
-                    d.message = format!("in struct {}.{}: {}", name, fname, d.message);
-                    d
-                })?;
-            }
-        }
-        let enums: Vec<(String, EnumInfo)> = self.enums.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        for (name, info) in enums {
-            self.generic_params = info.generics.iter().cloned().collect();
-            for (vname, payload) in &info.variants {
-                for (_, ty) in payload {
-                    self.validate_type(ty, &Span::dummy()).map_err(|mut d| {
-                        d.message = format!("in enum {}.{}: {}", name, vname, d.message);
-                        d
-                    })?;
-                }
-            }
-        }
-        self.generic_params.clear();
-
-        let mut bodies: Vec<(FnDecl, Option<String>)> = Vec::new(); // fn, self type
+        // Struct/enum field types were canonicalized (and validated) in
+        // collect, in their defining modules.
+        let mut bodies: Vec<(FnDecl, Option<String>, Vec<String>)> = Vec::new();
         for decl in &program.decls {
-            match &decl.kind {
-                DeclKind::Fn(f) => {
-                    let mut f = f.clone();
-                    f.module = decl.module.clone();
-                    bodies.push((f, None));
-                }
-                DeclKind::Impl { type_name, methods, .. } => {
-                    for m in methods {
-                        let mut m = m.clone();
-                        m.module = decl.module.clone();
-                        m.symbol = format!("bone_method_{}_{}", type_name, m.name);
-                        bodies.push((m, Some(type_name.clone())));
-                    }
-                }
-                _ => {}
+            if let DeclKind::Fn(f) = &decl.kind {
+                let mut f = f.clone();
+                f.module = decl.module.clone();
+                bodies.push((f, None, Vec::new()));
             }
         }
-        // trait default methods not in impls: check with Self as generic named type
-        let trait_defaults: Vec<FnDecl> = self
-            .traits
-            .values()
-            .flat_map(|ms| ms.iter().filter(|m| m.body.is_some()).cloned().collect::<Vec<_>>())
-            .collect();
-        for m in trait_defaults {
-            // only check once if it was copied into an impl; bodies already include impl copies
-            let _ = m;
+        // Impl methods were resolved to canonical type keys in collect.
+        for (m, type_key, generics) in std::mem::take(&mut self.impl_bodies) {
+            bodies.push((m, Some(type_key), generics));
         }
 
         let mut seen_symbols: HashSet<String> = HashSet::new();
-        for (f, self_type) in bodies {
+        for (f, self_type, extra_generics) in bodies {
             seen_symbols.insert(f.mangled());
-            self.check_fn(&f, self_type.as_deref())?;
+            let f = self.check_fn(&f, self_type.as_deref(), &extra_generics)?;
             self.all_bodies.push(f);
         }
-        // trait default methods copied into impls
-        let defaults: Vec<((String, String), FnDecl)> = self
+        // Trait default methods copied into impls (not already checked as
+        // impl bodies). Each copy is checked with its impl's self type.
+        let defaults: Vec<((String, String), FnDecl, Vec<String>)> = self
             .methods
             .iter()
-            .filter(|(_, m)| m.body.is_some() && !seen_symbols.contains(&m.mangled()))
-            .map(|(k, m)| (k.clone(), m.clone()))
+            .filter(|(_, (m, _, _))| m.body.is_some() && !seen_symbols.contains(&m.mangled()))
+            .map(|(k, (m, _, extra))| (k.clone(), m.clone(), extra.clone()))
             .collect();
-        for ((ty, _), m) in defaults {
-            self.check_fn(&m, Some(&ty))?;
+        for ((ty, _), m, extra_generics) in defaults {
+            let m = self.check_fn(&m, Some(&ty), &extra_generics)?;
             self.all_bodies.push(m);
         }
         Ok(())
     }
 
-    pub(crate) fn validate_type(&self, t: &Type, span: &Span) -> BResult<()> {
-        match t {
-            Type::Named(name, args) => {
-                if self.generic_params.contains(name) {
-                    return Ok(());
-                }
-                if let Some(info) = self.structs.get(name) {
-                    if args.len() != info.generics.len() {
-                        return Err(Diagnostic::new(span.clone(), "E3008",
-                            format!("struct {} takes {} type argument(s), found {}", name, info.generics.len(), args.len())));
-                    }
-                } else if let Some(info) = self.enums.get(name) {
-                    if args.len() != info.generics.len() {
-                        return Err(Diagnostic::new(span.clone(), "E3008",
-                            format!("enum {} takes {} type argument(s), found {}", name, info.generics.len(), args.len())));
-                    }
-                } else {
-                    return Err(Diagnostic::new(span.clone(), "E3008",
-                        format!("unknown type '{}'", name))
-                        .hint("check the spelling, or define the struct/enum first"));
-                }
-                for a in args {
-                    self.validate_type(a, span)?;
-                }
-                Ok(())
-            }
-            Type::VecT(a) | Type::OptionT(a) | Type::Array(a, _) | Type::Slice(a) | Type::Ref(a, _)
-            | Type::Ptr(a, _) => self.validate_type(a, span),
-            Type::MapT(k, v) | Type::ResultT(k, v) => {
-                self.validate_type(k, span)?;
-                self.validate_type(v, span)
-            }
-            Type::Tuple(ts) => {
-                for t in ts {
-                    self.validate_type(t, span)?;
-                }
-                Ok(())
-            }
-            Type::FnT(ps, r) => {
-                for t in ps {
-                    self.validate_type(t, span)?;
-                }
-                self.validate_type(r, span)
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn check_fn(&mut self, f: &FnDecl, self_type: Option<&str>) -> BResult<()> {
+    /// Check one fn/method body. Returns the decl with a canonicalized
+    /// signature (the copy codegen sees). `extra_generics` are impl/trait
+    /// generics in scope for methods.
+    fn check_fn(
+        &mut self,
+        f: &FnDecl,
+        self_type: Option<&str>,
+        extra_generics: &[String],
+    ) -> BResult<FnDecl> {
+        let mut f = f.clone();
+        self.canon_fn_sig(&mut f, extra_generics)?;
         self.current_fn = f.name.clone();
         self.current_module = f.module.clone();
         self.generic_params = f.generics.iter().map(|(n, _)| n.clone()).collect();
+        self.generic_params.extend(extra_generics.iter().cloned());
         let ret = f.ret.clone().unwrap_or(Type::Unit);
-        self.validate_type(&ret, &f.span)?;
         self.current_ret = ret.clone();
         self.scopes = vec![HashMap::new()];
         self.unsafe_depth = if f.is_unsafe { 1 } else { 0 };
-        for p in &f.params {
+        for p in f.params.clone() {
             if p.name == "self" {
                 let ty = match self_type {
                     Some(t) => self.self_type(t),
@@ -1099,7 +1673,6 @@ impl Checker {
                             format!("parameter '{}' needs a type, like {}: Int", stripped, stripped)));
                     }
                 };
-                self.validate_type(&ty, &p.span)?;
                 self.declare(stripped, ty, true, &p.span)?;
             } else {
                 let ty = match &p.ty {
@@ -1110,7 +1683,6 @@ impl Checker {
                             .hint("Bone function signatures always write types (easy for humans and AI)"));
                     }
                 };
-                self.validate_type(&ty, &p.span)?;
                 if let Some(d) = &p.default {
                     let dt = self.expr(d, Some(&ty))?;
                     self.unify(&ty, &dt, &d.span, "in default argument")?;
@@ -1118,7 +1690,7 @@ impl Checker {
                 self.declare(&p.name, ty, false, &p.span)?;
             }
         }
-        if let Some(body) = &f.body {
+        if let Some(body) = &f.body.clone() {
             let returns = self.block(body)?;
             if ret != Type::Unit && !returns {
                 return Err(Diagnostic::new(f.span.clone(), "E3011",
@@ -1128,7 +1700,7 @@ impl Checker {
         }
         self.scopes.clear();
         self.generic_params.clear();
-        Ok(())
+        Ok(f)
     }
 
     pub(crate) fn self_type(&self, t: &str) -> Type {
@@ -1142,6 +1714,8 @@ impl Checker {
                 "Int" => Type::Int,
                 "Float" => Type::Float,
                 "Bool" => Type::Bool,
+                "Char" => Type::Char,
+                "Json" => Type::Json,
                 _ => Type::Named(t.to_string(), vec![]),
             }
         }
@@ -1191,9 +1765,12 @@ impl Checker {
     pub(crate) fn stmt(&mut self, s: &Stmt) -> BResult<bool> {
         match &s.kind {
             StmtKind::Let { pattern, ty, value, mutable } => {
-                let vt = self.expr(value, ty.as_ref())?;
-                if let Some(t) = ty {
-                    self.validate_type(t, &s.span)?;
+                let canon_ty = match ty {
+                    Some(t) => Some(self.canon_type(t, &s.span)?),
+                    None => None,
+                };
+                let vt = self.expr(value, canon_ty.as_ref())?;
+                if let Some(t) = &canon_ty {
                     self.unify(t, &vt, &s.span, "in let binding")?;
                 }
                 let final_ty = self.resolve(&vt);
@@ -1516,14 +2093,14 @@ impl Checker {
                 if let Some(info) = self.structs.get(name).cloned() {
                     if info.module != self.current_module && !info.module.is_empty() && !info.pub_ {
                         return Err(Diagnostic::new(expr.span.clone(), "E3022",
-                            format!("struct {} is private to its module", name))
+                            format!("struct {} is private to its module", display_type_name(name)))
                             .hint("mark it pub struct in its file"));
                     }
                     for (i, (fname, fty, fpub)) in info.fields.iter().enumerate() {
                         if fname == field {
                             if info.module != self.current_module && !info.module.is_empty() && !fpub {
                                 return Err(Diagnostic::new(expr.span.clone(), "E3022",
-                                    format!("field {}.{} is private", name, field))
+                                    format!("field {}.{} is private", display_type_name(name), field))
                                     .hint("mark the field pub in its struct"));
                             }
                             self.ann.fields.insert(expr.id, i);
@@ -1531,17 +2108,17 @@ impl Checker {
                         }
                     }
                     Err(Diagnostic::new(expr.span.clone(), "E3023",
-                        format!("struct {} has no field '{}'", name, field))
+                        format!("struct {} has no field '{}'", display_type_name(name), field))
                         .hint(format!("fields are: {}", info.fields.iter().map(|f| f.0.clone()).collect::<Vec<_>>().join(", "))))
                 } else if self.enums.contains_key(name) {
                     Err(Diagnostic::new(expr.span.clone(), "E3023",
-                        format!("enum {} has no field '{}' — use match to read variants", name, field)))
+                        format!("enum {} has no field '{}' — use match to read variants", display_type_name(name), field)))
                 } else if self.generic_params.contains(name) {
                     Err(Diagnostic::new(expr.span.clone(), "E3023",
                         format!("cannot read field '{}' of generic {}", field, name)))
                 } else {
                     Err(Diagnostic::new(expr.span.clone(), "E3023",
-                        format!("unknown type {}", name)))
+                        format!("unknown type {}", display_type_name(name))))
                 }
             }
             Type::Tuple(ts) => {
@@ -1665,12 +2242,41 @@ impl Checker {
                 _ => {}
             }
         }
-        // Enum.Variant
+        // Enum.Variant, mod.Enum.Variant, or a bare variant whose enum
+        // comes from the scrutinee type. The enum part resolves through
+        // the same type resolution as annotations, so a.Color.Red and
+        // b.Color.Red are different enums.
         let enum_name = if path.len() >= 2 {
-            path[path.len() - 2].clone()
+            let type_path = &path[..path.len() - 1];
+            match self.resolve_type(type_path) {
+                TypeLookup::Found(canon, false) => canon,
+                TypeLookup::Found(canon, true) => {
+                    return Err(Diagnostic::new(span.clone(), "E3024",
+                        format!("{} is a struct, not an enum", display_type_name(&canon))));
+                }
+                TypeLookup::Ambiguous(modules) => {
+                    return Err(self.ambiguous_type_err(
+                        span,
+                        "type",
+                        type_path.last().unwrap(),
+                        &modules,
+                    ));
+                }
+                TypeLookup::Private(canon) => {
+                    return Err(self.private_type_err(span, "enum", &canon));
+                }
+                TypeLookup::NotInModule(module) => {
+                    return Err(Diagnostic::new(span.clone(), "E3024",
+                        format!("module {} has no type '{}'", module, type_path.last().unwrap())));
+                }
+                TypeLookup::NotFound => {
+                    return Err(Diagnostic::new(span.clone(), "E3024",
+                        format!("unknown enum '{}'", type_path.join("."))));
+                }
+            }
         } else {
             match ty {
-                Type::Named(n, _) => n.clone(),
+                Type::Named(n, _) if self.enums.contains_key(n) => n.clone(),
                 _ => {
                     return Err(Diagnostic::new(span.clone(), "E3024",
                         format!("cannot tell which enum '{}' belongs to", last))
@@ -1679,7 +2285,8 @@ impl Checker {
             }
         };
         let info = self.enums.get(&enum_name).cloned().ok_or_else(|| {
-            Diagnostic::new(span.clone(), "E3024", format!("unknown enum '{}'", enum_name))
+            Diagnostic::new(span.clone(), "E3024",
+                format!("unknown enum '{}'", display_type_name(&enum_name)))
         })?;
         // unify scrutinee with enum type
         let args: Vec<Type> = match ty {
@@ -1700,7 +2307,7 @@ impl Checker {
             }
         }
         Err(Diagnostic::new(span.clone(), "E3024",
-            format!("enum {} has no variant '{}'", enum_name, last))
+            format!("enum {} has no variant '{}'", display_type_name(&enum_name), last))
             .hint(format!("variants are: {}", info.variants.iter().map(|v| v.0.clone()).collect::<Vec<_>>().join(", "))))
     }
 
@@ -1712,10 +2319,25 @@ impl Checker {
         if has_wildcard {
             return Ok(());
         }
+        // A variant arm only covers the scrutinee enum if its enum part
+        // resolves to that same canonical enum (a.Color.Red does not
+        // cover b.Color). Bare variants and Option/Result variants count
+        // by name; resolution failures are left for bind_pattern to report.
+        let scrut_enum = match ty {
+            Type::Named(name, _) if self.enums.contains_key(name) => Some(name.clone()),
+            _ => None,
+        };
+        // Surface private/ambiguous/wrong-enum pattern arms directly
+        // instead of masking them as a non-exhaustive match.
+        if let Some(scrut) = &scrut_enum {
+            for arm in arms {
+                self.check_pattern_enum(&arm.pattern, scrut)?;
+            }
+        }
         let covered: HashSet<String> = arms
             .iter()
             .filter(|a| a.guard.is_none())
-            .flat_map(|a| pattern_variant_names(&a.pattern))
+            .flat_map(|a| self.pattern_covered_variants(&a.pattern, scrut_enum.as_deref()))
             .collect();
         let missing: Vec<String> = match ty {
             Type::Named(name, _) => {
@@ -1857,11 +2479,70 @@ impl Checker {
     }
 }
 
-fn pattern_variant_names(p: &Pattern) -> Vec<String> {
-    match &p.kind {
-        PatternKind::Variant { path, .. } => vec![path.last().cloned().unwrap_or_default()],
-        PatternKind::Or(pats) => pats.iter().flat_map(pattern_variant_names).collect(),
-        _ => vec![],
+impl Checker {
+    fn check_pattern_enum(&self, p: &Pattern, scrut_enum: &str) -> BResult<()> {
+        match &p.kind {
+            PatternKind::Variant { path, .. } if path.len() >= 2 => {
+                let type_path = &path[..path.len() - 1];
+                match self.resolve_type(type_path) {
+                    TypeLookup::Found(canon, false) if canon == scrut_enum => Ok(()),
+                    TypeLookup::Found(canon, _) => Err(Diagnostic::new(p.span.clone(), "E3024",
+                        format!(
+                            "pattern {} is for {}, but the matched value is {}",
+                            path.join("."),
+                            display_type_name(&canon),
+                            display_type_name(scrut_enum)
+                        ))),
+                    TypeLookup::Private(canon) => {
+                        Err(self.private_type_err(&p.span, "enum", &canon))
+                    }
+                    TypeLookup::Ambiguous(modules) => Err(self.ambiguous_type_err(
+                        &p.span,
+                        "type",
+                        type_path.last().unwrap(),
+                        &modules,
+                    )),
+                    TypeLookup::NotInModule(module) => Err(Diagnostic::new(p.span.clone(), "E3024",
+                        format!("module {} has no type '{}'", module, type_path.last().unwrap()))),
+                    TypeLookup::NotFound => Err(Diagnostic::new(p.span.clone(), "E3024",
+                        format!("unknown enum '{}'", type_path.join(".")))),
+                }
+            }
+            PatternKind::Or(pats) => {
+                for pat in pats {
+                    self.check_pattern_enum(pat, scrut_enum)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn pattern_covered_variants(&self, p: &Pattern, scrut_enum: Option<&str>) -> Vec<String> {
+        match &p.kind {
+            PatternKind::Variant { path, .. } => {
+                let last = path.last().cloned().unwrap_or_default();
+                if path.len() >= 2 {
+                    if let Some(scrut) = scrut_enum {
+                        match self.resolve_type(&path[..path.len() - 1]) {
+                            TypeLookup::Found(canon, false) if canon == scrut => vec![last],
+                            // Wrong/private/unknown enum: bind_pattern errors;
+                            // do not let it cover this enum's variants.
+                            _ => vec![],
+                        }
+                    } else {
+                        vec![last]
+                    }
+                } else {
+                    vec![last]
+                }
+            }
+            PatternKind::Or(pats) => pats
+                .iter()
+                .flat_map(|pat| self.pattern_covered_variants(pat, scrut_enum))
+                .collect(),
+            _ => vec![],
+        }
     }
 }
 

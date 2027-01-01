@@ -403,8 +403,16 @@ impl<'a> FnGen<'a> {
                 b.ins().nop();
                 Ok(self.const_i64(b, 0))
             }
-            ExprKind::SizeOf(ty) => Ok(self.const_i64(b, self.cg.layout_size(ty))),
-            ExprKind::AlignOf(ty) => Ok(self.const_i64(b, self.cg.layout_align(ty))),
+            // The AST type is source form (a.Point); the checker recorded
+            // the canonical type for layout lookup.
+            ExprKind::SizeOf(ty) => {
+                let ty = self.cg.checked.ann.sizeof_types.get(&e.id).unwrap_or(ty);
+                Ok(self.const_i64(b, self.cg.layout_size(ty)))
+            }
+            ExprKind::AlignOf(ty) => {
+                let ty = self.cg.checked.ann.sizeof_types.get(&e.id).unwrap_or(ty);
+                Ok(self.const_i64(b, self.cg.layout_align(ty)))
+            }
             ExprKind::Call { callee, args } => self.call_gen(b, e, callee, args),
             ExprKind::Method { recv, name, args } => self.method_gen(b, e, recv, name, args),
         }
@@ -1073,7 +1081,7 @@ impl<'a> FnGen<'a> {
             }
             Type::Named(name, args) => {
                 if let Some(info) = self.cg.checked.structs.get(name).cloned() {
-                    let mut acc = self.string_ptr(b, &format!("{}(", name))?;
+                    let mut acc = self.string_ptr(b, &format!("{}(", display_type_name(name)))?;
                     for (i, (fname, fty, _)) in info.fields.iter().enumerate() {
                         if i > 0 {
                             let sep = self.string_ptr(b, ", ")?;
@@ -1105,7 +1113,7 @@ impl<'a> FnGen<'a> {
                         b.switch_to_block(arm_b);
                         b.seal_block(arm_b);
                         self.terminated = false;
-                        let mut acc = self.string_ptr(b, &format!("{}.{}", name, vname))?;
+                        let mut acc = self.string_ptr(b, &format!("{}.{}", display_type_name(name), vname))?;
                         if !payload.is_empty() {
                             let open = self.string_ptr(b, "(")?;
                             acc = self.call_rt(b, "bone_rt_str_concat", &[acc, open])?;

@@ -190,9 +190,13 @@ fn main():
 ```
 
 `import game.player` loads `game/player.bone`. Non-`pub` items are private
-to their module (enforced). Circular imports are an error. Duplicate function names in different
-modules are fine (per-module function namespacing); duplicate type names
-across modules are still an error in this alpha.
+to their module (enforced). Circular imports are an error. Duplicate function **and type** names in
+different modules are fine (per-module namespacing): use `module.Type`
+(e.g. `let p: a.Point = a.Point(x=1)`) to pick one; unqualified names
+resolve to your own module first, then main, then a unique imported
+`pub` item — ambiguity and private access are clear errors. Duplicate
+const/macro names are still an error (cross-module const/macro
+namespacing is deferred; see `docs/module-namespacing-plan.md`).
 
 ## 8. Madaya: unsafe, pointers, FFI, comptime, macros
 

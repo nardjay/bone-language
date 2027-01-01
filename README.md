@@ -83,8 +83,8 @@ The compiler embeds its freestanding native runtime
 | Target flag | Output | Verified |
 |---|---|---|
 | `--target linux` | Linux x86_64 ELF, static, stripped | built **and run** |
-| `--target windows` | Windows x86_64 PE32+ `.exe`, kernel32 only | format + imports verified; not run here (no Wine) |
-| `--target arm64` | Linux ARM64 ELF, static, stripped | format + disassembly verified; not run here (no qemu) |
+| `--target windows` | Windows x86_64 PE32+ `.exe`, kernel32 only | built **and run under Wine** locally (exit 0); real Windows + GitHub CI pending |
+| `--target arm64` | Linux ARM64 ELF, static PIE, stripped | built **and run under QEMU** locally (exit 0); real ARM64 hardware + GitHub CI pending |
 
 ## Examples
 

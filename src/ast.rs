@@ -44,9 +44,13 @@ impl Type {
             Type::Exact(n) => n.clone(),
             Type::Named(n, args) => {
                 if args.is_empty() {
-                    n.clone()
+                    display_type_name(n)
                 } else {
-                    format!("{}<{}>", n, args.iter().map(|a| a.display()).collect::<Vec<_>>().join(", "))
+                    format!(
+                        "{}<{}>",
+                        display_type_name(n),
+                        args.iter().map(|a| a.display()).collect::<Vec<_>>().join(", ")
+                    )
                 }
             }
             Type::VecT(t) => format!("Vec<{}>", t.display()),
@@ -141,6 +145,51 @@ pub struct FnDecl {
     pub symbol: String,
 }
 
+/// Canonical type identity is `module::Name` (main module: `::Name`), so
+/// two modules may each define a `Point` and they stay distinct types.
+/// Source syntax writes `module.Name`; diagnostics and `to_string` show
+/// that form, never the canonical `::` form. Plain names (generic
+/// parameters, builtin `Range`, impl keys for builtin types like
+/// `String`) pass through unchanged.
+pub fn canonical_type_name(module: &str, name: &str) -> String {
+    format!("{}::{}", module, name)
+}
+
+pub fn display_type_name(canonical: &str) -> String {
+    match canonical.split_once("::") {
+        Some(("", name)) => name.to_string(),
+        Some((module, name)) => format!("{}.{}", module, name),
+        None => canonical.to_string(),
+    }
+}
+
+/// Injective symbol escaping: '_' as "__", '.' as "_p", ':' as "_c".
+/// Decoding is unambiguous because '_' is always followed by '_', 'p',
+/// or 'c'.
+fn escape_symbol_part(s: &str) -> String {
+    let mut encoded = String::new();
+    for ch in s.chars() {
+        match ch {
+            '_' => encoded.push_str("__"),
+            '.' => encoded.push_str("_p"),
+            ':' => encoded.push_str("_c"),
+            other => encoded.push(other),
+        }
+    }
+    encoded
+}
+
+/// Method symbol for a canonical type key (`module::Name`, `::Name`, or a
+/// builtin name like `String`): length-prefixed escaped type, then the
+/// method name. The old `bone_method_{type}_{name}` collided once two
+/// modules could define same-named types (and already collided for e.g.
+/// type `A_B` method `c` vs type `A` method `B_c`). Symbols are internal
+/// (Linkage::Local), so changing the scheme breaks no ABI.
+pub fn method_symbol(type_key: &str, method: &str) -> String {
+    let encoded = escape_symbol_part(type_key);
+    format!("bone_method_q{}_{}_{}", encoded.len(), encoded, method)
+}
+
 impl FnDecl {
     pub fn mangled(&self) -> String {
         if !self.symbol.is_empty() {
@@ -152,14 +201,7 @@ impl FnDecl {
         // collided, e.g. module greeter fn greet vs main fn greeter_greet,
         // and module a.b fn c vs module a_b fn c. Symbols are internal
         // (Linkage::Local), so changing the scheme breaks no ABI.
-        let mut encoded = String::new();
-        for ch in self.module.chars() {
-            match ch {
-                '_' => encoded.push_str("__"),
-                '.' => encoded.push_str("_p"),
-                other => encoded.push(other),
-            }
-        }
+        let encoded = escape_symbol_part(&self.module);
         format!("bone_fn_q{}_{}_{}", encoded.len(), encoded, self.name)
     }
 }

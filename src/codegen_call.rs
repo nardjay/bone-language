@@ -51,34 +51,7 @@ impl<'a> FnGen<'a> {
                 let call = b.ins().call(fref, &vals);
                 Ok(b.inst_results(call)[0])
             }
-            Some(Resolved::StructCtor(name)) => {
-                let info = self.cg.checked.structs.get(&name).cloned().ok_or_else(|| {
-                    Diagnostic::new(e.span.clone(), "E5401", format!("unknown struct {}", name))
-                })?;
-                let obj = self.alloc_slots(b, info.fields.len())?;
-                // struct update base first
-                for a in args {
-                    if a.name.as_deref() == Some("..") {
-                        let base = self.expr(b, &a.value)?;
-                        for i in 0..info.fields.len() {
-                            let v = self.load_slot(b, base, i as i64);
-                            self.store_slot(b, obj, i as i64, v);
-                        }
-                    }
-                }
-                for a in args {
-                    if let Some(fname) = &a.name {
-                        if fname == ".." {
-                            continue;
-                        }
-                        if let Some(idx) = info.fields.iter().position(|(n, _, _)| n == fname) {
-                            let v = self.expr(b, &a.value)?;
-                            self.store_slot(b, obj, idx as i64, v);
-                        }
-                    }
-                }
-                Ok(obj)
-            }
+            Some(Resolved::StructCtor(name)) => self.struct_ctor_gen(b, e, &name, args),
             Some(Resolved::VariantCtor(enum_name, tag)) => {
                 let max_payload = self
                     .cg
@@ -119,6 +92,43 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    /// Struct literal codegen. `name` is the canonical type name;
+    /// reached from both Call (Point(...)) and Method (a.Point(...)).
+    fn struct_ctor_gen(
+        &mut self,
+        b: &mut FunctionBuilder,
+        e: &Expr,
+        name: &str,
+        args: &[Arg],
+    ) -> BResult<Val> {
+        let info = self.cg.checked.structs.get(name).cloned().ok_or_else(|| {
+            Diagnostic::new(e.span.clone(), "E5401", format!("unknown struct {}", name))
+        })?;
+        let obj = self.alloc_slots(b, info.fields.len())?;
+        // struct update base first
+        for a in args {
+            if a.name.as_deref() == Some("..") {
+                let base = self.expr(b, &a.value)?;
+                for i in 0..info.fields.len() {
+                    let v = self.load_slot(b, base, i as i64);
+                    self.store_slot(b, obj, i as i64, v);
+                }
+            }
+        }
+        for a in args {
+            if let Some(fname) = &a.name {
+                if fname == ".." {
+                    continue;
+                }
+                if let Some(idx) = info.fields.iter().position(|(n, _, _)| n == fname) {
+                    let v = self.expr(b, &a.value)?;
+                    self.store_slot(b, obj, idx as i64, v);
+                }
+            }
+        }
+        Ok(obj)
+    }
+
     pub fn method_gen(
         &mut self,
         b: &mut FunctionBuilder,
@@ -129,6 +139,9 @@ impl<'a> FnGen<'a> {
     ) -> BResult<Val> {
         let resolved = self.cg.checked.ann.calls.get(&e.id).cloned();
         match resolved {
+            // Qualified struct literal: a.Point(x=1) — recv is a module
+            // path, not a value; never evaluate it.
+            Some(Resolved::StructCtor(name)) => self.struct_ctor_gen(b, e, &name, args),
             Some(Resolved::VariantCtor(enum_name, tag)) => {
                 let max_payload = self
                     .cg
@@ -147,12 +160,16 @@ impl<'a> FnGen<'a> {
                 }
                 Ok(obj)
             }
-            Some(Resolved::Method(sym)) | Some(Resolved::Function(sym)) => {
+            Some(resolved_fn @ (Resolved::Method(_) | Resolved::Function(_))) => {
                 // Resolved::Method is an impl method (recv is the self
                 // value); Resolved::Function here is a module-qualified
                 // call (recv is a module path, not a value — never
                 // evaluate it, it may be nested like game.player).
-                let is_method = sym.starts_with("bone_method_");
+                let (is_method, sym) = match resolved_fn {
+                    Resolved::Method(sym) => (true, sym),
+                    Resolved::Function(sym) => (false, sym),
+                    _ => unreachable!(),
+                };
                 let recv_v = if is_method {
                     self.expr(b, recv)?
                 } else {

@@ -220,7 +220,12 @@ impl Parser {
                 let mut bounds = Vec::new();
                 if self.eat_sym(":") {
                     loop {
-                        let (b, _) = self.any_ident()?;
+                        // trait bound may be qualified: T: a.Show
+                        let mut b = self.any_ident()?.0;
+                        while self.eat_sym(".") {
+                            b.push('.');
+                            b.push_str(&self.any_ident()?.0);
+                        }
                         bounds.push(b);
                         if !self.eat_sym("+") {
                             break;
@@ -235,6 +240,18 @@ impl Parser {
             self.expect_sym(">")?;
         }
         Ok(out)
+    }
+
+    /// A possibly module-qualified name: `Point`, `a.Point`,
+    /// `game.player.Player`. Stored dotted; the checker resolves the
+    /// qualifier to a module.
+    fn dotted_name(&mut self) -> BResult<String> {
+        let mut name = self.any_ident()?.0;
+        while self.eat_sym(".") {
+            name.push('.');
+            name.push_str(&self.any_ident()?.0);
+        }
+        Ok(name)
     }
 
     fn decl(&mut self) -> BResult<Decl> {
@@ -287,13 +304,14 @@ impl Parser {
         } else if self.at_kw("impl") {
             self.bump();
             let generics: Vec<String> = self.generics()?.into_iter().map(|(n, _)| n).collect();
-            let (first, _) = self.any_ident()?;
+            // impl headers accept qualified names: impl a.Show for b.Point:
+            let first = self.dotted_name()?;
             // optional generic args on type: impl<T> Box<T>:
             if self.at_sym("<") {
                 let _ = self.generics()?;
             }
             let (trait_name, type_name) = if self.eat_kw("for") {
-                let (t, _) = self.any_ident()?;
+                let t = self.dotted_name()?;
                 if self.at_sym("<") {
                     let _ = self.generics()?;
                 }
@@ -965,7 +983,9 @@ impl Parser {
             let ret = if self.eat_sym("->") { self.type_()? } else { Type::Unit };
             return Ok(Type::FnT(ps, Box::new(ret)));
         }
-        let (name, _) = self.any_ident()?;
+        // qualified type: a.Point, game.player.Player<T> (stored dotted;
+        // the checker canonicalizes it in the module where it was written)
+        let name = self.dotted_name()?;
         let mut args = Vec::new();
         if self.eat_sym("<") {
             loop {

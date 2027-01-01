@@ -76,9 +76,10 @@ implemented and tested, a real documented subset, or listed as not-yet.
 - Macros — declarative expression macros with parameter substitution only.
   No preprocessor, no token-stream macros.
 - Traits — static dispatch only. No dynamic trait objects (`dyn`) in this alpha.
-- Modules — duplicate *function* names across modules work (per-module
-  function namespacing); duplicate *type* names (struct/enum/trait/const/
-  macro) across modules are still an error — see
+- Modules — duplicate *function* and *type* names (struct/enum/trait)
+  across modules work (per-module namespacing, qualified `module.Type`
+  syntax, ambiguity/private errors). Duplicate const/macro names are an
+  error; cross-module const/macro namespacing is deferred — see
   `docs/module-namespacing-plan.md`. `pub` visibility is enforced.
 - Formatter — line-based: indent normalization, spacing, sorted top imports,
   blank-line collapse. Preserves comments/strings; does not reprint the AST.

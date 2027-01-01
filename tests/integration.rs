@@ -532,6 +532,233 @@ fn local_module_shadows_leaked_std_alias() {
 }
 
 #[test]
+fn duplicate_struct_names_across_modules() {
+    let a = "pub struct Point:\n    pub x: Int\n    pub y: Int\n\npub fn make() -> Point:\n    return Point(x=1, y=2)\n\npub fn sum(p: Point) -> Int:\n    return p.x + p.y\n\nimpl Point:\n    fn total(self) -> Int:\n        return self.x * 10 + self.y\n";
+    let b = "pub struct Point:\n    pub x: Int\n    pub label: String\n    pub extra: Int\n\npub fn make() -> Point:\n    return Point(x=9, label=\"b\", extra=3)\n\npub fn describe(p: Point) -> String:\n    return p.label\n\nimpl Point:\n    fn total(self) -> Int:\n        return self.x * 100 + self.extra\n";
+    let out = run_files(
+        &[
+            ("a.bone", a),
+            ("b.bone", b),
+            ("main.bone", "import a\nimport b\n\nfn take_a(p: a.Point) -> Int:\n    return p.x\n\nfn main():\n    let pa: a.Point = a.Point(x=3, y=4)\n    let pb: b.Point = b.Point(x=5, label=\"bee\", extra=6)\n    println(pa.x + pa.y)\n    println(pb.label)\n    println(take_a(pa))\n    println(a.sum(pa))\n    println(b.describe(pb))\n    println(pa.total())\n    println(pb.total())\n    println(a.make().y)\n    println(b.make().label)\n    println(pa)\n    println(size_of<a.Point>())\n    println(size_of<b.Point>())\n"),
+        ],
+        "main.bone",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(
+        out.stdout.trim(),
+        "7\nbee\n3\n7\nbee\n34\n506\n2\nb\na.Point(x=3, y=4)\n16\n24"
+    );
+    // passing one module's Point where the other's is expected is an error
+    let out = check_files(
+        &[
+            ("a.bone", a),
+            ("b.bone", b),
+            ("main.bone", "import a\nimport b\n\nfn take_a(p: a.Point) -> Int:\n    return p.x\n\nfn main():\n    println(take_a(b.make()))\n"),
+        ],
+        "main.bone",
+    );
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("expected a.Point, found b.Point"), "{}", out.stderr);
+}
+
+#[test]
+fn duplicate_enum_names_across_modules() {
+    let a = "pub enum Color:\n    Red\n    Green(v: Int)\n";
+    let b = "pub enum Color:\n    Blue\n    Green(v: Int)\n    Purple\n";
+    let out = run_files(
+        &[
+            ("a.bone", a),
+            ("b.bone", b),
+            ("main.bone", "import a\nimport b\n\nfn main():\n    let ca: a.Color = a.Color.Green(7)\n    let cb = b.Color.Green(8)\n    match ca:\n        a.Color.Red:\n            println(\"a red\")\n        a.Color.Green(v):\n            println(v)\n    match cb:\n        b.Color.Blue:\n            println(\"b blue\")\n        b.Color.Green(v):\n            println(v)\n        b.Color.Purple:\n            println(\"b purple\")\n    println(a.Color.Red)\n    println(b.Color.Purple)\n"),
+        ],
+        "main.bone",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.trim(), "7\n8\na.Color.Red\nb.Color.Purple");
+    // exhaustiveness is per canonical enum: b.Color needs Purple too
+    let out = check_files(
+        &[
+            ("a.bone", a),
+            ("b.bone", b),
+            ("main.bone", "import a\nimport b\n\nfn main():\n    let cb = b.Color.Blue\n    match cb:\n        b.Color.Blue:\n            println(1)\n        b.Color.Green(v):\n            println(v)\n"),
+        ],
+        "main.bone",
+    );
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("not exhaustive: missing Purple"), "{}", out.stderr);
+    // arms for the wrong module's enum do not cover this one
+    let out = check_files(
+        &[
+            ("a.bone", a),
+            ("b.bone", b),
+            ("main.bone", "import a\nimport b\n\nfn main():\n    let ca = a.Color.Red\n    match ca:\n        b.Color.Blue:\n            println(1)\n        b.Color.Green(v):\n            println(v)\n        b.Color.Purple:\n            println(3)\n"),
+        ],
+        "main.bone",
+    );
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("but the matched value is a.Color"), "{}", out.stderr);
+}
+
+#[test]
+fn duplicate_type_private_and_ambiguous() {
+    let a = "pub struct Point:\n    pub x: Int\n    pub y: Int\n\npub enum Color:\n    Red\n    Green\n";
+    let b = "pub struct Point:\n    pub x: Int\n    pub label: String\n\npub enum Color:\n    Blue\n    Green\n";
+    // ambiguous unqualified type name: annotation, ctor, and enum path
+    for main in [
+        "import a\nimport b\n\nfn main():\n    let p: Point = a.Point(x=1, y=2)\n    println(p.x)\n",
+        "import a\nimport b\n\nfn main():\n    let p = Point(x=1, y=2)\n    println(p.x)\n",
+        "import a\nimport b\n\nfn main():\n    let c = Color.Red\n    println(c)\n",
+    ] {
+        let out = check_files(&[("a.bone", a), ("b.bone", b), ("main.bone", main)], "main.bone");
+        assert_ne!(out.code, 0, "main: {}", main);
+        assert!(out.stderr.contains("ambiguous"), "{}", out.stderr);
+        assert!(out.stderr.contains("qualify it with its module"), "{}", out.stderr);
+    }
+    // unique pub type still usable unqualified (pre-namespacing style)
+    let out = run_files(
+        &[
+            ("a.bone", a),
+            ("main.bone", "import a\n\nfn main():\n    let p: Point = Point(x=1, y=2)\n    println(p.x + p.y)\n"),
+        ],
+        "main.bone",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.trim(), "3");
+    // private type: ctor, annotation, field access, enum variant
+    let secret = "struct Hidden:\n    pub v: Int\n\nenum Shade:\n    Dark\n    Light\n\npub fn make() -> Hidden:\n    return Hidden(v=42)\n";
+    for main in [
+        "import secret\n\nfn main():\n    let h = secret.Hidden(v=1)\n    println(h.v)\n",
+        "import secret\n\nfn main():\n    let h: secret.Hidden = secret.make()\n    println(h.v)\n",
+        "import secret\n\nfn main():\n    let h: Hidden = secret.make()\n    println(h)\n",
+        "import secret\n\nfn main():\n    let h = secret.make()\n    println(h.v)\n",
+        "import secret\n\nfn main():\n    let s = secret.Shade.Dark\n    println(s)\n",
+    ] {
+        let out = check_files(&[("secret.bone", secret), ("main.bone", main)], "main.bone");
+        assert_ne!(out.code, 0, "main: {}", main);
+        assert!(out.stderr.contains("private"), "{}", out.stderr);
+    }
+    // private field of a pub struct cannot be set from another module
+    let account = "pub struct Account:\n    pub name: String\n    balance: Int\n\npub fn open(name: String) -> Account:\n    return Account(name=name, balance=0)\n";
+    let out = check_files(
+        &[
+            ("a.bone", account),
+            ("main.bone", "import a\n\nfn main():\n    let acc = a.Account(name=\"elon\", balance=999)\n    println(acc.name)\n"),
+        ],
+        "main.bone",
+    );
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("field a.Account.balance is private"), "{}", out.stderr);
+}
+
+#[test]
+fn duplicate_type_main_module_and_nested() {
+    let out = run_files(
+        &[
+            ("a.bone", "pub struct Point:\n    pub x: Int\n    pub y: Int\n"),
+            ("game/player.bone", "pub struct Player:\n    pub hp: Int\n\npub enum Mood:\n    Calm\n    Angry(level: Int)\n"),
+            ("main.bone", "import a\nimport game.player\n\nstruct Point:\n    z: Int\n\nfn main():\n    let p = Point(z=1)\n    let q: a.Point = a.Point(x=2, y=3)\n    println(p.z + q.x + q.y)\n    let hero: game.player.Player = game.player.Player(hp=50)\n    println(hero.hp)\n    let mood = game.player.Mood.Angry(3)\n    match mood:\n        game.player.Mood.Calm:\n            println(\"calm\")\n        game.player.Mood.Angry(level):\n            println(level)\n"),
+        ],
+        "main.bone",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.trim(), "6\n50\n3");
+}
+
+#[test]
+fn qualified_impl_and_alias_types() {
+    let out = run_files(
+        &[
+            ("a.bone", "pub struct Point:\n    pub x: Int\n    pub y: Int\n"),
+            ("x/util.bone", "pub struct Point:\n    pub v: Int\n"),
+            ("main.bone", "import a\nimport x.util as xu\n\ntrait Label:\n    fn label(self) -> String\n\nimpl Label for a.Point:\n    fn label(self) -> String:\n        return \"point\"\n\nimpl a.Point:\n    fn doubled(self) -> Int:\n        return (self.x + self.y) * 2\n\nfn main():\n    let p = a.Point(x=1, y=2)\n    let q = a.Point(x=9, ..p)\n    println(q.x + q.y)\n    println(p == a.Point(x=1, y=2))\n    println(p.label())\n    println(p.doubled())\n    let u: xu.Point = xu.Point(v=5)\n    println(u.v)\n"),
+        ],
+        "main.bone",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.trim(), "11\ntrue\npoint\n6\n5");
+}
+
+#[test]
+fn duplicate_generic_box_across_modules() {
+    let out = run_files(
+        &[
+            ("a.bone", "pub struct Box<T>:\n    pub value: T\n\nimpl<T> Box<T>:\n    fn get(self) -> T:\n        return self.value\n"),
+            ("b.bone", "pub struct Box<T>:\n    pub value: T\n    pub tag: String\n\nimpl<T> Box<T>:\n    fn get(self) -> T:\n        return self.value\n"),
+            ("main.bone", "import a\nimport b\n\nfn main():\n    let ba: a.Box<Int> = a.Box(value=7)\n    let bb: b.Box<String> = b.Box(value=\"bee\", tag=\"t\")\n    println(ba.get())\n    println(bb.get())\n    println(bb.tag)\n"),
+        ],
+        "main.bone",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.trim(), "7\nbee\nt");
+}
+
+#[test]
+fn duplicate_trait_names_across_modules() {
+    let a = "fn helper() -> Int:\n    return 10\n\npub trait Show:\n    fn show(self) -> String\n    fn shout(self) -> String:\n        return self.show() + \"!\"\n    fn score(self) -> Int:\n        return helper()\n\npub struct Point:\n    pub x: Int\n\nimpl Show for Point:\n    fn show(self) -> String:\n        return \"a-point\"\n\npub fn describe<T: Show>(v: T) -> String:\n    return \"described\"\n";
+    let b = "fn helper() -> Int:\n    return 20\n\npub trait Show:\n    fn show(self) -> String\n    fn score(self) -> Int:\n        return helper()\n\npub struct Point:\n    pub x: Int\n\nimpl Show for Point:\n    fn show(self) -> String:\n        return \"b-point\"\n";
+    let out = run_files(
+        &[
+            ("a.bone", a),
+            ("b.bone", b),
+            ("main.bone", "import a\nimport b\n\nfn main():\n    let pa = a.Point(x=1)\n    let pb = b.Point(x=2)\n    println(pa.show())\n    println(pb.show())\n    println(pa.shout())\n    println(pa.score())\n    println(pb.score())\n    println(a.describe(pa))\n"),
+        ],
+        "main.bone",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.trim(), "a-point\nb-point\na-point!\n10\n20\ndescribed");
+    // b.Point implements b.Show, not a.Show: the bound must reject it
+    let out = check_files(
+        &[
+            ("a.bone", a),
+            ("b.bone", b),
+            ("main.bone", "import a\nimport b\n\nfn main():\n    println(a.describe(b.Point(x=2)))\n"),
+        ],
+        "main.bone",
+    );
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("b.Point does not implement trait a.Show"), "{}", out.stderr);
+}
+
+#[test]
+fn duplicate_macro_const_extern_definitions() {
+    // duplicate const/macro in the same module: error, not silent overwrite
+    for main in [
+        "const X: Int = 1\nconst X: Int = 2\n\nfn main():\n    println(X)\n",
+        "macro m(v):\n    v + 1\n\nmacro m(v):\n    v + 2\n\nfn main():\n    println(m!(1))\n",
+        "trait Show:\n    fn show(self) -> String\n\ntrait Show:\n    fn show(self) -> String\n\nfn main():\n    println(1)\n",
+        "struct Point:\n    x: Int\n\nstruct Point:\n    y: Int\n\nfn main():\n    println(1)\n",
+    ] {
+        let out = check_files(&[("main.bone", main)], "main.bone");
+        assert_ne!(out.code, 0, "main: {}", main);
+        assert!(out.stderr.contains("already defined"), "{}", out.stderr);
+    }
+    // const/macro names are not module-namespaced yet: a cross-module
+    // duplicate is also an error instead of silent last-wins
+    let out = check_files(
+        &[
+            ("a.bone", "pub const SHARED: Int = 1\n"),
+            ("b.bone", "pub const SHARED: Int = 2\n"),
+            ("main.bone", "import a\nimport b\n\nfn main():\n    println(SHARED)\n"),
+        ],
+        "main.bone",
+    );
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("const 'SHARED' is already defined"), "{}", out.stderr);
+    // extern: same C symbol + same signature is fine, different is an error
+    let out = check_files(
+        &[("main.bone", "extern \"C\":\n    fn abs(x: Int) -> Int\n\nextern \"C\":\n    fn abs(x: Int) -> Int\n\nfn main():\n    println(1)\n")],
+        "main.bone",
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let out = check_files(
+        &[("main.bone", "extern \"C\":\n    fn abs(x: Int) -> Int\n\nextern \"C\":\n    fn abs(x: Float) -> Int\n\nfn main():\n    println(1)\n")],
+        "main.bone",
+    );
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("already declared with a different signature"), "{}", out.stderr);
+}
+
+#[test]
 fn cross_target_artifacts() {
     let dir = temp_dir();
     let file = dir.join("main.bone");

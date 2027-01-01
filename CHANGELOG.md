@@ -9,8 +9,7 @@ Review fixes from the external repository review:
 - README honesty pass: early-alpha status note up top, inline caveats where
   `asm!` / `comptime` / macros are promoted (`asm!` is `asm!("nop")`-only,
   `comptime` is consts + in-function blocks, macros are expression-only),
-  and current security limits stated plainly (Windows/ARM64 not yet
-  runtime-tested locally; CI cross-runs pending).
+  and current security limits stated plainly.
   Positioning softened from "like Rust" to "aiming to be a serious
   general-purpose language in the spirit of Rust".
 - Expanded `.gitignore` (editor/OS files, compiled artifacts, `/out/`).
@@ -21,19 +20,25 @@ Review fixes from the external repository review:
 - Added CI (`.github/workflows/ci.yml`): `cargo test` on Ubuntu, then
   cross-build `examples/player.bone` for Windows and run it under Wine,
   and for Linux ARM64 and run it under QEMU, asserting the expected
-  output. CI is unverified until it runs on GitHub.
+  output. The same Wine/QEMU cross-runs were verified locally
+  (2027-01-01, Wine 9.0 / QEMU 8.2.2, exit 0); GitHub CI itself is
+  unverified until the workflow file is added on GitHub (see
+  `docs/github-setup.md`).
 - Linux static PIE/ASLR: PIC codegen + runtime, `-pie
   --no-dynamic-linker` link, self-relocating `_start` (auxv AT_PHDR bias,
-  RELATIVE relocs) for x86_64 and ARM64. Linux x86_64 verified running;
-  ARM64 format-verified, execution via CI QEMU pending.
+  RELATIVE relocs) for x86_64 and ARM64. Linux x86_64 verified running
+  natively; ARM64 verified under QEMU and Windows under Wine locally.
 - Stack-overflow guard: call-depth counter in every function/closure
   prologue, limit 10000, clean panic with file:line and exit 101 instead
   of a segfault. Depth-based, not byte-based.
 - Allocator: allocations ≥256 KiB use dedicated OS mappings returned to
   the OS on free (`munmap`/`VirtualFree`); small arena unchanged.
-- Modules: duplicate function names across modules now work (per-module
-  function namespacing, `pub` + circular-import checks intact); duplicate
-  type names deferred with a plan in `docs/module-namespacing-plan.md`.
+- Modules: duplicate function **and type** names (struct/enum/trait)
+  across modules now work (per-module namespacing, qualified
+  `module.Type` syntax, `pub` + circular-import checks intact).
+  Duplicate const/macro names are an error instead of silent overwrite;
+  cross-module const/macro namespacing deferred (see
+  `docs/module-namespacing-plan.md`).
 - `bone fmt` AST-based rewrite assessed and planned in
   `docs/fmt-ast-plan.md` (not implemented this pass).
 
@@ -46,6 +51,7 @@ Review fixes from the external repository review:
 - Stage 0 compiler written in Rust: lexer (INDENT/DEDENT) → parser → type
   checker → Cranelift backend → native machine code → linker → standalone
   executable, with a freestanding C runtime (no libc).
-- Targets: Linux x86_64 (built and run), Windows x86_64 and Linux ARM64
-  (format/disassembly-verified; runtime verification pending).
+- Targets: Linux x86_64 (built and run), Windows x86_64 (run under
+  Wine) and Linux ARM64 (run under QEMU) verified locally; real
+  Windows/ARM64 hardware not yet tested.
 - Pre-release audit moved/retitled to `docs/AUDIT-v0.1.0.md`.
