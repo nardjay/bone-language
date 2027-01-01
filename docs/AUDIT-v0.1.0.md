@@ -12,7 +12,9 @@ Wine only and Linux ARM64 locally under QEMU only; neither is verified
 on physical hardware, and GitHub CI is implemented locally only — not
 committed to GitHub and never executed there. Current status lives in
 the verification matrix in `../README.md`; the findings below are kept
-unchanged as the historical record.
+unchanged as the historical record. (Later still, v0.3.0-alpha added
+TLS/https on Linux, async/await, and `bone lsp` — see `../CHANGELOG.md`;
+statements below that those do not exist describe v0.1.0.)
 
 Method: every finding below was confirmed with a failing program/test first,
 fixed, then rechecked. No invented issues. Verification labels:

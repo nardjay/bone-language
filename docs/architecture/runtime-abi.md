@@ -8,14 +8,14 @@ from the implementation (`src/codegen.rs`, `src/codegen_call.rs`,
 `runtime/bone_runtime.c`); `runtime/README.md` remains the per-function
 runtime reference.
 
-**Status: unstable alpha.** Bone is at `0.2.1-alpha`
+**Status: unstable alpha.** Bone is at `0.3.0-alpha`
 (`VERSION` in `src/main.rs`). There is **no ABI version marker** anywhere
 in the code — no `BONE_ABI_VERSION` constant, no version symbol in emitted
 objects, and no runtime check that the compiler object and the runtime
 object came from the same Bone version. The only version strings are the
-compiler's `bone 0.2.1-alpha` and a comment at the top of
+compiler's `bone 0.3.0-alpha` and a comment at the top of
 `runtime/bone_runtime.c` (that comment still reads v0.2.0-alpha at
-v0.2.1-alpha — cosmetic, not an ABI marker). See [ABI versioning](#abi-versioning) below.
+v0.3.0-alpha — cosmetic, not an ABI marker). See [ABI versioning](#abi-versioning) below.
 
 The normal build path makes mismatch unlikely in practice: the runtime C
 source is embedded in the compiler binary (`include_str!` in
@@ -348,6 +348,16 @@ Windows so Cranelift/MSVC-style objects link without the CRT.
   when threads spawn; the 10,000-depth panic is unchanged. A
   stack-pointer limit check was evaluated and is not feasible in
   Cranelift today.
+- Async (v0.3.0-alpha): `async fn` / `std.async` tasks are real OS
+  threads (thread-per-task, max 511 live tasks, no cancellation, a
+  task panic exits the process), so the threading notes above apply
+  to tasks unchanged; there is no event loop or separate async ABI.
+- TLS (v0.3.0-alpha): https in `std.net` on Linux spawns the system
+  `openssl` command (OpenSSL >= 1.1.1, e.g. `/usr/bin/openssl`; not
+  libssl alone) as a subprocess per request, with certificate +
+  hostname verification always on (system CA, or `BONE_CA_BUNDLE` /
+  `SSL_CERT_FILE` override). Windows https returns `Err` (no TLS
+  backend yet). No proxy/client certificates/revocation.
 
 ## Panic and exit codes
 

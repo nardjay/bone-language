@@ -1,0 +1,23 @@
+import std.net
+import std.sys
+
+// A tiny HTTPS client. Certificate verification is always on:
+// the system CA store is used by default, or the PEM bundle in
+// the BONE_CA_BUNDLE (else SSL_CERT_FILE) environment variable.
+//
+//   bone run examples/https_client.bone -- https://example.com/
+//   BONE_CA_BUNDLE=my-ca.pem bone run examples/https_client.bone -- https://localhost:8443/
+//
+// Linux only for now (system OpenSSL provides TLS); on Windows
+// https returns an Err. Prints the response body. On error
+// (including a bad/self-signed certificate or non-2xx status) it
+// prints the error and exits with code 1.
+
+fn main(args: Vec<String>):
+    let url = args[0] if args.len() > 0 else "https://example.com/"
+    match net.http_get(url):
+        Ok(body):
+            print(body)
+        Err(e):
+            eprintln("error: {e}")
+            sys.exit(1)

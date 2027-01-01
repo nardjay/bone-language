@@ -2,6 +2,35 @@
 
 All notable changes to Bone are documented here.
 
+## v0.3.0-alpha
+
+TLS/https, async/await, and a language server. Still early alpha, not
+production-ready; each feature ships with its honest limits stated.
+
+- **TLS/https in `std.net`**: `http_get`/`http_post` now accept
+  `https://` URLs on Linux. `https://` works on Linux via the system `openssl` command (OpenSSL >= 1.1.1, e.g. `/usr/bin/openssl` — the command, not libssl alone); certificate + hostname verification is always on (system CA store, or `BONE_CA_BUNDLE` / `SSL_CERT_FILE` override; no way to disable it), TLS >= 1.2, and each https request spawns an `openssl` process. On Windows https returns an honest `Err` (no TLS backend yet). No proxy, client certificates, or revocation checking.
+  New example: `https_client`. (`http_client` still demonstrates plain
+  `http://` on localhost.)
+- **Async/await**: `async fn` returns `Future<T>` and starts its task
+  immediately; `await` inside an `async fn`; `std.async` provides
+  `spawn`/`sleep_ms`/`block_on`/`try_await`/`timeout`/`join_all`/
+  `select`. Thread-per-task model: max 511 live tasks, no
+  cancellation, a task panic exits the process, blocking IO blocks
+  only that task's thread; `fn main`/`#[test]`/trait/`extern` cannot
+  be `async`. New examples: `async`, `async_server`.
+- **Language server**: `bone lsp` over stdio — diagnostics, hover,
+  completion, go-to-definition, document symbols. VS Code extension in
+  `editors/vscode/` (highlighting + LSP client), **not on the
+  Marketplace** (`npm install` needed); package dependencies are not
+  resolved in the editor and diagnostics show one error at a time; no
+  formatting/rename/references/semantic tokens yet.
+- Version bumped to 0.3.0 (`Cargo.toml`) / `bone 0.3.0-alpha` (CLI);
+  README/FEATURES/LANGUAGE, docs, and the website updated.
+- Platform verification unchanged (Linux x86_64 native; Windows
+  Wine-only; ARM64 QEMU-only; GitHub CI not run). Note https itself
+  is Linux-only this release, so a Windows build returns `Err` for
+  `https://` rather than pretending TLS exists there.
+
 ## v0.2.1-alpha
 
 Optimization pass + published benchmarks. No language or safety-semantics
@@ -40,8 +69,8 @@ fires exactly where it is not provably impossible.
   the pre-v0.2 runtime; corrected).
 - Version bumped to 0.2.1 (`Cargo.toml`/`Cargo.lock`) /
   `bone 0.2.1-alpha` (CLI); README/FEATURES/LANGUAGE, docs, and the
-  website updated (including a benchmark section). 201 tests pass;
-  Stage 1 parity 150/150. Platform verification unchanged (Linux x86_64
+  website updated (including a benchmark section). 234 tests pass;
+  Stage 1 parity 168/168. Platform verification unchanged (Linux x86_64
   native; Windows Wine-only; ARM64 QEMU-only; GitHub CI not run).
 
 ## v0.2.0-alpha

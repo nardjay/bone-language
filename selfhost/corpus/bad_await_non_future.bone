@@ -1,0 +1,7 @@
+import std.async
+
+async fn work() -> Int:
+    return await 42
+
+fn main():
+    println(async.block_on(work()))

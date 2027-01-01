@@ -10,6 +10,7 @@ mod dump;
 mod fmt;
 mod lexer;
 mod loader;
+mod lsp;
 mod package;
 mod parser;
 mod stdlib;
@@ -20,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const RUNTIME_C: &str = include_str!("../runtime/bone_runtime.c");
-const VERSION: &str = "bone 0.2.1-alpha";
+const VERSION: &str = "bone 0.3.0-alpha";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,7 +36,7 @@ fn main() -> ExitCode {
 
 fn usage() -> String {
     format!(
-        "{}\nBone — a serious general-purpose programming language, direct to machine code.\n\nUSAGE:\n  bone new <name>                 create a new project (bone.toml + main.bone)\n  bone init [name]                create bone.toml + main.bone in this directory\n  bone add <name> --path <dir>    add a path dependency (resolves + locks)\n  bone add <name> --git <url> [--rev|--tag|--branch <ref>]\n  bone run [file.bone|dir] [--release|--debug] [--locked] [-- args]  compile and run, optimized by default (no arg: project in cwd)\n  bone build [file.bone|dir] [--target windows|linux|arm64] [-o out] [--release|--debug] [--locked]  optimized by default; --debug = unoptimized\n  bone check [file.bone|dir] [--json] [--locked]  type-check only\n  bone fmt <file.bone> [--check]  format (official style)\n  bone test [file.bone|dir] [--release|--debug] [--locked]  run #[test] functions (optimized by default)\n  bone audit <file.bone>          list unsafe/asm/extern sites\n  bone dump-tokens <file.bone>    print lexer tokens (self-host parity)\n  bone dump-ast <file.bone>       print AST S-expression (self-host parity)\n  bone --version\n",
+        "{}\nBone — a serious general-purpose programming language, direct to machine code.\n\nUSAGE:\n  bone new <name>                 create a new project (bone.toml + main.bone)\n  bone init [name]                create bone.toml + main.bone in this directory\n  bone add <name> --path <dir>    add a path dependency (resolves + locks)\n  bone add <name> --git <url> [--rev|--tag|--branch <ref>]\n  bone run [file.bone|dir] [--release|--debug] [--locked] [-- args]  compile and run, optimized by default (no arg: project in cwd)\n  bone build [file.bone|dir] [--target windows|linux|arm64] [-o out] [--release|--debug] [--locked]  optimized by default; --debug = unoptimized\n  bone check [file.bone|dir] [--json] [--locked]  type-check only\n  bone fmt <file.bone> [--check]  format (official style)\n  bone test [file.bone|dir] [--release|--debug] [--locked]  run #[test] functions (optimized by default)\n  bone audit <file.bone>          list unsafe/asm/extern sites\n  bone lsp                        language server (stdio, for editors)\n  bone dump-tokens <file.bone>    print lexer tokens (self-host parity)\n  bone dump-ast <file.bone>       print AST S-expression (self-host parity)\n  bone --version\n",
         VERSION
     )
 }
@@ -59,6 +60,7 @@ fn run(args: &[String]) -> Result<i32, Diagnostic> {
         "fmt" => cmd_fmt(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "audit" => cmd_audit(&args[1..]),
+        "lsp" => Ok(lsp::run_lsp()),
         "dump-tokens" => cmd_dump_tokens(&args[1..]),
         "dump-ast" => cmd_dump_ast(&args[1..]),
         other => Err(Diagnostic::new(diag::Span::dummy(), "E6001", format!("unknown command '{}'", other))

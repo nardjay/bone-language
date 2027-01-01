@@ -932,6 +932,35 @@ impl<'a> FnGen<'a> {
                 let vals = self.arg_vals(b, args)?;
                 self.call_rt(b, "bone_rt_atomic_cas", &vals)
             }
+            // ---- std.async ----
+            "async.spawn" => {
+                let vals = self.arg_vals(b, args)?;
+                self.async_helper_call(b, "bone_async_spawn_closure", &vals)
+            }
+            "async.sleep_ms" => {
+                let vals = self.arg_vals(b, args)?;
+                self.async_helper_call(b, "bone_async_sleep", &vals)
+            }
+            "async.block_on" => {
+                let vals = self.arg_vals(b, args)?;
+                self.async_helper_call(b, "bone_async_await", &vals)
+            }
+            "async.try_await" => {
+                let vals = self.arg_vals(b, args)?;
+                self.async_helper_call(b, "bone_async_try_await", &vals)
+            }
+            "async.timeout" => {
+                let vals = self.arg_vals(b, args)?;
+                self.async_helper_call(b, "bone_async_timeout", &vals)
+            }
+            "async.join_all" => {
+                let vals = self.arg_vals(b, args)?;
+                self.async_helper_call(b, "bone_async_join_all", &vals)
+            }
+            "async.select" => {
+                let vals = self.arg_vals(b, args)?;
+                self.async_helper_call(b, "bone_async_select", &vals)
+            }
             // ---- std.sys ----
             "sys.getenv" => {
                 let name = self.expr(b, &args[0].value)?;
@@ -1920,6 +1949,7 @@ fn inline_expr_ok(e: &Expr, checked: &crate::checker::Checked, budget: &mut usiz
     }
     match &e.kind {
         ExprKind::Closure { .. }
+        | ExprKind::Await(_)
         | ExprKind::Try(_)
         | ExprKind::MatchExpr { .. }
         | ExprKind::Ref(_, _)
@@ -2048,7 +2078,13 @@ impl<'a> FnGen<'a> {
             .iter()
             .find(|f| f.mangled() == sym)?
             .clone();
-        if !f.generics.is_empty() || f.params.len() != arg_exprs.len() || f.params.len() > INLINE_MAX_PARAMS {
+        // An async fn call must start a task, never run the body
+        // inline in the caller.
+        if f.is_async
+            || !f.generics.is_empty()
+            || f.params.len() != arg_exprs.len()
+            || f.params.len() > INLINE_MAX_PARAMS
+        {
             return None;
         }
         let body = f.body.as_ref()?;

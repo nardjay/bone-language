@@ -87,6 +87,9 @@ pub struct Codegen {
     /// (counter, multithreaded flag) data symbols for the inline
     /// single-threaded depth guard, declared on first use.
     pub depth_data: Option<(cranelift_module::DataId, cranelift_module::DataId)>,
+    /// Set when any async fn / await / std.async call is emitted;
+    /// the shared future helpers are then defined once at the end.
+    pub needs_async: bool,
 }
 
 /// Maximum Bone call depth before a clean stack-overflow panic.
@@ -121,6 +124,7 @@ pub fn compile(program: &Program, checked: Checked, target: Target, release: boo
         guarded,
         cyclic,
         depth_data: None,
+        needs_async: false,
     };
     cg.declare_all(program)?;
     // define user functions
@@ -138,6 +142,9 @@ pub fn compile(program: &Program, checked: Checked, target: Target, release: boo
     let wrappers = cg.wrappers.clone();
     for (sym, target_sym, arity) in wrappers {
         cg.define_wrapper(&sym, &target_sym, arity)?;
+    }
+    if cg.needs_async {
+        cg.define_async_helpers()?;
     }
     cg.define_entry(program, &mode)?;
     let obj = cg.module.finish();
@@ -593,6 +600,15 @@ impl<'a> FnGen<'a> {
     }
     pub fn call_rt(&mut self, b: &mut FunctionBuilder, name: &str, args: &[Val]) -> BResult<Val> {
         let id = self.cg.rt(name, args.len())?;
+        let fref = self.cg.module.declare_func_in_func(id, b.func);
+        let call = b.ins().call(fref, args);
+        Ok(b.inst_results(call)[0])
+    }
+    /// Call one of the shared async future helpers (defined once by
+    /// define_async_helpers when needs_async is set).
+    pub fn async_helper_call(&mut self, b: &mut FunctionBuilder, name: &str, args: &[Val]) -> BResult<Val> {
+        self.cg.needs_async = true;
+        let id = self.cg.declare(name, args.len(), Linkage::Local)?;
         let fref = self.cg.module.declare_func_in_func(id, b.func);
         let call = b.ins().call(fref, args);
         Ok(b.inst_results(call)[0])
@@ -1110,7 +1126,8 @@ fn scan_expr_calls(e: &Expr, checked: &Checked, targets: &mut Vec<String>, indir
         | ExprKind::Try(a)
         | ExprKind::Ref(a, _)
         | ExprKind::Deref(a)
-        | ExprKind::Cast(a, _) => scan_expr_calls(a, checked, targets, indirect),
+        | ExprKind::Cast(a, _)
+        | ExprKind::Await(a) => scan_expr_calls(a, checked, targets, indirect),
         ExprKind::Call { callee, args } => {
             scan_expr_calls(callee, checked, targets, indirect);
             for a in args {
@@ -1238,7 +1255,8 @@ pub fn vec_len_stable(body: &[Stmt], name: &str) -> bool {
             | ExprKind::Try(a)
             | ExprKind::Ref(a, _)
             | ExprKind::Deref(a)
-            | ExprKind::Cast(a, _) => expr_ok(a, name),
+            | ExprKind::Cast(a, _)
+            | ExprKind::Await(a) => expr_ok(a, name),
             ExprKind::VecLit(items) | ExprKind::TupleLit(items) => {
                 items.iter().all(|i| expr_ok(i, name))
             }

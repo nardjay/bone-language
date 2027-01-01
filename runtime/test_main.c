@@ -751,10 +751,17 @@ int64_t bone_main_args(int64_t args) {
                               (int64_t)(intptr_t)&out) == 0 &&
               str_is(out, "127.0.0.1"),
           "resolve localhost");
-    check(bone_rt_net_http_get(S("https://example.com/"),
+    /* https is real TLS now (Linux: system OpenSSL; Windows:
+     * honest Err). Smoke level only: a malformed https URL and
+     * an unsupported scheme are Err without touching the
+     * network. Full verification tests live in tests/tls.rs. */
+    check(bone_rt_net_http_get(S("https://"),
+                               (int64_t)(intptr_t)&out) == 1,
+          "https with no host is Err");
+    check(bone_rt_net_http_get(S("ftp://example.com/"),
                                (int64_t)(intptr_t)&out) == 1 &&
-              str_is(out, "https not supported yet (no TLS)"),
-          "https is Err");
+              bone_rt_str_contains(out, S("https://")) == 1,
+          "unsupported scheme is Err");
     int64_t listener = 0;
     check(bone_rt_net_tcp_listen(0, (int64_t)(intptr_t)&listener) == 0,
           "tcp_listen ephemeral");
@@ -779,6 +786,17 @@ int64_t bone_main_args(int64_t args) {
     check(bone_rt_net_tcp_connect(S("127.0.0.1"), port,
                                   (int64_t)(intptr_t)&out) == 1,
           "connect refused is Err");
+    {
+        /* https to a closed loopback port is Err (refused or
+         * TLS failure), never Ok and never a hang. The URL is
+         * built from the just-closed listener port. */
+        int64_t url = bone_rt_str_concat3(
+            S("https://127.0.0.1:"), bone_rt_int_to_string(port),
+            S("/"));
+        check(bone_rt_net_http_get(url,
+                                   (int64_t)(intptr_t)&out) == 1,
+              "https to closed port is Err");
+    }
     int64_t udp = 0;
     check(bone_rt_net_udp_bind(0, (int64_t)(intptr_t)&udp) == 0,
           "udp_bind ephemeral");

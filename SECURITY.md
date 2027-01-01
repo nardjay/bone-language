@@ -1,6 +1,6 @@
 # Security Policy
 
-Bone is **v0.2.1-alpha**, an early-alpha experimental compiler. It has
+Bone is **v0.3.0-alpha**, an early-alpha experimental compiler. It has
 had **no independent security audit and no fuzzing campaign** yet. Its
 design goal is stated precisely as **memory safety by default, with
 explicit unsafe escape hatches** (`unsafe:` blocks, raw pointers,
@@ -14,7 +14,7 @@ software at this stage.
 
 | Version | Supported |
 |---|---|
-| v0.2.1-alpha (current) | Yes — fixes land on the main branch |
+| v0.3.0-alpha (current) | Yes — fixes land on the main branch |
 | Anything older / pre-alpha | No |
 
 Only the current alpha is supported. There are no backported security
@@ -51,6 +51,16 @@ issue.
   responsibility. Unsafe code breaking *safe* code's guarantees, or
   safe code reaching unsafe behavior without an `unsafe:` block, is in
   scope.
+- TLS/https (`std.net` `http_get`/`http_post` with `https://`) is
+  Linux-only and delegates to the system `openssl` command
+  (OpenSSL >= 1.1.1, e.g. `/usr/bin/openssl`; libssl alone is not
+  enough), spawning one process per request. Certificate + hostname
+  verification is always on — system CA store by default, or the PEM
+  bundle in `BONE_CA_BUNDLE` (else `SSL_CERT_FILE`) — and cannot be
+  disabled; TLS >= 1.2. There is no proxy, client-certificate, or
+  revocation support, and Windows https returns an `Err` (no TLS
+  backend yet) rather than falling back to plain HTTP. Treat the
+  system `openssl` binary and CA store as part of your trust base.
 - `std.random` is a fast deterministic PRNG and is **not**
   cryptographically secure; do not use it for keys, tokens, or secrets.
 - Platform verification is limited (Windows under Wine locally only,

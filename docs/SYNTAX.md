@@ -1,7 +1,7 @@
 # Bone Language — Syntax Plan v2 (Indent Style)
 
 Status: Style B chosen by user 2027-01-01 — indent, walang braces. This is
-the syntax the Bone v0.2.1-alpha compiler implements (see `../LANGUAGE.md`
+the syntax the Bone v0.3.0-alpha compiler implements (see `../LANGUAGE.md`
 for what works today). The superseded braces draft is archived at
 `archive/SYNTAX-braces-v1.md`.
 Design goals: mabilis (fast), madaya (low-level trick power), secured na nakakamatay (literally "secured to a deadly degree"; precisely: memory safety by default, with explicit unsafe escape hatches), madali sa tao at AI (easy for humans and AI).
@@ -148,6 +148,36 @@ fn first<T>(list: Vec<T>) -> Option<T>:
     if list.len() == 0: return None
     return Some(list[0])
 ```
+
+### 6.1 Async functions and `await` (v0.3.0-alpha)
+
+```bone
+import std.async
+
+async fn square(n: Int) -> Int:
+    await async.sleep_ms(50)
+    return n * n
+
+fn main():
+    let a = square(3)              // Future<Int>; task starts immediately
+    println(async.block_on(a))     // 9
+```
+
+- `async fn name(...) -> T:` declares an async function. Calling it
+  starts the task right away and returns `Future<T>` (no `-> T` means
+  `Future<Unit>`).
+- `await expr` is a prefix expression, only inside an `async fn`, and
+  `expr` must be a `Future<T>`; the `await` expression has type `T`.
+  Awaiting outside an `async fn` is a compile error (use
+  `async.block_on(future)` in synchronous code).
+- `fn main`, `#[test]`, trait, and `extern` functions cannot be
+  `async`.
+- `Future<T>` is a builtin generic type, like `Vec<T>` / `Channel<T>`.
+- Model (honest): thread-per-task, max 511 live tasks, no
+  cancellation, a task panic exits the process, blocking IO blocks
+  that task's thread. API: `std.async`
+  spawn/sleep_ms/block_on/try_await/timeout/join_all/select — see
+  `../LANGUAGE.md` §9.
 
 ## 7. Control flow
 ```bone
@@ -333,7 +363,7 @@ User macros in the current alpha: declarative only, hygienic, `macro name(...)`.
 ```text
 fn let mut const struct enum trait impl match if elif else while for loop in
 return break continue import pub as unsafe extern comptime macro
-true false self Self type where async await   // async/await reserved for later
+true false self Self type where async await   // async/await: see §6.1
 ```
 Built-in names: `println print panic assert assert_eq Some None Ok Err
 Vec Map Option Result String Int Float Bool Char Byte`
@@ -344,7 +374,8 @@ program     = { import | declaration } ;
 import      = "import" path [ "as" ident ] NEWLINE ;
 declaration = [ "pub" ] ( fn_decl | struct_decl | enum_decl | trait_decl
                         | impl_decl | const_decl | extern_block | macro_decl ) ;
-fn_decl     = "fn" ident [ generics ] "(" [ params ] ")" [ "->" type ] block ;
+fn_decl     = [ "async" ] "fn" ident [ generics ] "(" [ params ] ")"
+              [ "->" type ] block ;   // async fn call -> Future<T>, starts now
 struct_decl = "struct" ident [ generics ] block_of_fields ;
 enum_decl   = "enum" ident [ generics ] block_of_variants ;
 block       = ":" NEWLINE INDENT { statement } DEDENT
@@ -363,7 +394,9 @@ bit_and     = shift { "&" shift } ;
 shift       = additive { ("<<" | ">>") additive } ;
 additive    = multiplicative { ("+" | "-") multiplicative } ;
 multiplicative = unary { ("*" | "/" | "%") unary } ;
-unary       = ("!" | "-" | "~" | "*" | "&" [ "mut" ]) unary | postfix ;
+unary       = ("!" | "-" | "~" | "*" | "&" [ "mut" ]) unary
+            | "await" unary | postfix ;
+              // await: prefix, only inside async fn, operand Future<T>
 postfix     = primary { call | index | "." ident | "?" } ;
 primary     = literal | ident | "(" expression ")" | match_expr
             | closure | vec_literal | map_literal | struct_literal ;

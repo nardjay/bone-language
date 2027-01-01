@@ -1,6 +1,6 @@
 use crate::ast::*;
 use crate::codegen::{const_val_to_expr, len_of_ident, vec_len_stable, ClosureJob, Codegen, FnGen, LoopCtx, Val};
-use crate::diag::{BResult, Diagnostic};
+use crate::diag::{BResult, Diagnostic, Span};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{types, InstBuilder, MemFlags, UserFuncName};
 use cranelift_module::Module as _;
@@ -9,11 +9,21 @@ use std::collections::HashSet;
 
 impl Codegen {
     pub fn define_fn(&mut self, f: &FnDecl) -> BResult<()> {
+        if f.body.is_none() {
+            return Ok(());
+        }
+        if f.is_async {
+            return self.define_async_fn(f);
+        }
+        self.define_fn_body(f, &f.mangled())
+    }
+
+    fn define_fn_body(&mut self, f: &FnDecl, symbol: &str) -> BResult<()> {
         let body = match &f.body {
             Some(b) => b.clone(),
             None => return Ok(()),
         };
-        let id = self.declare(&f.mangled(), f.params.len(), cranelift_module::Linkage::Local)?;
+        let id = self.declare(symbol, f.params.len(), cranelift_module::Linkage::Local)?;
         let mut ctx = self.module.make_context();
         ctx.func.signature = self.sig(f.params.len());
         ctx.func.name = UserFuncName::user(0, id.as_u32());
@@ -225,7 +235,9 @@ fn collect_at_expr(e: &Expr, out: &mut HashSet<String>) {
             collect_at_expr(b, out);
         }
         ExprKind::Unary(_, a) | ExprKind::Field(a, _) | ExprKind::Try(a) | ExprKind::Ref(a, _)
-        | ExprKind::Deref(a) | ExprKind::Cast(a, _) => collect_at_expr(a, out),
+        | ExprKind::Deref(a) | ExprKind::Cast(a, _) | ExprKind::Await(a) => {
+            collect_at_expr(a, out)
+        }
         ExprKind::Method { recv, args, .. } => {
             collect_at_expr(recv, out);
             for a in args {
@@ -1114,5 +1126,519 @@ impl<'a> FnGen<'a> {
             }
         }
         0
+    }
+}
+
+// --------------------------------------------------------------------
+// Async / futures (thread-per-task).
+//
+// Calling an `async fn`, `async.spawn(closure)`, or
+// `async.sleep_ms(ms)` starts a real OS thread immediately (the same
+// runtime thread spawn std.thread uses; max 511 live threads, then a
+// clean panic) and returns a Future<T> handle. There is no event
+// loop and no stackless state machine: a task that blocks (sleep,
+// TCP read, channel recv, await) blocks only its own thread, so
+// other tasks keep running. That is the honest model, and it is why
+// blocking std.net calls inside async fns are genuinely concurrent.
+//
+// Future layout (4 slots): [channel, thread, state_atomic, cached].
+// The task sends its return value on the channel exactly once.
+// state: 0 = pending, 1 = claimed by a collector, 2 = done (cached
+// holds the value). await/block_on claim with CAS and block on the
+// channel; try_await claims, polls the channel once, and releases
+// the claim on a miss, so timeout/select polling never blocks behind
+// another awaiter. Awaiting the same future twice (or from several
+// tasks) is safe: later awaits read the cached value. The claiming
+// collector also joins the task thread, so finished tasks do not
+// pile up as unjoined threads. Dropping a future without awaiting
+// it is allowed: the task still runs to completion (detached), its
+// result is simply never collected; the thread is reaped by the OS
+// at process exit, and main returning exits the process even if
+// tasks are still running.
+// --------------------------------------------------------------------
+
+impl<'a> FnGen<'a> {
+    pub fn call_local(&mut self, b: &mut FunctionBuilder, sym: &str, args: &[Val]) -> BResult<Val> {
+        let id = self.cg.declare(sym, args.len(), cranelift_module::Linkage::Local)?;
+        let fref = self.cg.module.declare_func_in_func(id, b.func);
+        let call = b.ins().call(fref, args);
+        Ok(b.inst_results(call)[0])
+    }
+
+    pub fn func_addr(&mut self, b: &mut FunctionBuilder, sym: &str, nparams: usize) -> BResult<Val> {
+        let id = self.cg.declare(sym, nparams, cranelift_module::Linkage::Local)?;
+        let fref = self.cg.module.declare_func_in_func(id, b.func);
+        Ok(b.ins().func_addr(types::I64, fref))
+    }
+
+    /// Start a task thread running `entry_sym(env)` where
+    /// env = [entry_addr, result_channel, payload...], and wrap it
+    /// in a Future handle.
+    pub fn spawn_task(&mut self, b: &mut FunctionBuilder, entry_sym: &str, payload: &[Val]) -> BResult<Val> {
+        self.cg.needs_async = true;
+        // Hand the inline depth counter to the runtime per-thread
+        // counter before another thread exists (same rule as
+        // thread.spawn; no-op once multithreaded).
+        self.depth_sync_multithreaded(b)?;
+        let channel = self.call_rt(b, "bone_rt_channel_new", &[])?;
+        let env = self.alloc_slots(b, payload.len() + 2)?;
+        let addr = self.func_addr(b, entry_sym, 1)?;
+        self.store_slot(b, env, 0, addr);
+        self.store_slot(b, env, 1, channel);
+        for (i, v) in payload.iter().enumerate() {
+            self.store_slot(b, env, (i + 2) as i64, *v);
+        }
+        let thread = self.call_rt(b, "bone_rt_thread_spawn", &[env])?;
+        self.async_helper_call(b, "bone_async_future_new", &[channel, thread])
+    }
+}
+
+impl Codegen {
+    /// Define a small synthetic function (async spawner/entry/helper)
+    /// from a builder closure returning the result value.
+    fn define_synthetic<F>(&mut self, name: &str, nparams: usize, span: &Span, build: F) -> BResult<()>
+    where
+        F: FnOnce(&mut FnGen, &mut FunctionBuilder, Vec<Val>) -> BResult<Val>,
+    {
+        let id = self.declare(name, nparams, cranelift_module::Linkage::Local)?;
+        let mut ctx = self.module.make_context();
+        ctx.func.signature = self.sig(nparams);
+        ctx.func.name = UserFuncName::user(0, id.as_u32());
+        let mut fctx = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            b.seal_block(entry);
+            let params: Vec<Val> = b.block_params(entry).to_vec();
+            let mut gen = FnGen {
+                cg: self,
+                vars: Default::default(),
+                scopes: vec![Vec::new()],
+                loops: Vec::new(),
+                terminated: false,
+                ret_ty: Type::Int,
+                span: span.clone(),
+                address_taken: Default::default(),
+                counted: false,
+                facts: Vec::new(),
+                vec_bounds: Vec::new(),
+                inline_depth: 0,
+                inline_counter: 0,
+            };
+            let result = build(&mut gen, &mut b, params)?;
+            if !gen.terminated {
+                b.ins().return_(&[result]);
+            }
+            b.finalize();
+        }
+        self.module
+            .define_function(id, &mut ctx)
+            .map_err(|e| Diagnostic::new(span.clone(), "E5106", format!("codegen {}: {:?}", name, e)))?;
+        Ok(())
+    }
+
+    /// `async fn f(args) -> T`: the body is defined as
+    /// `<mangled>__async_impl`; the public symbol is a spawner that
+    /// starts the body on a task thread and returns Future<T>, and
+    /// `<mangled>__async_entry` is the thread entry that runs the
+    /// body and sends its result on the future's channel. Every
+    /// existing call path (direct, qualified, method, fn value via
+    /// wrapper) therefore gets future semantics for free.
+    fn define_async_fn(&mut self, f: &FnDecl) -> BResult<()> {
+        self.needs_async = true;
+        let mangled = f.mangled();
+        let impl_sym = format!("{}__async_impl", mangled);
+        let entry_sym = format!("{}__async_entry", mangled);
+        let nparams = f.params.len();
+        self.define_fn_body(f, &impl_sym)?;
+        let span = f.span.clone();
+        let impl_for_entry = impl_sym.clone();
+        self.define_synthetic(&entry_sym, 1, &span, move |gen, b, params| {
+            let env = params[0];
+            let channel = gen.load_slot(b, env, 1);
+            let mut args = Vec::new();
+            for i in 0..nparams {
+                args.push(gen.load_slot(b, env, (i + 2) as i64));
+            }
+            let value = gen.call_local(b, &impl_for_entry, &args)?;
+            gen.call_rt(b, "bone_rt_channel_send", &[channel, value])?;
+            Ok(gen.const_i64(b, 0))
+        })?;
+        self.define_synthetic(&mangled, nparams, &span, move |gen, b, params| {
+            gen.spawn_task(b, &entry_sym, &params)
+        })
+    }
+
+    /// The shared future helpers, defined once when any async
+    /// feature is used. See the layout/state comment above.
+    pub fn define_async_helpers(&mut self) -> BResult<()> {
+        let span = Span::dummy();
+        // future_new(channel, thread) -> Future
+        self.define_synthetic("bone_async_future_new", 2, &span, |gen, b, params| {
+            let fut = gen.alloc_slots(b, 4)?;
+            gen.store_slot(b, fut, 0, params[0]);
+            gen.store_slot(b, fut, 1, params[1]);
+            let zero = gen.const_i64(b, 0);
+            let state = gen.call_rt(b, "bone_rt_atomic_new", &[zero])?;
+            gen.store_slot(b, fut, 2, state);
+            gen.store_slot(b, fut, 3, zero);
+            Ok(fut)
+        })?;
+        // await(future) -> value (also async.block_on)
+        self.define_synthetic("bone_async_await", 1, &span, |gen, b, params| {
+            let fut = params[0];
+            let result = b.declare_var(types::I64);
+            let zero = gen.const_i64(b, 0);
+            b.def_var(result, zero);
+            let head = b.create_block();
+            let done_b = b.create_block();
+            let claim_b = b.create_block();
+            let recv_b = b.create_block();
+            let spin_b = b.create_block();
+            let join_b = b.create_block();
+            let mark_b = b.create_block();
+            let end = b.create_block();
+            b.ins().jump(head, &[]);
+            b.switch_to_block(head);
+            gen.terminated = false;
+            let state_atomic = gen.load_slot(b, fut, 2);
+            let state = gen.call_rt(b, "bone_rt_atomic_load", &[state_atomic])?;
+            let two = gen.const_i64(b, 2);
+            let is_done = gen.icmp(b, IntCC::Equal, state, two);
+            gen.brif(b, is_done, done_b, claim_b);
+            b.switch_to_block(done_b);
+            b.seal_block(done_b);
+            gen.terminated = false;
+            let cached = gen.load_slot(b, fut, 3);
+            b.def_var(result, cached);
+            b.ins().jump(end, &[]);
+            b.switch_to_block(claim_b);
+            b.seal_block(claim_b);
+            gen.terminated = false;
+            let zero = gen.const_i64(b, 0);
+            let one = gen.const_i64(b, 1);
+            let claimed = gen.call_rt(b, "bone_rt_atomic_cas", &[state_atomic, zero, one])?;
+            gen.brif(b, claimed, recv_b, spin_b);
+            b.switch_to_block(spin_b);
+            b.seal_block(spin_b);
+            gen.terminated = false;
+            // Another collector claimed it (a try_await poll, or a
+            // concurrent await that is about to cache the value).
+            let one = gen.const_i64(b, 1);
+            gen.call_rt(b, "bone_rt_sleep_ms", &[one])?;
+            b.ins().jump(head, &[]);
+            b.seal_block(head);
+            b.switch_to_block(recv_b);
+            b.seal_block(recv_b);
+            gen.terminated = false;
+            let channel = gen.load_slot(b, fut, 0);
+            let value = gen.call_rt(b, "bone_rt_channel_recv", &[channel])?;
+            gen.store_slot(b, fut, 3, value);
+            let thread = gen.load_slot(b, fut, 1);
+            let zero = gen.const_i64(b, 0);
+            let has_thread = gen.icmp(b, IntCC::NotEqual, thread, zero);
+            gen.brif(b, has_thread, join_b, mark_b);
+            b.switch_to_block(join_b);
+            b.seal_block(join_b);
+            gen.terminated = false;
+            gen.call_rt(b, "bone_rt_thread_join", &[thread])?;
+            b.ins().jump(mark_b, &[]);
+            b.switch_to_block(mark_b);
+            b.seal_block(mark_b);
+            gen.terminated = false;
+            let two = gen.const_i64(b, 2);
+            gen.call_rt(b, "bone_rt_atomic_store", &[state_atomic, two])?;
+            b.def_var(result, value);
+            b.ins().jump(end, &[]);
+            b.switch_to_block(end);
+            b.seal_block(end);
+            gen.terminated = false;
+            Ok(b.use_var(result))
+        })?;
+        // try_await(future) -> Option<value>
+        self.define_synthetic("bone_async_try_await", 1, &span, |gen, b, params| {
+            let fut = params[0];
+            let result = b.declare_var(types::I64);
+            let zero = gen.const_i64(b, 0);
+            b.def_var(result, zero);
+            let done_b = b.create_block();
+            let claim_b = b.create_block();
+            let try_b = b.create_block();
+            let none_b = b.create_block();
+            let some_b = b.create_block();
+            let release_b = b.create_block();
+            let join_b = b.create_block();
+            let mark_b = b.create_block();
+            let end = b.create_block();
+            let state_atomic = gen.load_slot(b, fut, 2);
+            let state = gen.call_rt(b, "bone_rt_atomic_load", &[state_atomic])?;
+            let two = gen.const_i64(b, 2);
+            let is_done = gen.icmp(b, IntCC::Equal, state, two);
+            gen.brif(b, is_done, done_b, claim_b);
+            b.switch_to_block(done_b);
+            b.seal_block(done_b);
+            gen.terminated = false;
+            let cached = gen.load_slot(b, fut, 3);
+            let one = gen.const_i64(b, 1);
+            let some = gen.make_option(b, cached, one)?;
+            b.def_var(result, some);
+            b.ins().jump(end, &[]);
+            b.switch_to_block(claim_b);
+            b.seal_block(claim_b);
+            gen.terminated = false;
+            let zero = gen.const_i64(b, 0);
+            let one = gen.const_i64(b, 1);
+            let claimed = gen.call_rt(b, "bone_rt_atomic_cas", &[state_atomic, zero, one])?;
+            gen.brif(b, claimed, try_b, none_b);
+            b.switch_to_block(none_b);
+            b.seal_block(none_b);
+            gen.terminated = false;
+            // Claimed by another collector, or released below on a
+            // miss: either way the value is not ready for us now.
+            let zero = gen.const_i64(b, 0);
+            let none = gen.make_option(b, zero, zero)?;
+            b.def_var(result, none);
+            b.ins().jump(end, &[]);
+            b.switch_to_block(try_b);
+            b.seal_block(try_b);
+            gen.terminated = false;
+            let channel = gen.load_slot(b, fut, 0);
+            let (value, found) = gen.call_rt_found(b, "bone_rt_channel_try_recv", &[channel])?;
+            gen.brif(b, found, some_b, release_b);
+            b.switch_to_block(release_b);
+            b.seal_block(release_b);
+            gen.terminated = false;
+            let zero = gen.const_i64(b, 0);
+            gen.call_rt(b, "bone_rt_atomic_store", &[state_atomic, zero])?;
+            let none = gen.make_option(b, zero, zero)?;
+            b.def_var(result, none);
+            b.ins().jump(end, &[]);
+            b.switch_to_block(some_b);
+            b.seal_block(some_b);
+            gen.terminated = false;
+            gen.store_slot(b, fut, 3, value);
+            let thread = gen.load_slot(b, fut, 1);
+            let zero = gen.const_i64(b, 0);
+            let has_thread = gen.icmp(b, IntCC::NotEqual, thread, zero);
+            gen.brif(b, has_thread, join_b, mark_b);
+            b.switch_to_block(join_b);
+            b.seal_block(join_b);
+            gen.terminated = false;
+            gen.call_rt(b, "bone_rt_thread_join", &[thread])?;
+            b.ins().jump(mark_b, &[]);
+            b.switch_to_block(mark_b);
+            b.seal_block(mark_b);
+            gen.terminated = false;
+            let two = gen.const_i64(b, 2);
+            gen.call_rt(b, "bone_rt_atomic_store", &[state_atomic, two])?;
+            let one = gen.const_i64(b, 1);
+            let some = gen.make_option(b, value, one)?;
+            b.def_var(result, some);
+            b.ins().jump(end, &[]);
+            b.switch_to_block(end);
+            b.seal_block(end);
+            gen.terminated = false;
+            Ok(b.use_var(result))
+        })?;
+        // timeout(future, ms) -> Option<value>: poll try_await every
+        // 1ms until the deadline. The task keeps running after a
+        // timeout; awaiting the future later still gets its value.
+        self.define_synthetic("bone_async_timeout", 2, &span, |gen, b, params| {
+            let fut = params[0];
+            let ms = params[1];
+            let start = gen.call_rt(b, "bone_rt_time_now_ms", &[])?;
+            let zero = gen.const_i64(b, 0);
+            let max = gen.const_i64(b, i64::MAX);
+            let limit = b.ins().isub(max, start);
+            let over = gen.icmp(b, IntCC::SignedGreaterThan, ms, limit);
+            let capped = gen.select(b, over, limit, ms);
+            let negative = gen.icmp(b, IntCC::SignedLessThan, ms, zero);
+            let clamped = gen.select(b, negative, zero, capped);
+            let deadline = b.ins().iadd(start, clamped);
+            let result = b.declare_var(types::I64);
+            b.def_var(result, zero);
+            let head = b.create_block();
+            let found_b = b.create_block();
+            let check_b = b.create_block();
+            let none_b = b.create_block();
+            let sleep_b = b.create_block();
+            let end = b.create_block();
+            b.ins().jump(head, &[]);
+            b.switch_to_block(head);
+            gen.terminated = false;
+            let opt = gen.async_helper_call(b, "bone_async_try_await", &[fut])?;
+            let tag = gen.load_slot(b, opt, 0);
+            gen.brif(b, tag, found_b, check_b);
+            b.switch_to_block(found_b);
+            b.seal_block(found_b);
+            gen.terminated = false;
+            b.def_var(result, opt);
+            b.ins().jump(end, &[]);
+            b.switch_to_block(check_b);
+            b.seal_block(check_b);
+            gen.terminated = false;
+            let now = gen.call_rt(b, "bone_rt_time_now_ms", &[])?;
+            let expired = gen.icmp(b, IntCC::SignedGreaterThanOrEqual, now, deadline);
+            gen.brif(b, expired, none_b, sleep_b);
+            b.switch_to_block(none_b);
+            b.seal_block(none_b);
+            gen.terminated = false;
+            let zero = gen.const_i64(b, 0);
+            let none = gen.make_option(b, zero, zero)?;
+            b.def_var(result, none);
+            b.ins().jump(end, &[]);
+            b.switch_to_block(sleep_b);
+            b.seal_block(sleep_b);
+            gen.terminated = false;
+            let one = gen.const_i64(b, 1);
+            gen.call_rt(b, "bone_rt_sleep_ms", &[one])?;
+            b.ins().jump(head, &[]);
+            b.seal_block(head);
+            b.switch_to_block(end);
+            b.seal_block(end);
+            gen.terminated = false;
+            Ok(b.use_var(result))
+        })?;
+        // spawn_closure(closure) -> Future
+        self.define_synthetic("bone_async_closure_entry", 1, &span, |gen, b, params| {
+            let env = params[0];
+            let channel = gen.load_slot(b, env, 1);
+            let closure = gen.load_slot(b, env, 2);
+            let value = gen.call_closure_val(b, closure, &[])?;
+            gen.call_rt(b, "bone_rt_channel_send", &[channel, value])?;
+            Ok(gen.const_i64(b, 0))
+        })?;
+        self.define_synthetic("bone_async_spawn_closure", 1, &span, |gen, b, params| {
+            gen.spawn_task(b, "bone_async_closure_entry", &params)
+        })?;
+        // sleep(ms) -> Future<Unit>
+        self.define_synthetic("bone_async_sleep_entry", 1, &span, |gen, b, params| {
+            let env = params[0];
+            let channel = gen.load_slot(b, env, 1);
+            let ms = gen.load_slot(b, env, 2);
+            let zero = gen.const_i64(b, 0);
+            let positive = gen.icmp(b, IntCC::SignedGreaterThan, ms, zero);
+            let sleep_b = b.create_block();
+            let send_b = b.create_block();
+            gen.brif(b, positive, sleep_b, send_b);
+            b.switch_to_block(sleep_b);
+            b.seal_block(sleep_b);
+            gen.terminated = false;
+            gen.call_rt(b, "bone_rt_sleep_ms", &[ms])?;
+            b.ins().jump(send_b, &[]);
+            b.switch_to_block(send_b);
+            b.seal_block(send_b);
+            gen.terminated = false;
+            let zero = gen.const_i64(b, 0);
+            gen.call_rt(b, "bone_rt_channel_send", &[channel, zero])?;
+            Ok(zero)
+        })?;
+        self.define_synthetic("bone_async_sleep", 1, &span, |gen, b, params| {
+            gen.spawn_task(b, "bone_async_sleep_entry", &params)
+        })?;
+        // join_all(Vec<Future<T>>) -> Vec<T>, in input order. The
+        // tasks already run concurrently; this only collects.
+        self.define_synthetic("bone_async_join_all", 1, &span, |gen, b, params| {
+            let vec = params[0];
+            let len = gen.call_rt(b, "bone_rt_vec_len", &[vec])?;
+            let out = gen.call_rt(b, "bone_rt_vec_new", &[len])?;
+            let idx = b.declare_var(types::I64);
+            let zero = gen.const_i64(b, 0);
+            b.def_var(idx, zero);
+            let head = b.create_block();
+            let body_b = b.create_block();
+            let end = b.create_block();
+            b.ins().jump(head, &[]);
+            b.switch_to_block(head);
+            gen.terminated = false;
+            let cur = b.use_var(idx);
+            let more = gen.icmp(b, IntCC::SignedLessThan, cur, len);
+            gen.brif(b, more, body_b, end);
+            b.switch_to_block(body_b);
+            b.seal_block(body_b);
+            gen.terminated = false;
+            let fut = gen.call_rt(b, "bone_rt_vec_get", &[vec, cur])?;
+            let value = gen.async_helper_call(b, "bone_async_await", &[fut])?;
+            gen.call_rt(b, "bone_rt_vec_push", &[out, value])?;
+            let one = gen.const_i64(b, 1);
+            let next = b.ins().iadd(cur, one);
+            b.def_var(idx, next);
+            b.ins().jump(head, &[]);
+            b.seal_block(head);
+            b.switch_to_block(end);
+            b.seal_block(end);
+            gen.terminated = false;
+            Ok(out)
+        })?;
+        // select(Vec<Future<T>>) -> T: first future to complete
+        // (polled in order every 1ms; ties go to the earliest in the
+        // list). Losers keep running and can still be awaited.
+        self.define_synthetic("bone_async_select", 1, &span, |gen, b, params| {
+            let vec = params[0];
+            let len = gen.call_rt(b, "bone_rt_vec_len", &[vec])?;
+            let zero = gen.const_i64(b, 0);
+            let empty = gen.icmp(b, IntCC::Equal, len, zero);
+            let panic_b = b.create_block();
+            let outer = b.create_block();
+            let inner = b.create_block();
+            let try_b = b.create_block();
+            let found_b = b.create_block();
+            let next_b = b.create_block();
+            let wait_b = b.create_block();
+            let end = b.create_block();
+            let result = b.declare_var(types::I64);
+            b.def_var(result, zero);
+            let idx = b.declare_var(types::I64);
+            b.def_var(idx, zero);
+            gen.brif(b, empty, panic_b, outer);
+            b.switch_to_block(panic_b);
+            b.seal_block(panic_b);
+            gen.panic(b, "async.select needs at least one future", &Span::dummy())?;
+            b.switch_to_block(outer);
+            gen.terminated = false;
+            let zero = gen.const_i64(b, 0);
+            b.def_var(idx, zero);
+            b.ins().jump(inner, &[]);
+            b.switch_to_block(inner);
+            gen.terminated = false;
+            let cur = b.use_var(idx);
+            let more = gen.icmp(b, IntCC::SignedLessThan, cur, len);
+            gen.brif(b, more, try_b, wait_b);
+            b.switch_to_block(try_b);
+            b.seal_block(try_b);
+            gen.terminated = false;
+            let fut = gen.call_rt(b, "bone_rt_vec_get", &[vec, cur])?;
+            let opt = gen.async_helper_call(b, "bone_async_try_await", &[fut])?;
+            let tag = gen.load_slot(b, opt, 0);
+            gen.brif(b, tag, found_b, next_b);
+            b.switch_to_block(found_b);
+            b.seal_block(found_b);
+            gen.terminated = false;
+            let value = gen.load_slot(b, opt, 1);
+            b.def_var(result, value);
+            b.ins().jump(end, &[]);
+            b.switch_to_block(next_b);
+            b.seal_block(next_b);
+            gen.terminated = false;
+            let one = gen.const_i64(b, 1);
+            let next = b.ins().iadd(cur, one);
+            b.def_var(idx, next);
+            b.ins().jump(inner, &[]);
+            b.seal_block(inner);
+            b.switch_to_block(wait_b);
+            b.seal_block(wait_b);
+            gen.terminated = false;
+            let one = gen.const_i64(b, 1);
+            gen.call_rt(b, "bone_rt_sleep_ms", &[one])?;
+            b.ins().jump(outer, &[]);
+            b.seal_block(outer);
+            b.switch_to_block(end);
+            b.seal_block(end);
+            gen.terminated = false;
+            Ok(b.use_var(result))
+        })?;
+        Ok(())
     }
 }

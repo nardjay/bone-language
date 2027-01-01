@@ -1,6 +1,6 @@
 # Contributing to Bone
 
-Bone is **v0.2.1-alpha**: an early-alpha, experimental compiler. Expect
+Bone is **v0.3.0-alpha**: an early-alpha, experimental compiler. Expect
 syntax, stdlib, and behavior to change. Contributions are welcome, but
 please keep changes small, tested, and honestly documented — this
 project's rule is *audit, fix, recheck*, and never claim more than the
@@ -15,9 +15,9 @@ additionally `lld-link` + `llvm-dlltool` for `--target windows`.
 ```sh
 cargo build --release        # produces target/release/bone
 cp target/release/bone ./bone
-./bone --version             # bone 0.2.1-alpha
+./bone --version             # bone 0.3.0-alpha
 
-cargo test                   # full compiler test suite (201 tests at v0.2.1-alpha)
+cargo test                   # full compiler test suite
 ./bone run examples/player.bone
 python3 selfhost/parity.py   # Stage 0 vs Stage 1 frontend parity harness
 ```
@@ -83,7 +83,10 @@ claim in code, docs, or a pull request.
   (see `runtime/README.md` and `docs/architecture/runtime-abi.md`).
 - `selfhost/` — Stage 1 frontend written in Bone (see
   `selfhost/README.md`); codegen is not self-hosted yet.
-- `examples/` — runnable example programs.
+- `examples/` — runnable example programs (incl. `https_client`,
+  `async`, `async_server`).
+- `editors/vscode/` — VS Code extension (not on the Marketplace;
+  `npm install` needed) talking to `bone lsp` over stdio.
 - `tests/` — compiler test suite.
 - `docs/` — design spec, syntax law, architecture docs, audits.
 

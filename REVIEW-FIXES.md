@@ -133,3 +133,17 @@ in v0.2.0-alpha; see `CHANGELOG.md` and `docs/production-roadmap.md`
 for what production still needs. Items above that listed
 networking/threads/package manager as roadmap are superseded by that
 release.
+
+## Addendum — v0.3.0-alpha
+
+Since the v0.2.0-alpha addendum: TLS/https shipped in `std.net`
+`http_get`/`http_post` (Linux only, via the system `openssl` command,
+verification always on; Windows https is an honest `Err`), async/await
+shipped (`async fn` -> `Future<T>`, `std.async`, thread-per-task, max
+511 live tasks, no cancellation), and `bone lsp` shipped (stdio
+diagnostics/hover/completion/definition/document symbols; VS Code
+extension in `editors/vscode/`, not on the Marketplace, package
+dependencies not resolved in the editor, one diagnostic at a time).
+Roadmap items above listing TLS/async/LSP as not-yet are superseded by
+v0.3.0-alpha; the remaining limits are in `FEATURES.md` and
+`docs/production-roadmap.md`.

@@ -1,0 +1,206 @@
+{
+    "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+    "name": "Bone",
+    "patterns": [
+        {
+            "include": "#comments"
+        },
+        {
+            "include": "#strings"
+        },
+        {
+            "include": "#attributes"
+        },
+        {
+            "include": "#numbers"
+        },
+        {
+            "include": "#keywords"
+        },
+        {
+            "include": "#constants"
+        },
+        {
+            "include": "#types"
+        },
+        {
+            "include": "#functions"
+        },
+        {
+            "include": "#operators"
+        }
+    ],
+    "repository": {
+        "attributes": {
+            "patterns": [
+                {
+                    "captures": {
+                        "0": {
+                            "name": "entity.other.attribute-name.bone"
+                        }
+                    },
+                    "match": "#\\[\\s*[A-Za-z_][A-Za-z0-9_]*(?:\\([^\\]]*\\))?\\s*\\]",
+                    "name": "meta.attribute.bone"
+                }
+            ]
+        },
+        "comments": {
+            "patterns": [
+                {
+                    "match": "//.*$",
+                    "name": "comment.line.double-slash.bone"
+                },
+                {
+                    "begin": "/\\*",
+                    "end": "\\*/",
+                    "name": "comment.block.bone",
+                    "patterns": [
+                        {
+                            "include": "#comments"
+                        }
+                    ]
+                }
+            ]
+        },
+        "constants": {
+            "patterns": [
+                {
+                    "match": "\\b(?:true|false|None)\\b",
+                    "name": "constant.language.bone"
+                },
+                {
+                    "match": "\\b(?:self|Self)\\b",
+                    "name": "variable.language.bone"
+                },
+                {
+                    "match": "\\b[A-Z][A-Z0-9_]{2,}\\b",
+                    "name": "variable.other.constant.bone"
+                }
+            ]
+        },
+        "functions": {
+            "patterns": [
+                {
+                    "match": "\\b([a-z_][A-Za-z0-9_]*)!(?=\\()",
+                    "name": "entity.name.function.macro.bone"
+                },
+                {
+                    "match": "(?<=\\bfn\\s)[A-Za-z_][A-Za-z0-9_]*",
+                    "name": "entity.name.function.bone"
+                },
+                {
+                    "match": "\\b(?:println|print|eprintln|panic|assert|assert_eq|read_line|input|len|range|exit|to_int|to_float|to_string|parse_int|parse_float|abs|min|max|clamp|sqrt|sin|cos|tan|exp|log|floor|ceil|round|pow|ptr_of|ptr_mut_of|size_of|align_of)(?=\\s*\\()",
+                    "name": "support.function.builtin.bone"
+                },
+                {
+                    "match": "\\b([a-z_][A-Za-z0-9_]*)(?=\\s*\\()",
+                    "name": "variable.function.bone"
+                }
+            ]
+        },
+        "keywords": {
+            "patterns": [
+                {
+                    "match": "\\b(?:fn|struct|enum|trait|impl|macro|extern|const|let|mut|pub|import|as|unsafe|comptime|type|where)\\b",
+                    "name": "keyword.declaration.bone"
+                },
+                {
+                    "match": "\\b(?:if|elif|else|while|for|loop|in|match|return|break|continue|async|await)\\b",
+                    "name": "keyword.control.bone"
+                },
+                {
+                    "match": "\\b(?:and|or|not)\\b",
+                    "name": "keyword.operator.logical.bone"
+                }
+            ]
+        },
+        "numbers": {
+            "patterns": [
+                {
+                    "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+                    "name": "constant.numeric.hex.bone"
+                },
+                {
+                    "match": "\\b0[bB][01_]+\\b",
+                    "name": "constant.numeric.binary.bone"
+                },
+                {
+                    "match": "\\b0[oO][0-7_]+\\b",
+                    "name": "constant.numeric.octal.bone"
+                },
+                {
+                    "match": "\\b[0-9][0-9_]*(?:\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?|[eE][+-]?[0-9][0-9_]*)\\b",
+                    "name": "constant.numeric.float.bone"
+                },
+                {
+                    "match": "\\b[0-9][0-9_]*\\b",
+                    "name": "constant.numeric.integer.bone"
+                }
+            ]
+        },
+        "operators": {
+            "patterns": [
+                {
+                    "match": "->|=>|\\.\\.\\.|\\.\\.=|\\.\\.|==|!=|<=|>=|&&|\\|\\||<<|>>|\\+=|-=|\\*=|/=|%=|[+\\-*/%=<>!&|^~?:]",
+                    "name": "keyword.operator.bone"
+                }
+            ]
+        },
+        "strings": {
+            "patterns": [
+                {
+                    "match": "\\br\"[^\"]*\"",
+                    "name": "string.quoted.double.raw.bone"
+                },
+                {
+                    "begin": "\"",
+                    "end": "\"",
+                    "name": "string.quoted.double.bone",
+                    "patterns": [
+                        {
+                            "match": "\\\\(?:[nrt\\\\\"'{}]|u\\{[0-9a-fA-F]+\\})",
+                            "name": "constant.character.escape.bone"
+                        },
+                        {
+                            "begin": "\\{",
+                            "beginCaptures": {
+                                "0": {
+                                    "name": "punctuation.section.interpolation.begin.bone"
+                                }
+                            },
+                            "end": "\\}",
+                            "endCaptures": {
+                                "0": {
+                                    "name": "punctuation.section.interpolation.end.bone"
+                                }
+                            },
+                            "name": "meta.interpolation.bone",
+                            "patterns": [
+                                {
+                                    "include": "$self"
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "match": "'(?:\\\\.|[^'\\\\])'",
+                    "name": "string.quoted.single.bone"
+                }
+            ]
+        },
+        "types": {
+            "patterns": [
+                {
+                    "match": "\\b(?:Int|Float|Bool|String|Char|Byte|Vec|Map|Option|Result|Json|I8|I16|I32|I64|U8|U16|U32|U64|F32|F64|TcpStream|TcpListener|UdpSocket|Thread|Channel|Mutex|Atomic)\\b",
+                    "name": "support.type.builtin.bone"
+                },
+                {
+                    "match": "\\b[A-Z][A-Za-z0-9_]*\\b",
+                    "name": "entity.name.type.bone"
+                }
+            ]
+        }
+    },
+    "scopeName": "source.bone"
+}

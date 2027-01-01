@@ -1,0 +1,71 @@
+{
+    "activationEvents": [
+        "onLanguage:bone"
+    ],
+    "categories": [
+        "Programming Languages"
+    ],
+    "contributes": {
+        "configuration": {
+            "properties": {
+                "bone.serverPath": {
+                    "default": "bone",
+                    "description": "Path to the bone compiler binary. The extension runs `<serverPath> lsp` and speaks LSP over stdio. Needs a bone build that includes the language server (v0.3+); older builds answer \"unknown command 'lsp'\".",
+                    "type": "string"
+                },
+                "bone.trace.server": {
+                    "default": "off",
+                    "description": "Traces the communication between VS Code and the Bone language server.",
+                    "enum": [
+                        "off",
+                        "messages",
+                        "verbose"
+                    ],
+                    "type": "string"
+                }
+            },
+            "title": "Bone"
+        },
+        "grammars": [
+            {
+                "language": "bone",
+                "path": "./syntaxes/bone.tmLanguage.json",
+                "scopeName": "source.bone"
+            }
+        ],
+        "languages": [
+            {
+                "aliases": [
+                    "Bone",
+                    "bone"
+                ],
+                "configuration": "./language-configuration.json",
+                "extensions": [
+                    ".bone"
+                ],
+                "id": "bone"
+            }
+        ]
+    },
+    "dependencies": {
+        "vscode-languageclient": "^9.0.1"
+    },
+    "description": "Bone language support: syntax highlighting plus diagnostics, hover, completion, go-to-definition and outline via `bone lsp`.",
+    "displayName": "Bone",
+    "engines": {
+        "vscode": "^1.85.0"
+    },
+    "keywords": [
+        "bone",
+        "lsp",
+        "language server"
+    ],
+    "license": "MIT",
+    "main": "./extension.js",
+    "name": "bone",
+    "publisher": "bone-language",
+    "scripts": {
+        "package": "vsce package"
+    },
+    "version": "0.1.0"
+}

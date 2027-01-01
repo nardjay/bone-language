@@ -1,0 +1,36 @@
+import std.async
+
+async fn fetch(n: Int) -> Int:
+    await async.sleep_ms(10)
+    return n * 2
+
+struct Holder:
+    f: Future<Int>
+
+impl Holder:
+    async fn get(self) -> Int:
+        return await self.f
+
+async fn total() -> Int:
+    let a = fetch(10)
+    let b = async.spawn(|| 22)
+    let values = async.join_all([a, b])
+    return values[0] + values[1]
+
+fn main():
+    let f: Future<Int> = total()
+    match async.timeout(f, 1000):
+        Some(v):
+            println(v)
+        None:
+            println("timeout")
+    println(async.select([fetch(1), fetch(2)]))
+    let h = Holder(f=fetch(21))
+    println(async.block_on(h.get()))
+    let nap: Future<Unit> = async.sleep_ms(1)
+    async.block_on(nap)
+    match async.try_await(async.sleep_ms(1)):
+        Some(_):
+            println("ready")
+        None:
+            println("pending")

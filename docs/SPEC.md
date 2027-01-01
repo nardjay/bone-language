@@ -1,7 +1,7 @@
 # Bone Language — Serious Design (original spec)
 
 Status: original design spec (2027-01-01), kept as design intent. The
-compiler now exists — Bone v0.2.1-alpha, Stage 0 written in Rust — so
+compiler now exists — Bone v0.3.0-alpha, Stage 0 written in Rust — so
 where this spec and the implementation differ, `../FEATURES.md` and
 `../LANGUAGE.md` describe what actually works today. This is a language +
 compiler toolchain, NOT an app.
@@ -114,8 +114,12 @@ fn main() {
 - Package registry, async/await, GUI/game engine libraries. (Native machine code IS in the alpha, not roadmap.)
   These are roadmap items, not fake commands in the alpha.
   (Update, v0.2.0-alpha: threads shipped as `std.thread` and a
-  path+git package manager shipped — still no central registry, no
-  async, no TLS. See `production-roadmap.md`.)
+  path+git package manager shipped — still no central registry.
+  Update, v0.3.0-alpha: async/await shipped (`async fn` ->
+  `Future<T>`, `std.async`, thread-per-task), TLS/https shipped in
+  `std.net` on Linux (system `openssl` command, verification always
+  on; Windows https returns `Err`), and `bone lsp` shipped. Still no
+  central registry. See `production-roadmap.md`.)
 
 ## Quality gate
 - Hundreds of automated tests: lexer, parser, type checker, native codegen (compiled programs actually run and checked), stdlib, error messages, formatter.
@@ -128,7 +132,7 @@ Bone is a general-purpose language like Rust — for any program: tools, games, 
 Not a domain-specific or toy language.
 
 Self-hosting roadmap (rewrite Bone in Bone when the language is ready):
-- Stage 0: first Bone compiler written in Rust (bootstrap compiler). This is what the v0.2.1-alpha builds.
+- Stage 0: first Bone compiler written in Rust (bootstrap compiler). This is what the v0.3.0-alpha builds.
 - Stage 1: rewrite the Bone compiler in Bone itself (lexer, parser, type checker, IR, codegen, CLI, formatter).
   Backend: FFI to Cranelift first; later a Bone-written native codegen emitting machine code directly.
   Stage 0 compiles Stage 1.

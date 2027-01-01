@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::checker::{std_handle_type, Checker, Resolved};
+use crate::checker::{future_type, std_handle_type, Checker, Resolved};
 use crate::diag::{BResult, Diagnostic};
 
 impl Checker {
@@ -683,6 +683,58 @@ impl Checker {
                     canon,
                 )?;
                 Type::Bool
+            }
+            // async (std.async): thread-per-task futures. Calling an
+            // async fn, async.spawn, or async.sleep_ms starts the task
+            // immediately; await (inside async fn) or the blocking
+            // helpers below collect the result.
+            "async.spawn" => {
+                // spawn(|| expr) -> Future<T>: the closure takes no
+                // arguments (capture what it needs) and its return
+                // value becomes the future's value.
+                let out = self.fresh();
+                let ft = Type::FnT(vec![], Box::new(out.clone()));
+                self.arg_tys(args, &[ft], span, canon)?;
+                future_type(self.resolve(&out))
+            }
+            "async.sleep_ms" => {
+                self.arg_tys(args, &[Type::Int], span, canon)?;
+                future_type(Type::Unit)
+            }
+            "async.block_on" => {
+                let elem = self.fresh();
+                self.arg_tys(args, &[future_type(elem.clone())], span, canon)?;
+                self.resolve(&elem)
+            }
+            "async.try_await" => {
+                let elem = self.fresh();
+                self.arg_tys(args, &[future_type(elem.clone())], span, canon)?;
+                Type::OptionT(Box::new(self.resolve(&elem)))
+            }
+            "async.timeout" => {
+                let elem = self.fresh();
+                self.arg_tys(args, &[future_type(elem.clone()), Type::Int], span, canon)?;
+                Type::OptionT(Box::new(self.resolve(&elem)))
+            }
+            "async.join_all" => {
+                let elem = self.fresh();
+                self.arg_tys(
+                    args,
+                    &[Type::VecT(Box::new(future_type(elem.clone())))],
+                    span,
+                    canon,
+                )?;
+                Type::VecT(Box::new(self.resolve(&elem)))
+            }
+            "async.select" => {
+                let elem = self.fresh();
+                self.arg_tys(
+                    args,
+                    &[Type::VecT(Box::new(future_type(elem.clone())))],
+                    span,
+                    canon,
+                )?;
+                self.resolve(&elem)
             }
             // sys
             "sys.exit" => {

@@ -316,18 +316,18 @@ fn main():
 );
 
 run_test!(
-    https_is_an_error_not_a_panic,
+    https_failure_is_an_error_not_a_panic,
     r#"
 import std.net
 
 fn main():
-    match net.http_get("https://example.com/"):
+    match net.http_get("https://127.0.0.1:1/"):
         Ok(body):
             println("unexpected ok")
         Err(e):
-            println(e)
+            println("err")
 "#,
-    "https not supported yet (no TLS)"
+    "err"
 );
 
 run_test!(

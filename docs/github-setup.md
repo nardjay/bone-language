@@ -62,26 +62,26 @@ Note: the loader command in the workflow is `wine`, not `wine64`
 (Ubuntu's `wine64` package ships no `wine64` command). The local file
 already has this fix — paste it as-is, do not "correct" it back.
 
-## 3. Release v0.2.1 (alpha)
+## 3. Release v0.3.0 (alpha)
 
 Repo page → **Releases** (right sidebar) → **Draft a new release**.
-(If earlier alpha releases were never published, publish v0.2.1
-directly — v0.1.0-alpha and v0.2.0-alpha remain documented in
-`CHANGELOG.md`.)
+(If earlier alpha releases were never published, publish v0.3.0
+directly — v0.1.0-alpha, v0.2.0-alpha, and v0.2.1-alpha remain
+documented in `CHANGELOG.md`.)
 
-- Tag: `v0.2.1` (choose **Create new tag: v0.2.1 on publish**)
+- Tag: `v0.3.0` (choose **Create new tag: v0.3.0 on publish**)
 - Target: `main`
 - Title:
 
   ```text
-  Bone v0.2.1 — alpha
+  Bone v0.3.0 — alpha
   ```
 
 - Check **Set as a pre-release**.
 - Description (paste exactly):
 
   ```markdown
-  Bone v0.2.1-alpha: an early-alpha, experimental general-purpose
+  Bone v0.3.0-alpha: an early-alpha, experimental general-purpose
   programming language aiming to be fast ("mabilis"), "madaya"
   (explicit low-level trick power), memory-safe by default with
   explicit unsafe escape hatches, and easy for humans and AI
@@ -91,18 +91,30 @@ directly — v0.1.0-alpha and v0.2.0-alpha remain documented in
   - Direct to native machine code: lexer → parser → type checker →
     Cranelift → linker → standalone executable. No VM, no interpreter,
     no transpiling.
-  - New in v0.2.1-alpha: optimization pass (optimized builds by
-    default, `--debug` for unoptimized; cheaper overflow/bounds/depth
-    checks with the same panics; Vec capacity APIs) and published
-    benchmarks in `benchmarks/` with methodology and caveats.
+  - New in v0.3.0-alpha: TLS/https in `std.net` http_get/http_post
+    (Linux via the system `openssl` command, verification always on;
+    Windows https returns Err), async/await (`async fn` ->
+    `Future<T>`, `std.async`, thread-per-task), and `bone lsp`
+    language server with a VS Code extension in `editors/vscode/`
+    (not on the Marketplace). Earlier: v0.2.1-alpha optimization pass
+    (optimized builds by default) and published benchmarks.
   - Package manager (`bone.toml` + deterministic `bone.lock`,
     path + git dependencies, `bone init`/`bone add`) — no central
     registry yet.
-  - `std.net` — TCP/UDP, IPv4 DNS, plain HTTP get/post. No
-    TLS/https yet; non-2xx is Err.
+  - `std.net` — TCP/UDP, IPv4 DNS, HTTP/HTTPS get/post (https on
+    Linux via system openssl >= 1.1.1, cert+hostname verification
+    always on, BONE_CA_BUNDLE/SSL_CERT_FILE override; Windows https
+    is Err; no proxy/client certs/revocation); non-2xx is Err.
   - `std.thread` — OS threads, channels, mutexes, atomics.
     Shared Vec/Map/String mutation across threads is a data race
-    (no borrow checker yet). No async.
+    (no borrow checker yet).
+  - `std.async` — async fn/await, spawn/sleep_ms/block_on/
+    try_await/timeout/join_all/select; thread-per-task (max 511
+    live tasks, no cancellation).
+  - `bone lsp` — stdio language server (diagnostics/hover/
+    completion/definition/document symbols); VS Code extension not
+    on the Marketplace, npm install needed, package deps not
+    resolved in the editor, one diagnostic at a time.
   - Targets: Linux x86_64 (static PIE, ASLR), Windows x86_64 `.exe`,
     Linux ARM64 (static PIE). Linux x86_64 verified running natively;
     Windows x86_64 executed locally under Wine only and Linux ARM64
@@ -111,13 +123,13 @@ directly — v0.1.0-alpha and v0.2.0-alpha remain documented in
   - Structs/enums/traits/generics/closures, Option/Result + `?`,
     modules with per-module namespacing, macros, comptime subset,
     unsafe/raw pointers/FFI, stdlib (math, string, list, map, file,
-    JSON, time, random, test, sys, net, thread).
+    JSON, time, random, test, sys, net, thread, async).
   - Runtime safety checks (overflow, bounds, division, cast) panic
     with file:line, exit 101. Stack-depth guard instead of segfault.
 
   Honest alpha limits: `asm!` is `asm!("nop")`-only, comptime is a
   subset, macros are expression-only, static trait dispatch only, no
-  borrow checker/async/TLS/registry/language server yet, real
+  borrow checker/registry yet, Windows TLS backend, real
   physical Windows/ARM64 hardware not yet verified (Wine/QEMU locally
   only), GitHub CI not yet committed or executed.
 
@@ -125,7 +137,7 @@ directly — v0.1.0-alpha and v0.2.0-alpha remain documented in
   The compiler binary is Linux x86_64.
   ```
 
-- Attach `Bone-v0.2.1-alpha.zip` if you have it (drag into the
+- Attach `Bone-v0.3.0-alpha.zip` if you have it (drag into the
   **Attach binaries** box), then **Publish release**.
 
 ## After these steps

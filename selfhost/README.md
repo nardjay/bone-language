@@ -48,10 +48,10 @@ false positives on programs it only partially understands.
 
 ```bash
 python3 selfhost/parity.py
-# parity: 150/150 comparisons passed across 47 files
+# parity: 168/168 comparisons passed across 56 files
 ```
 
-Scope, precisely: the Stage 1 frontend passes 150/150 comparisons
+Scope, precisely: the Stage 1 frontend passes 168/168 comparisons
 against Stage 0 across this documented test corpus (47 files). A
 finite comparison corpus does not establish complete compiler
 equivalence. The checker remains a documented subset (see "Checker
@@ -72,7 +72,9 @@ verification matrix in `../README.md`.
 
 ## Checker coverage — honest subset
 
-Covered: decl collection per module with function/type namespacing,
+Covered: `async fn` / `await` / `Future<T>` / `std.async` signatures
+(await only inside an `async fn`; `fn main`/`#[test]`/trait/`extern`
+cannot be async), decl collection per module with function/type namespacing,
 duplicates, scopes/shadowing, let/assign mutability, unknown names,
 call resolution incl. qualified/private/ambiguous, builtin + `std.*`
 signatures, struct literals (fields, missing, private, `..base`),

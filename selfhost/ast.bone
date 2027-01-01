@@ -11,7 +11,8 @@
 //
 //   program     kids = decls
 //   import      name = dotted path, text = alias or ""
-//   fn          name, text = "unsafe" or "", kids = [generics, params,
+//   fn          name, text = "" / "unsafe" / "async" /
+//               "unsafe async", kids = [generics, params,
 //               ret-or-none, body-block-or-none]; attrs in names as
 //               "attr:name" / "attr:name=arg"
 //   generics    kids = generic nodes (name, names = trait bounds)
@@ -71,6 +72,7 @@
 //   matchexpr   kids = [scrut, arm...]
 //   cast        kids = [expr, type]
 //   try         kids = [expr]
+//   await       kids = [expr]
 //   ref         text = "mut" or "", kids = [expr]
 //   deref       kids = [expr]  (struct update is a call with a ".." arg)
 //   asm         text = asm string

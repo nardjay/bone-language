@@ -231,9 +231,19 @@ impl Parser:
         if self.at_kind("dedent"):
             self.bump()
 
+    // True when the tokens ahead are fn modifiers (unsafe, async,
+    // in either order) followed by fn.
     fn peek_is_fn(self) -> Bool:
-        let tok = self.peek_tok()
-        return tok.kind == "ident" and tok.text == "fn"
+        let mut i = self.pos + 1
+        while true:
+            let tok = self.tok_at(i)
+            if tok.kind == "ident" and (tok.text == "unsafe" or tok.text == "async"):
+                i += 1
+            elif tok.kind == "ident":
+                return tok.text == "fn"
+            else:
+                return false
+        return false
 
     // ---- arena helpers (all guarded against -1) ----
     fn mk(mut self, kind: String, name: String, text: String, line: Int, col: Int) -> Int:
@@ -414,7 +424,7 @@ impl Parser:
             self.set_pub(node, is_pub)
             self.set_names(node, attrs)
             return node
-        if self.at_kw("fn") or (self.at_kw("unsafe") and self.peek_is_fn()):
+        if self.at_kw("fn") or ((self.at_kw("unsafe") or self.at_kw("async")) and self.peek_is_fn()):
             return self.fn_decl(attrs, is_pub, true)
         if self.at_kw("struct"):
             self.bump()
@@ -716,13 +726,28 @@ impl Parser:
         self.eat_dedent()
         return variants
 
-    // fn / unsafe fn. body_required is false in trait and extern
+    // fn / unsafe fn / async fn (modifiers in either order).
+    // body_required is false in trait and extern
     // blocks, where a signature alone (no ':') is allowed; a body
     // is still parsed when ':' is present, as in Rust.
     fn fn_decl(mut self, attrs: Vec<String>, is_pub: Bool, body_required: Bool) -> Int:
         let line = self.cur_line()
         let col = self.cur_col()
-        let is_unsafe = self.eat_kw("unsafe")
+        let mut is_unsafe = false
+        let mut is_async = false
+        while true:
+            if self.at_kw("unsafe"):
+                if is_unsafe:
+                    return self.fail_here("'unsafe' is written twice on this fn")
+                is_unsafe = true
+                self.bump()
+            elif self.at_kw("async"):
+                if is_async:
+                    return self.fail_here("'async' is written twice on this fn")
+                is_async = true
+                self.bump()
+            else:
+                break
         if not self.eat_kw("fn"):
             return self.fail_here("expected 'fn', found " + self.describe())
         let name = self.ident()
@@ -790,9 +815,14 @@ impl Parser:
         else:
             if not self.expect_newline():
                 return -1
+        // Canonical modifier text (source order may differ).
         let mut text = ""
-        if is_unsafe:
+        if is_unsafe and is_async:
+            text = "unsafe async"
+        elif is_unsafe:
             text = "unsafe"
+        elif is_async:
+            text = "async"
         let node = self.mk("fn", name, text, line, col)
         self.set_kids(node, [gens, params, ret, body])
         self.set_pub(node, is_pub)
@@ -1615,6 +1645,14 @@ impl Parser:
     fn unary_inner(mut self) -> Int:
         let line = self.cur_line()
         let col = self.cur_col()
+        if self.at_kw("await"):
+            self.bump()
+            let inner = self.unary()
+            if inner < 0:
+                return -1
+            let node = self.mk("await", "", "", line, col)
+            self.set_kids(node, [inner])
+            return node
         if self.at_kw("not"):
             self.bump()
             let inner = self.unary()

@@ -5,16 +5,18 @@ in the spirit of Rust, built to compile **directly to native machine
 code** — no bytecode, no VM, no interpreter, no transpiling to another
 language.
 
-> **Status: Bone v0.2.1-alpha, early alpha.** New in v0.2.1-alpha: an
-> optimization pass (optimized builds by default — `--debug` for
-> unoptimized — plus faster overflow/bounds/depth checks, inline Vec
-> access, small-function inlining, and runtime sort/string/map speedups;
-> safety checks unchanged) and published, reproducible benchmarks in
-> [`benchmarks/`](benchmarks/RESULTS.md). v0.2.0-alpha added a package
+> **Status: Bone v0.3.0-alpha, early alpha.** New in v0.3.0-alpha:
+> TLS/https in `std.net` `http_get`/`http_post` (Linux, via the system
+> `openssl` command — see [Networking](#networking-threads-and-async)
+> for the exact limits; Windows https is an honest `Err` for now),
+> async/await (`async fn` -> `Future<T>`, `std.async`, thread-per-task),
+> and a language server (`bone lsp`, stdio) with a VS Code extension in
+> `editors/vscode/` (not on the Marketplace yet). Earlier: v0.2.1-alpha
+> added an optimization pass (optimized builds by default — `--debug`
+> for unoptimized) and published benchmarks in
+> [`benchmarks/`](benchmarks/RESULTS.md); v0.2.0-alpha added a package
 > manager (`bone.toml` + `bone.lock`, path and git dependencies — no
-> central registry yet), `std.net` (TCP/UDP/DNS/plain HTTP — no TLS/https
-> yet), and `std.thread` (OS threads, channels, mutexes, atomics — no
-> async). Bone is a young,
+> central registry yet), `std.net`, and `std.thread`. Bone is a young,
 > experimental compiler project — not production-ready. Syntax, stdlib,
 > and behavior may still change, and some headline features are
 > documented subsets (see [Known limitations](#known-limitations) and
@@ -95,7 +97,7 @@ From the repository root:
 ```sh
 cargo build --release      # produces target/release/bone
 cp target/release/bone ./bone
-./bone --version           # bone 0.2.1-alpha
+./bone --version           # bone 0.3.0-alpha
 ```
 
 Invoke it as `./bone` from the repo root, or use the full path
@@ -144,6 +146,7 @@ bone check --json main.bone
 bone fmt main.bone         # official formatting
 bone test main.bone        # run #[test] functions
 bone audit main.bone       # list unsafe / asm / extern sites
+bone lsp                   # language server (stdio, for editors)
 ```
 
 ## Packages
@@ -174,12 +177,12 @@ other = { git = "https://example.com/other.git", tag = "v0.1.0" }
   version-only dependency (`mylib = "1.0"`) is an honest error, not a
   silent no-op. Details: `docs/package-manager.md`.
 
-## Networking and threads
+## Networking, threads, and async
 
-`std.net` — TCP, UDP, DNS (IPv4), and plain HTTP. All fallible calls
+`std.net` — TCP, UDP, DNS (IPv4), and HTTP/HTTPS. All fallible calls
 return `Result<_, String>`; `tcp_read` returning an empty string means
-EOF; `http_get`/`http_post` treat a non-2xx status as `Err`. **Plain
-HTTP only — no TLS/https yet.**
+EOF; `http_get`/`http_post` treat a non-2xx status as `Err` and accept
+both `http://` and `https://` URLs. `https://` works on Linux via the system `openssl` command (OpenSSL >= 1.1.1, e.g. `/usr/bin/openssl` — the command, not libssl alone); certificate + hostname verification is always on (system CA store, or `BONE_CA_BUNDLE` / `SSL_CERT_FILE` override; no way to disable it), TLS >= 1.2, and each https request spawns an `openssl` process. On Windows https returns an honest `Err` (no TLS backend yet). No proxy, client certificates, or revocation checking.
 
 ```bone
 import std.net
@@ -195,7 +198,12 @@ fn main():
 `std.thread` — OS threads with channels, mutexes, and atomics. The
 safe paths are channel/mutex/atomic; mutating a shared
 `Vec`/`Map`/`String` from two threads is a data race (no borrow
-checker yet). No async.
+checker yet).
+
+Async/await: `async fn` returns `Future<T>` and starts immediately; `await` inside an `async fn`, plus `std.async` spawn/sleep_ms/block_on/try_await/timeout/join_all/select. Thread-per-task (max 511 live tasks, no cancellation, a task panic exits the process, blocking IO blocks only that task's thread).
+See `examples/async.bone` and `examples/async_server.bone`.
+
+Editor support: `bone lsp` (stdio) provides diagnostics, hover, completion, go-to-definition, and document symbols; the VS Code extension in `editors/vscode/` is not on the Marketplace (`npm install` needed), package dependencies are not resolved in the editor, and diagnostics show one error at a time.
 
 ```bone
 import std.thread
@@ -210,7 +218,8 @@ fn main():
 
 Full API tables: `LANGUAGE.md` §9. Runnable demos:
 `examples/http_server.bone`, `examples/http_client.bone`,
-`examples/threads.bone`.
+`examples/https_client.bone`, `examples/threads.bone`,
+`examples/async.bone`, `examples/async_server.bone`.
 
 ## Benchmarks
 
@@ -287,8 +296,9 @@ Precisely:
 In `examples/`: `hello`, `player` (struct/enum/match), `calculator`
 (args), `sorting` (closures), `json_demo`, `file_tool`, `text_game`
 (interactive), `madaya` (unsafe/pointers/repr), `modules_main` +
-`greeter` (modules), `http_server` + `http_client` (`std.net`, plain
-HTTP on localhost), `threads` (`std.thread` channels/atomics). Run one
+`greeter` (modules), `http_server` + `http_client` (`std.net` on
+localhost), `https_client` (TLS/https), `threads` (`std.thread`
+channels/atomics), `async` + `async_server` (async/await). Run one
 with `bone run examples/player.bone`.
 
 ## Documentation
@@ -314,11 +324,12 @@ with `bone run examples/player.bone`.
 - [`docs/package-manager.md`](docs/package-manager.md) — `bone.toml`,
   `bone.lock`, path/git dependencies (no central registry yet).
 - [`docs/production-roadmap.md`](docs/production-roadmap.md) — what
-  production still needs (TLS, registry, async, LSP, Stage 2, CI).
+  production still needs (registry, Stage 2, CI, hardware verification,
+  and the remaining TLS/async/LSP limits).
 - [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) — published
   benchmarks vs Rust/C/Go/Python with methodology and caveats
   (sources + `run.py` in `benchmarks/`).
-- [`CHANGELOG.md`](CHANGELOG.md) — release notes (v0.2.1-alpha current;
+- [`CHANGELOG.md`](CHANGELOG.md) — release notes (v0.3.0-alpha current;
   v0.1.0 alpha relabel kept as history).
 - [`REVIEW-FIXES.md`](REVIEW-FIXES.md) — audit/review fix trail.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — how to build, test, and
@@ -332,8 +343,11 @@ Honest alpha limits (full list in `FEATURES.md` / `LANGUAGE.md` §11):
 
 - `asm!` is `asm!("nop")`-only; `comptime` and macros are documented
   subsets; trait dispatch is static only.
-- No borrow checker/lifetimes, async, or language server yet.
-- Networking is plain HTTP only — **no TLS/https yet**; DNS resolution
+- No borrow checker/lifetimes yet. Async is thread-per-task (max 511
+  live tasks, no cancellation); the LSP shows one diagnostic at a time
+  and does not resolve package dependencies in the editor.
+- Networking: https is Linux-only for now (system `openssl` command,
+  verification always on; Windows https returns `Err`); DNS resolution
   is IPv4. The package manager has **no central registry yet** (path
   and git dependencies only; a version-only dependency is an error).
 - Threads are real OS threads, but there is no borrow checker:
@@ -355,7 +369,7 @@ Honest alpha limits (full list in `FEATURES.md` / `LANGUAGE.md` §11):
 Stage 0 (this release): compiler written in Rust. Stage 1 (done,
 frontend): lexer, parser, AST, diagnostics, module loader, and a core
 type checker written in Bone under `selfhost/`. The Stage 1 frontend
-passes **150/150 comparisons against Stage 0 across the documented test
+passes **168/168 comparisons against Stage 0 across the documented test
 corpus (47 files)** — a finite corpus, so this does not establish
 complete compiler equivalence; the checker remains a documented subset
 and is **not yet a replacement for the complete Stage 0 compiler**

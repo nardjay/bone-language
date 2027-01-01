@@ -1,7 +1,7 @@
 use crate::ast::*;
 use crate::checker::{
-    flatten_path, subst_generics, Checker, ConstVal, FnLookup, QualifierLookup, Resolved,
-    TypeLookup,
+    flatten_path, future_type, subst_generics, Checker, ConstVal, FnLookup, QualifierLookup,
+    Resolved, TypeLookup,
 };
 use crate::diag::{BResult, Diagnostic};
 use std::collections::HashSet;
@@ -145,6 +145,30 @@ impl Checker {
                         .hint("as casts are for numeric sizes and pointers; use to_string/to_float/to_int otherwise"));
                 }
                 Ok(target)
+            }
+            ExprKind::Await(inner) => {
+                if !self.current_async {
+                    return Err(Diagnostic::new(e.span.clone(), "E3123",
+                        "await is only allowed inside an async fn")
+                        .hint("mark the enclosing function async fn, or wait synchronously with async.block_on(future)"));
+                }
+                let inner_expected = expected.map(|t| future_type(t.clone()));
+                let t = self.expr(inner, inner_expected.as_ref())?;
+                match self.resolve(&t) {
+                    Type::Named(name, args) if name == "Future" && args.len() == 1 => {
+                        Ok(args.into_iter().next().unwrap())
+                    }
+                    Type::Var(_) => {
+                        // Unconstrained variable (e.g. from an empty
+                        // collection): pin it to Future<fresh>.
+                        let out = self.fresh();
+                        self.unify(&t, &future_type(out.clone()), &e.span, "in await")?;
+                        Ok(out)
+                    }
+                    other => Err(Diagnostic::new(e.span.clone(), "E3124",
+                        format!("await needs a Future, found {}", other.display()))
+                        .hint("await works on the Future<T> an async fn call, async.spawn, or async.sleep_ms returns")),
+                }
             }
             ExprKind::Try(inner) => {
                 let t = self.expr(inner, None)?;
@@ -428,7 +452,14 @@ impl Checker {
                     .collect();
                 captures.sort();
                 self.ann.closures.insert(e.id, captures);
-                let bt = self.expr(body, exp_ret.as_ref())?;
+                // A closure is not an async fn: await inside it is an
+                // error even when the closure sits in an async fn.
+                // (async.spawn(|| ...) runs the closure as a task, but
+                // the closure body itself still cannot await.)
+                let saved_async = std::mem::replace(&mut self.current_async, false);
+                let bt = self.expr(body, exp_ret.as_ref());
+                self.current_async = saved_async;
+                let bt = bt?;
                 self.pop_scope();
                 Ok(Type::FnT(param_types, Box::new(bt)))
             }
@@ -531,7 +562,11 @@ impl Checker {
     fn fn_value_type(&mut self, e: &Expr, f: &FnDecl) -> Type {
         let ps: Vec<Type> = f.params.iter().filter_map(|p| p.ty.clone()).collect();
         self.ann.calls.insert(e.id, Resolved::Function(f.mangled()));
-        Type::FnT(ps, Box::new(f.ret.clone().unwrap_or(Type::Unit)))
+        let ret = f.ret.clone().unwrap_or(Type::Unit);
+        // An async fn value, when called, starts a task: its type
+        // returns Future<T>, exactly like a direct call.
+        let ret = if f.is_async { future_type(ret) } else { ret };
+        Type::FnT(ps, Box::new(ret))
     }
 
     /// Check a call to a resolved user function (qualified or unqualified).
@@ -573,7 +608,10 @@ impl Checker {
             &generic_map.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(),
         );
         self.ann.calls.insert(e.id, Resolved::Function(f.mangled()));
-        Ok(self.resolve(&ret))
+        let ret = self.resolve(&ret);
+        // Calling an async fn starts the task now and hands back a
+        // Future<T>; the T itself only arrives via await/block_on.
+        Ok(if f.is_async { future_type(ret) } else { ret })
     }
 
     fn check_args(
@@ -627,8 +665,10 @@ impl Checker {
                             &mut self.current_module,
                             callee_module.to_string(),
                         );
+                        let saved_async = std::mem::replace(&mut self.current_async, false);
                         let dt = self.expr(d, Some(&pty));
                         self.current_module = saved;
+                        self.current_async = saved_async;
                         let dt = dt?;
                         self.unify(&pty, &dt, &d.span, "in default argument")?;
                     } else if i < args.len() {
@@ -1066,7 +1106,8 @@ impl Checker {
                     &generic_map.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
                     &generic_map.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(),
                 );
-                return Ok(self.resolve(&ret));
+                let ret = self.resolve(&ret);
+                return Ok(if m.is_async { future_type(ret) } else { ret });
             }
         }
         // builtin method by receiver type
@@ -1107,7 +1148,9 @@ pub fn collect_idents(e: &Expr, out: &mut HashSet<String>) {
             collect_idents(b, out);
         }
         ExprKind::Unary(_, a) | ExprKind::Field(a, _) | ExprKind::Try(a) | ExprKind::Ref(a, _)
-        | ExprKind::Deref(a) | ExprKind::Cast(a, _) => collect_idents(a, out),
+        | ExprKind::Deref(a) | ExprKind::Cast(a, _) | ExprKind::Await(a) => {
+            collect_idents(a, out)
+        }
         ExprKind::Call { callee, args } => {
             collect_idents(callee, out);
             for a in args {
@@ -1164,6 +1207,7 @@ pub fn substitute_ident(e: Expr, name: &str, replacement: &Expr) -> Expr {
             Box::new(substitute_ident(*b, name, replacement)),
         ),
         ExprKind::Unary(op, a) => ExprKind::Unary(op, Box::new(substitute_ident(*a, name, replacement))),
+        ExprKind::Await(a) => ExprKind::Await(Box::new(substitute_ident(*a, name, replacement))),
         ExprKind::Call { callee, args } => ExprKind::Call {
             callee: Box::new(substitute_ident(*callee, name, replacement)),
             args: args
@@ -1197,7 +1241,7 @@ pub fn reid(e: &mut Expr) {
             reid(b);
         }
         ExprKind::Unary(_, a) | ExprKind::Field(a, _) | ExprKind::Try(a) | ExprKind::Ref(a, _)
-        | ExprKind::Deref(a) | ExprKind::Cast(a, _) => reid(a),
+        | ExprKind::Deref(a) | ExprKind::Cast(a, _) | ExprKind::Await(a) => reid(a),
         ExprKind::Call { callee, args } => {
             reid(callee);
             for a in args {

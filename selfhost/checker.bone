@@ -51,7 +51,9 @@
 // numeric/pointer casts; `?` on Result/Option; range Int bounds;
 // vec/map literal homogeneity; break/continue label sanity;
 // generic substitution at call sites by structural matching of
-// argument types against parameter patterns (identity<T> style).
+// argument types against parameter patterns (identity<T> style);
+// async fn / await / Future<T> / std.async signatures (await only
+// inside async fn, async call returns Future<T>).
 //
 // NOT COVERED (documented gaps, all permissive): full inference /
 // unification (no type variables; uninferred generics become
@@ -123,6 +125,7 @@ struct Chk:
     pub cur_module: String
     pub cur_ret: String
     pub cur_fn: String
+    pub cur_async: Bool
     pub generics: Vec<String>
     pub loop_labels: Vec<String>
     pub unsafe_depth: Int
@@ -255,7 +258,7 @@ fn chk_is_numeric(t: String) -> Bool:
     return chk_is_intlike(t) or chk_is_float_ty(t)
 
 fn chk_is_builtin_ty(t: String) -> Bool:
-    return ["Int", "Float", "Bool", "String", "Char", "Byte", "Json", "Unit", "Never", "Unknown", "Range", "TcpStream", "TcpListener", "UdpSocket", "Thread", "Mutex", "Atomic", "Channel"].contains(t) or chk_is_exact(t)
+    return ["Int", "Float", "Bool", "String", "Char", "Byte", "Json", "Unit", "Never", "Unknown", "Range", "TcpStream", "TcpListener", "UdpSocket", "Thread", "Mutex", "Atomic", "Channel", "Future"].contains(t) or chk_is_exact(t)
 
 fn chk_bare_generic(t: String) -> Bool:
     // A bare identifier that is not a builtin type: a generic param.
@@ -553,6 +556,8 @@ impl Chk:
             return self.unify(self.elem_of(a), self.elem_of(b))
         if ha == "Channel" and hb == "Channel":
             return self.unify(self.elem_of(a), self.elem_of(b))
+        if ha == "Future" and hb == "Future":
+            return self.unify(self.elem_of(a), self.elem_of(b))
         if ha == "Result" and hb == "Result":
             let aa = chk_type_args(a)
             let bb = chk_type_args(b)
@@ -597,9 +602,10 @@ impl Chk:
         return false
 
     pub fn elem_of(mut self, t: String) -> String:
-        // Element type of Vec<T> / [T] / [T; N] / Option<T> / Channel<T>.
+        // Element type of Vec<T> / [T] / [T; N] / Option<T> /
+        // Channel<T> / Future<T>.
         let h = chk_head(t)
-        if h == "Vec" or h == "Option" or h == "Channel":
+        if h == "Vec" or h == "Option" or h == "Channel" or h == "Future":
             let args = chk_type_args(t)
             if args.len() >= 1:
                 return args[0]
@@ -656,6 +662,9 @@ impl Chk:
             self.infer_match(self.elem_of(pattern), self.elem_of(actual))
             return
         if hp == "Option" and ha == "Option":
+            self.infer_match(self.elem_of(pattern), self.elem_of(actual))
+            return
+        if (hp == "Future" and ha == "Future") or (hp == "Channel" and ha == "Channel"):
             self.infer_match(self.elem_of(pattern), self.elem_of(actual))
             return
         if (hp == "Map" and ha == "Map") or (hp == "Result" and ha == "Result") or (hp == ha and hp.contains("::")):
@@ -953,9 +962,9 @@ impl Chk:
             return "Unknown"
         let name = self.name_of(idx)
         let ks = self.kids(idx)
-        if chk_is_builtin_ty(name) and name != "Unknown" and name != "Range" and name != "Channel":
+        if chk_is_builtin_ty(name) and name != "Unknown" and name != "Range" and name != "Channel" and name != "Future":
             return name
-        if name == "Vec" or name == "Option" or name == "Channel":
+        if name == "Vec" or name == "Option" or name == "Channel" or name == "Future":
             let inner = "Unknown" if ks.len() < 1 else self.type_of_node(ks[0], from_module, generics)
             return name + "<" + inner + ">"
         if name == "Map" or name == "Result":
@@ -1089,6 +1098,10 @@ impl Chk:
         if ret >= 0 and self.kind(ret) != "none":
             self.type_of_node(ret, from_module, generics)
 
+    pub fn fn_is_async(mut self, idx: Int) -> Bool:
+        // fn node text is the canonical modifier string.
+        return self.text_of(idx).contains("async")
+
     pub fn fn_type_string(mut self, idx: Int) -> String:
         // Function-as-value type; generics become Unknown.
         let from_module = self.fn_module(idx)
@@ -1099,7 +1112,9 @@ impl Chk:
                 continue
             let ty = self.param_type(p, from_module, generics)
             parts.push(self.subst_generics(ty, generics, []))
-        let ret = self.subst_generics(self.fn_ret(idx, from_module, generics), generics, [])
+        let mut ret = self.subst_generics(self.fn_ret(idx, from_module, generics), generics, [])
+        if self.fn_is_async(idx):
+            ret = "Future<" + ret + ">"
         return "fn(" + chk_join(parts, ", ") + ") -> " + ret
 
     pub fn self_type_string(mut self, type_key: String) -> String:
@@ -1140,8 +1155,8 @@ impl Chk:
             let segments = chk_split_dots(path)
             if segments.len() >= 2 and segments[0] == "std":
                 let std_name = segments[1]
-                if not ["math", "string", "list", "map", "file", "json", "time", "random", "test", "sys", "net", "thread"].contains(std_name):
-                    self.fail(d, "E3002", "unknown standard library module std." + std_name, "available: std.math, std.string, std.list, std.map, std.file, std.json, std.time, std.random, std.test, std.sys, std.net, std.thread")
+                if not ["math", "string", "list", "map", "file", "json", "time", "random", "test", "sys", "net", "thread", "async"].contains(std_name):
+                    self.fail(d, "E3002", "unknown standard library module std." + std_name, "available: std.math, std.string, std.list, std.map, std.file, std.json, std.time, std.random, std.test, std.sys, std.net, std.thread, std.async")
                 let qual = alias if alias != "" else std_name
                 self.std_from.push(importer)
                 self.std_alias.push(qual)
@@ -1197,6 +1212,10 @@ impl Chk:
                     self.traits.set(canon, d)
                     self.trait_list.push(d)
             elif k == "fn":
+                if self.fn_is_async(d) and m == "" and name == "main":
+                    self.fail(d, "E3125", "fn main cannot be async", "keep fn main synchronous and wait for tasks with async.block_on(future)")
+                if self.fn_is_async(d) and self.names_of(d).contains("attr:test"):
+                    self.fail(d, "E3125", "#[test] fn " + name + " cannot be async", "keep the test synchronous and wait with async.block_on(future)")
                 let key = m + "\n" + name
                 if self.fns.has(key):
                     let where_ = "in the main module" if m == "" else "in module " + m
@@ -1250,11 +1269,15 @@ impl Chk:
             while i < ks.len():
                 if self.kind(ks[i]) == "fn":
                     self.fn_module_override.set(ks[i].to_string(), self.module_of(d))
+                    if self.fn_is_async(ks[i]):
+                        self.fail(ks[i], "E3125", "trait method '" + self.name_of(ks[i]) + "' cannot be async yet", "declare it returning Future<T> and implement it with a plain fn that starts a task, or make it a free async fn")
                     self.validate_fn_sig(ks[i], extra)
                 i += 1
         for d in self.fn_list:
             self.validate_fn_sig(d, [])
         for f in self.extern_list:
+            if self.fn_is_async(f):
+                self.fail(f, "E3125", "extern fn " + self.name_of(f) + " cannot be async", "extern fns are plain C calls; wrap one in an async fn if it should run as a task")
             self.validate_fn_sig(f, [])
             let name = self.name_of(f)
             let prev = self.externs.get(name).unwrap_or(-1)
@@ -1291,7 +1314,7 @@ impl Chk:
         elif encoded.starts_with("P|") or encoded.starts_with("A|"):
             self.type_path_error(d, encoded, chk_last_seg(type_name), "struct")
             return
-        elif segments.len() == 1 and ["String", "Int", "Float", "Bool", "Char", "Vec", "Map", "Option", "Result", "Json"].contains(type_name):
+        elif segments.len() == 1 and ["String", "Int", "Float", "Bool", "Char", "Vec", "Map", "Option", "Result", "Json", "TcpStream", "TcpListener", "UdpSocket", "Thread", "Mutex", "Atomic", "Channel", "Future"].contains(type_name):
             type_key = type_name
         else:
             self.fail(d, "E3008", "impl for unknown type '" + type_name + "'", "check the spelling, or define the struct/enum first")
@@ -1369,8 +1392,10 @@ impl Chk:
         let saved_module = self.cur_module
         let saved_ret = self.cur_ret
         let saved_generics = self.generics
+        let saved_async = self.cur_async
         self.cur_module = self.module_of(decl)
         self.cur_ret = "Unit"
+        self.cur_async = false
         self.generics = []
         let ann = self.kid(decl, 0)
         let mut ann_ty = ""
@@ -1385,6 +1410,7 @@ impl Chk:
         self.cur_module = saved_module
         self.cur_ret = saved_ret
         self.generics = saved_generics
+        self.cur_async = saved_async
         let mut busy: Vec<String> = []
         for b in self.const_busy:
             if b != name:
@@ -1860,6 +1886,17 @@ impl Chk:
             if not ok:
                 return self.fail(idx, "E3104", "cannot cast " + chk_display(t) + " as " + chk_display(target), "as casts are for numeric sizes and pointers; use to_string/to_float/to_int otherwise")
             return target
+        if k == "await":
+            if not self.cur_async:
+                self.expr(self.kid(idx, 0), "")
+                return self.fail(idx, "E3123", "await is only allowed inside an async fn", "mark the enclosing function async fn, or wait synchronously with async.block_on(future)")
+            let inner_expected = "Future<" + expected + ">" if expected != "" else ""
+            let t = self.expr(self.kid(idx, 0), inner_expected)
+            if chk_head(t) == "Future":
+                return self.elem_of(t)
+            if t == "Unknown" or chk_bare_generic(t) or chk_has_unknown(t):
+                return "Unknown"
+            return self.fail(idx, "E3124", "await needs a Future, found " + chk_display(t), "await works on the Future<T> an async fn call, async.spawn, or async.sleep_ms returns")
         if k == "try":
             let t = self.expr(self.kid(idx, 0), "")
             let head = chk_head(t)
@@ -2149,11 +2186,14 @@ impl Chk:
             param_types.push(ty)
             i += 1
         let mut bt = "Unknown"
+        let saved_async = self.cur_async
+        self.cur_async = false
         if self.kind(body) == "block":
             self.check_block(body)
             bt = "Unit"
         else:
             bt = self.expr(body, exp_ret)
+        self.cur_async = saved_async
         self.pop_scope()
         return "fn(" + chk_join(param_types, ", ") + ") -> " + bt
 
@@ -2274,8 +2314,10 @@ impl Chk:
             if not used[j]:
                 self.expr(self.kid(args[j], 0), "")
             j += 1
-        let result = self.infer_subst(self.fn_ret(fn_idx, from_module, generics))
+        let mut result = self.infer_subst(self.fn_ret(fn_idx, from_module, generics))
         self.infer_done()
+        if self.fn_is_async(fn_idx):
+            result = "Future<" + result + ">"
         return result
 
     pub fn closure_call(mut self, idx: Int, ft: String, args: Vec<Int>) -> String:
@@ -2971,6 +3013,49 @@ impl Chk:
         if canon == "thread.atomic_cas":
             self.builtin_args(idx, canon, args, ["Atomic", "Int", "Int"])
             return "Bool"
+        if canon == "async.spawn":
+            let tys = self.any_args(idx, canon, args, 1)
+            if tys.len() < 1:
+                return "Unknown"
+            if chk_head(tys[0]) != "fn" and tys[0] != "Unknown" and not chk_bare_generic(tys[0]):
+                return self.fail(idx, "E3001", canon + " needs a closure with no arguments, found " + chk_display(tys[0]), "")
+            let parts = chk_fn_parts(tys[0])
+            if parts.len() >= 1 and parts.len() != 1:
+                return self.fail(idx, "E3001", canon + " closure takes no arguments, found " + chk_display(tys[0]), "capture what the task needs instead of passing arguments")
+            let out = "Unknown" if parts.len() < 1 else parts[parts.len() - 1]
+            return "Future<" + out + ">"
+        if canon == "async.sleep_ms":
+            self.builtin_args(idx, canon, args, ["Int"])
+            return "Future<Unit>"
+        if canon == "async.block_on" or canon == "async.try_await":
+            let tys = self.any_args(idx, canon, args, 1)
+            if tys.len() < 1:
+                return "Unknown"
+            if chk_head(tys[0]) != "Future" and tys[0] != "Unknown" and not chk_bare_generic(tys[0]):
+                return self.fail(idx, "E3001", canon + " needs a Future, found " + chk_display(tys[0]), "")
+            if canon == "async.block_on":
+                return self.elem_of(tys[0])
+            return "Option<" + self.elem_of(tys[0]) + ">"
+        if canon == "async.timeout":
+            let tys = self.any_args(idx, canon, args, 2)
+            if tys.len() < 2:
+                return "Unknown"
+            if chk_head(tys[0]) != "Future" and tys[0] != "Unknown" and not chk_bare_generic(tys[0]):
+                return self.fail(idx, "E3001", canon + " needs a Future first, found " + chk_display(tys[0]), "")
+            self.expect(self.kid(args[1], 0), "Int", tys[1], "in argument of " + canon)
+            return "Option<" + self.elem_of(tys[0]) + ">"
+        if canon == "async.join_all" or canon == "async.select":
+            let tys = self.any_args(idx, canon, args, 1)
+            if tys.len() < 1:
+                return "Unknown"
+            if chk_head(tys[0]) != "Vec" and tys[0] != "Unknown" and not chk_bare_generic(tys[0]):
+                return self.fail(idx, "E3001", canon + " needs a Vec<Future<T>>, found " + chk_display(tys[0]), "")
+            let elem = self.elem_of(tys[0])
+            if chk_head(elem) != "Future" and elem != "Unknown" and not chk_bare_generic(elem):
+                return self.fail(idx, "E3001", canon + " needs a Vec<Future<T>>, found " + chk_display(tys[0]), "")
+            if canon == "async.join_all":
+                return "Vec<" + self.elem_of(elem) + ">"
+            return self.elem_of(elem)
         if canon == "sys.exit":
             self.builtin_args(idx, canon, args, ["Int"])
             return "Never"
@@ -3114,7 +3199,7 @@ impl Chk:
         let mut type_key = ""
         if head.contains("::"):
             type_key = head
-        elif ["String", "Int", "Float", "Bool", "Char", "Vec", "Map", "Option", "Result", "Json"].contains(head):
+        elif ["String", "Int", "Float", "Bool", "Char", "Vec", "Map", "Option", "Result", "Json", "TcpStream", "TcpListener", "UdpSocket", "Thread", "Mutex", "Atomic", "Channel", "Future"].contains(head):
             type_key = head
         if type_key != "":
             let key = type_key + "\n" + name
@@ -3671,7 +3756,8 @@ impl Chk:
         self.sc_mut = []
         self.sc_marks = []
         self.loop_labels = []
-        self.unsafe_depth = 1 if self.text_of(idx) == "unsafe" else 0
+        self.cur_async = self.fn_is_async(idx)
+        self.unsafe_depth = 1 if self.text_of(idx).contains("unsafe") else 0
         self.push_scope()
         for p in self.fn_params(idx):
             let pname = self.name_of(p)
@@ -3685,7 +3771,10 @@ impl Chk:
                 let ty = self.param_type(p, from_module, generics)
                 let d = self.kid(p, 1)
                 if d >= 0 and self.kind(d) != "none":
+                    let saved_async = self.cur_async
+                    self.cur_async = false
                     let dt = self.expr(d, ty)
+                    self.cur_async = saved_async
                     self.expect(d, ty, dt, "in default argument")
                 self.declare(p, self.param_base_name(p), ty, pname.starts_with("mut "))
         let body = self.kid(idx, 3)
@@ -3709,7 +3798,7 @@ impl Chk:
             i += 1
 
 pub fn check(arena: ast.Arena, root: Int) -> diag.Diag:
-    let mut c = Chk(arena=arena, err=diag.ok_diag(), fns={}, fn_list=[], types={}, type_list=[], traits={}, trait_list=[], methods={}, method_extra={}, method_impl_generics={}, consts={}, const_list=[], const_types={}, const_busy=[], macros={}, externs={}, extern_list=[], impl_list=[], fn_module_override={}, known_modules=[], imp_from=[], imp_qual=[], imp_target=[], std_from=[], std_alias=[], std_mod=[], trait_impls=[], bodies=[], body_self=[], body_extra=[], sc_names=[], sc_types=[], sc_mut=[], sc_marks=[], cur_module="", cur_ret="Unit", cur_fn="", generics=[], loop_labels=[], unsafe_depth=0, res_status="", res_mods="", res_canon="", infer_names=[], infer_vals=[], infer_stack_names=[], infer_stack_vals=[], covered_list=[])
+    let mut c = Chk(arena=arena, err=diag.ok_diag(), fns={}, fn_list=[], types={}, type_list=[], traits={}, trait_list=[], methods={}, method_extra={}, method_impl_generics={}, consts={}, const_list=[], const_types={}, const_busy=[], macros={}, externs={}, extern_list=[], impl_list=[], fn_module_override={}, known_modules=[], imp_from=[], imp_qual=[], imp_target=[], std_from=[], std_alias=[], std_mod=[], trait_impls=[], bodies=[], body_self=[], body_extra=[], sc_names=[], sc_types=[], sc_mut=[], sc_marks=[], cur_module="", cur_ret="Unit", cur_fn="", cur_async=false, generics=[], loop_labels=[], unsafe_depth=0, res_status="", res_mods="", res_canon="", infer_names=[], infer_vals=[], infer_stack_names=[], infer_stack_vals=[], covered_list=[])
     c.collect(root)
     if diag.is_ok(c.err):
         c.check_bodies()

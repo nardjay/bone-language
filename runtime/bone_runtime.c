@@ -38,10 +38,14 @@
  * are internally locked; channels/mutexes/atomics are the safe
  * sharing paths. Mutating a shared Vec/Map/String from two threads
  * is a data race (no borrow checker yet) and is undefined.
- * Networking (std.net): IPv4 TCP/UDP + plain HTTP (no TLS). Linux
- * uses socket syscalls and a minimal built-in DNS resolver; Windows
+ * Networking (std.net): IPv4 TCP/UDP + HTTP/HTTPS. Linux uses
+ * socket syscalls and a minimal built-in DNS resolver; Windows
  * loads ws2_32 dynamically at first use (see the dynamic-resolution
  * section: the import library only contains kernel32 basics).
+ * HTTPS on Linux is provided by the system OpenSSL command
+ * (`openssl s_client`, see the TLS transport below for why a
+ * subprocess is used instead of dlopen); on Windows https is an
+ * honest Err until a verified SChannel/WinHTTP backend exists.
  */
 
 #include <stdint.h>
@@ -435,6 +439,15 @@ static rt_handle rt_handle_for(int which) { /* 0 in, 1 out, 2 err */
 #  define SYS_getsockname   51
 #  define SYS_setsockopt    54
 #  define SYS_getsockopt    55
+#  define SYS_rt_sigaction  13
+#  define SYS_access        21
+#  define SYS_dup2          33
+#  define SYS_fork          57
+#  define SYS_execve        59
+#  define SYS_wait4         61
+#  define SYS_kill          62
+#  define SYS_pipe2         293
+#  define SYS_close_range   436
 #elif defined(__aarch64__)
 #  define SYS_read          63
 #  define SYS_write         64
@@ -466,6 +479,14 @@ static rt_handle rt_handle_for(int which) { /* 0 in, 1 out, 2 err */
 #  define SYS_setsockopt    208
 #  define SYS_getsockopt    209
 #  define SYS_shutdown      210
+#  define SYS_dup3          24
+#  define SYS_faccessat     48
+#  define SYS_pipe2         59
+#  define SYS_rt_sigaction  134
+#  define SYS_kill          129
+#  define SYS_execve        221
+#  define SYS_wait4         260
+#  define SYS_close_range   436
 #endif
 
 #define RT_AT_FDCWD (-100)
@@ -4041,7 +4062,7 @@ int64_t bone_rt_atomic_cas(int64_t atomic, int64_t expected, int64_t value) {
 
 
 /* ------------------------------------------------------------------ */
-/* std.net: TCP, UDP, DNS, plain HTTP                                  */
+/* std.net: TCP, UDP, DNS, HTTP/HTTPS                                  */
 /* ------------------------------------------------------------------ */
 /*
  * Semantics (also in LANGUAGE.md):
@@ -4057,11 +4078,16 @@ int64_t bone_rt_atomic_cas(int64_t atomic, int64_t expected, int64_t value) {
  *   or returns Err. tcp_set_timeout(ms) bounds later reads/writes;
  *   ms <= 0 clears the timeout (block forever). Connect is bounded
  *   at 10s; accept blocks until a client arrives.
- * - http_get/http_post speak plain HTTP/1.1 only: https is an Err
- *   ("https not supported yet (no TLS)"). Redirects (301/302/303/
- *   307/308) are followed up to 5 times; Content-Length and chunked
- *   bodies are decoded; non-2xx is an Err containing the status.
- *   Responses are capped at 64 MiB.
+ * - http_get/http_post speak HTTP/1.1 over plain TCP (http://) or
+ *   TLS (https://, Linux only; Windows https is an Err, see the TLS
+ *   transport below). Certificate verification is always on: the
+ *   system CA store by default, or the PEM bundle named by the
+ *   BONE_CA_BUNDLE / SSL_CERT_FILE environment variables when set.
+ *   There is no API to disable verification. Redirects (301/302/
+ *   303/307/308, including http->https and https->https) are
+ *   followed up to 5 times; Content-Length and chunked bodies are
+ *   decoded; non-2xx is an Err containing the status. Responses
+ *   are capped at 64 MiB.
  * - Handles are never freed (close is idempotent); closing a handle
  *   another thread is actively reading/writing is a data race.
  */
@@ -5291,6 +5317,7 @@ typedef struct RtUrl {
     int64_t host_len;
     int64_t port;
     int port_explicit;
+    int tls;       /* 1 for https://, 0 for http:// */
     RtStrBuf path; /* path + optional ?query, always starts with / */
 } RtUrl;
 
@@ -5306,18 +5333,21 @@ static int rt_ci_starts_with(const char *s, int64_t len, const char *prefix) {
     return 1;
 }
 
-/* Parse an http:// URL. Returns 0 ok or an error String in *err.
- * https gets the exact documented message. */
+/* Parse an http:// or https:// URL. Returns 0 ok or an error
+ * String in *err. */
 static int rt_parse_url(const char *url, int64_t len, const char *ctx,
                         RtUrl *out, int64_t *err) {
     memset(out, 0, sizeof(*out));
-    out->port = 80;
+    int64_t scheme_len;
     if (rt_ci_starts_with(url, len, "https://")) {
-        *err = bone_rt_str_from_cstr("https not supported yet (no TLS)");
-        return -1;
-    }
-    if (!rt_ci_starts_with(url, len, "http://")) {
-        *err = rt_err_str(ctx, "URL must start with http://");
+        out->tls = 1;
+        out->port = 443;
+        scheme_len = 8;
+    } else if (rt_ci_starts_with(url, len, "http://")) {
+        out->port = 80;
+        scheme_len = 7;
+    } else {
+        *err = rt_err_str(ctx, "URL must start with http:// or https://");
         return -1;
     }
     for (int64_t i = 0; i < len; i++) {
@@ -5327,7 +5357,7 @@ static int rt_parse_url(const char *url, int64_t len, const char *ctx,
             return -1;
         }
     }
-    int64_t pos = 7;
+    int64_t pos = scheme_len;
     int64_t auth_start = pos;
     while (pos < len && url[pos] != '/' && url[pos] != '?' &&
            url[pos] != '#')
@@ -5527,6 +5557,750 @@ static int rt_http_decode_chunked(const char *data, int64_t len,
     }
 }
 
+/* ---- HTTP transport: plain TCP, or TLS via system OpenSSL ----
+ *
+ * Why a subprocess on Linux instead of dlopen("libssl.so.3")?
+ * A Bone executable is a static PIE with no libc and no dynamic
+ * linker (PT_INTERP): there is no dlopen to call. The system
+ * libssl/libcrypto are glibc shared libraries; loading them by
+ * hand would mean reimplementing the ELF dynamic loader plus
+ * glibc's TLS/errno/stack-guard initialisation inside a process
+ * that was never set up for it. That is exactly the kind of
+ * fragile, security-critical machinery a TLS client must not
+ * improvise. (Verified experimentally: running a Bone binary
+ * under ld-linux with --preload libssl.so.3 does not even load
+ * the library into the static PIE.)
+ *
+ * Instead, https:// spawns the system OpenSSL command as a TLS
+ * tunnel: `openssl s_client` with certificate verification and
+ * hostname/IP verification always on (-verify_return_error,
+ * -verify_hostname/-verify_ip, SNI for DNS names, TLS >= 1.2,
+ * ALPN http/1.1). The HTTP request is written to its stdin and
+ * the decrypted response read from its stdout, so all of the
+ * HTTP parsing above (redirects, chunked, caps, status errors)
+ * is shared between http and https. The endpoint is the IPv4
+ * address our own resolver returned, so DNS behaviour matches
+ * plain http; the original host name is what gets verified.
+ *
+ * Dependency story: https on Linux requires the `openssl`
+ * command (OpenSSL >= 1.1.1) at one of the absolute paths in
+ * rt_tls_find_openssl. libssl alone is not enough. When it is
+ * missing, https is a clear Err, never a silent downgrade to
+ * plain http and never unverified TLS. There is no API, flag,
+ * or environment variable that disables verification; the only
+ * knob is which CA bundle to verify against (BONE_CA_BUNDLE,
+ * else SSL_CERT_FILE, else the system CA store). The child
+ * environment is scrubbed of LD_, OPENSSL_ and SSL_ variables so
+ * inherited settings cannot weaken or redirect verification.
+ *
+ * Windows: https is an honest Err for now. A correct SChannel
+ * or WinHTTP backend (with custom-CA support and hostname
+ * verification) could not be verified in this environment, and
+ * shipping unverified TLS code blind would be worse than the
+ * Err. Plain http works on Windows as before.
+ */
+
+typedef struct RtTransport {
+    int tls;
+    int64_t handle; /* plain: socket handle */
+#if defined(BONE_LINUX)
+    int64_t pid;    /* TLS child process, -1 when none/reaped */
+    int64_t in_fd;  /* write end of child stdin pipe, -1 closed */
+    int64_t out_fd; /* read end of child stdout pipe, -1 closed */
+    int64_t err_fd; /* read end of child stderr pipe, -1 closed */
+    RtStrBuf pending;     /* response bytes drained while sending */
+    int64_t pending_pos;  /* consumed prefix of pending */
+    RtStrBuf errbuf;      /* child stderr, capped (for Err detail) */
+    int out_eof;
+    int err_eof;
+    int64_t total_read;   /* response bytes handed to the caller */
+    char host[256];       /* verified host name, for Err messages */
+#endif
+} RtTransport;
+
+static void rt_transport_init(RtTransport *t) {
+    memset(t, 0, sizeof(*t));
+    t->handle = -1;
+#if defined(BONE_LINUX)
+    t->pid = -1;
+    t->in_fd = t->out_fd = t->err_fd = -1;
+#endif
+}
+
+#if defined(BONE_LINUX)
+
+struct RtPollFd {
+    int32_t fd;
+    int16_t events;
+    int16_t revents;
+};
+#define RT_POLLIN  1
+#define RT_POLLOUT 4
+#define RT_POLLERR 8
+#define RT_POLLHUP 16
+
+static int64_t rt_linux_poll(struct RtPollFd *fds, int64_t n,
+                             int64_t timeout_ms) {
+#if defined(__x86_64__)
+    return rt_syscall3(SYS_poll, (int64_t)(intptr_t)fds, n, timeout_ms);
+#else
+    int64_t ts[2] = {timeout_ms / 1000, (timeout_ms % 1000) * 1000000};
+    return rt_syscall6(SYS_ppoll, (int64_t)(intptr_t)fds, n,
+                       (int64_t)(intptr_t)ts, 0, 0, 0);
+#endif
+}
+
+static void rt_set_nonblock(int64_t fd) {
+    int64_t flags = rt_syscall3(SYS_fcntl, fd, 3 /* F_GETFL */, 0);
+    if (flags < 0) flags = 0;
+    rt_syscall3(SYS_fcntl, fd, 4 /* F_SETFL */,
+                flags | 2048 /* O_NONBLOCK */);
+}
+
+/* Writing the request to the child's stdin pipe must not kill
+ * the whole Bone process with SIGPIPE when the child has already
+ * exited (e.g. certificate verification failed). Ignore SIGPIPE
+ * process-wide on first https use; Bone exposes no signal API,
+ * and plain-http sends already use MSG_NOSIGNAL for the same
+ * reason. */
+static volatile int32_t g_sigpipe_ignored;
+static void rt_ignore_sigpipe(void) {
+    int32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&g_sigpipe_ignored, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    /* struct kernel_sigaction: handler, flags, restorer, mask. */
+    int64_t act[8];
+    memset(act, 0, sizeof(act));
+    act[0] = 1; /* SIG_IGN */
+    rt_syscall6(SYS_rt_sigaction, 13 /* SIGPIPE */,
+                (int64_t)(intptr_t)act, 0, 8 /* sigsetsize */, 0, 0);
+}
+
+static const char *rt_env_lookup(const char *name) {
+    if (!g_envp) return 0;
+    int64_t nlen = (int64_t)strlen(name);
+    for (char **e = g_envp; *e; e++) {
+        int64_t i = 0;
+        while (i < nlen && (*e)[i] == name[i]) i++;
+        if (i == nlen && (*e)[i] == '=') return *e + i + 1;
+    }
+    return 0;
+}
+
+static int rt_env_filtered(const char *entry) {
+    static const char *prefixes[] = {"LD_", "OPENSSL_", "SSL_"};
+    for (int p = 0; p < 3; p++) {
+        const char *pre = prefixes[p];
+        int64_t i = 0;
+        while (pre[i] && entry[i] == pre[i]) i++;
+        if (!pre[i]) return 1;
+    }
+    return 0;
+}
+
+static const char *rt_tls_find_openssl(void) {
+    static const char *candidates[] = {
+        "/usr/bin/openssl",
+        "/usr/local/bin/openssl",
+        "/bin/openssl",
+        "/opt/openssl/bin/openssl",
+    };
+    for (int i = 0; i < 4; i++) {
+#if defined(__x86_64__)
+        int64_t r = rt_syscall3(SYS_access,
+                                (int64_t)(intptr_t)candidates[i],
+                                1 /* X_OK */, 0);
+#else
+        int64_t r = rt_syscall6(SYS_faccessat, RT_AT_FDCWD,
+                                (int64_t)(intptr_t)candidates[i],
+                                1 /* X_OK */, 0, 0, 0);
+#endif
+        if (r == 0) return candidates[i];
+    }
+    return 0;
+}
+
+/* Find `needle` in a byte buffer; returns its offset or -1. */
+static int64_t rt_buf_find(const char *buf, int64_t len,
+                           const char *needle) {
+    int64_t nlen = (int64_t)strlen(needle);
+    if (!buf || nlen == 0 || len < nlen) return -1;
+    for (int64_t i = 0; i + nlen <= len; i++) {
+        int same = 1;
+        for (int64_t k = 0; k < nlen; k++)
+            if (buf[i + k] != needle[k]) same = 0;
+        if (same) return i;
+    }
+    return -1;
+}
+
+/* Build the Err string for a TLS connection that produced no
+ * response bytes, from what the OpenSSL child reported on
+ * stderr. Certificate problems get a clear, stable message. */
+static int64_t rt_tls_error(RtTransport *t, const char *ctx) {
+    const char *err = t->errbuf.buf;
+    int64_t err_len = t->errbuf.len;
+    RtStrBuf sb = {0, 0, 0};
+    rt_sb_put_cstr(&sb, ctx);
+    rt_sb_put_cstr(&sb, ": ");
+    int64_t v = rt_buf_find(err, err_len, "verify error:");
+    if (v >= 0) {
+        /* "verify error:num=18:self-signed certificate" */
+        int64_t start = v + 13;
+        int64_t colon = -1;
+        for (int64_t i = start; i < err_len && err[i] != '\n'; i++)
+            if (err[i] == ':') colon = i;
+        rt_sb_put_cstr(&sb, "TLS certificate verification failed for '");
+        rt_sb_put_cstr(&sb, t->host);
+        rt_sb_put_cstr(&sb, "'");
+        if (colon >= 0) {
+            int64_t end = colon + 1;
+            while (end < err_len && err[end] != '\n' && err[end] != '\r')
+                end++;
+            if (end > colon + 1) {
+                rt_sb_put_cstr(&sb, ": ");
+                rt_sb_putn(&sb, err + colon + 1, end - colon - 1);
+            }
+        }
+        return rt_sb_finish(&sb);
+    }
+    if (rt_buf_find(err, err_len, "errno=111") >= 0 ||
+        rt_buf_find(err, err_len, "Connection refused") >= 0) {
+        rt_sb_put_cstr(&sb, "connection refused");
+        return rt_sb_finish(&sb);
+    }
+    if (rt_buf_find(err, err_len, "errno=110") >= 0) {
+        rt_sb_put_cstr(&sb, "connection timed out");
+        return rt_sb_finish(&sb);
+    }
+    if (rt_buf_find(err, err_len, "errno=101") >= 0) {
+        rt_sb_put_cstr(&sb, "network unreachable");
+        return rt_sb_finish(&sb);
+    }
+    if (rt_buf_find(err, err_len, "errno=113") >= 0) {
+        rt_sb_put_cstr(&sb, "host unreachable");
+        return rt_sb_finish(&sb);
+    }
+    /* Generic handshake/transport failure: include the child's
+     * last stderr line (sanitised, capped) as detail. */
+    rt_sb_put_cstr(&sb, "TLS connection to '");
+    rt_sb_put_cstr(&sb, t->host);
+    rt_sb_put_cstr(&sb, "' failed");
+    if (err && err_len > 0) {
+        int64_t end = err_len;
+        while (end > 0 && (err[end - 1] == '\n' || err[end - 1] == '\r' ||
+                           err[end - 1] == ' '))
+            end--;
+        int64_t start = end;
+        while (start > 0 && err[start - 1] != '\n') start--;
+        if (end > start) {
+            if (end - start > 200) start = end - 200;
+            rt_sb_put_cstr(&sb, ": ");
+            for (int64_t i = start; i < end; i++) {
+                unsigned char c = (unsigned char)err[i];
+                rt_sb_putc(&sb, c >= 32 && c < 127 ? (char)c : '?');
+            }
+        }
+    }
+    return rt_sb_finish(&sb);
+}
+
+/* Drain whatever stderr is available (non-blocking) into the
+ * capped error buffer. Extra output is discarded, never allowed
+ * to block the child on a full pipe. */
+static void rt_tls_drain_err(RtTransport *t) {
+    if (t->err_fd < 0 || t->err_eof) return;
+    for (;;) {
+        char buf[4096];
+        int64_t n = rt_os_read_fd(t->err_fd, buf, sizeof(buf));
+        if (n > 0) {
+            int64_t room = 8192 - t->errbuf.len;
+            if (room > 0)
+                rt_sb_putn(&t->errbuf, buf, n < room ? n : room);
+            if (n < (int64_t)sizeof(buf)) return;
+            continue;
+        }
+        if (n == 0) t->err_eof = 1;
+        return; /* EAGAIN/EINTR/other: try again next poll */
+    }
+}
+
+/* Drain available response bytes into `pending` while the
+ * request is still being written, so a server that answers (or
+ * rejects) early cannot deadlock against a large request body.
+ * Returns 0 ok, or an error String. */
+static int64_t rt_tls_drain_out(RtTransport *t, const char *ctx) {
+    if (t->out_fd < 0 || t->out_eof) return 0;
+    char buf[16384];
+    int64_t n = rt_os_read_fd(t->out_fd, buf, sizeof(buf));
+    if (n > 0) {
+        if (t->pending.len - t->pending_pos + n >
+            (int64_t)64 * 1024 * 1024 + 1024 * 1024)
+            return rt_err_str(ctx, "response too large (over 64 MiB)");
+        rt_sb_putn(&t->pending, buf, n);
+    } else if (n == 0) {
+        t->out_eof = 1;
+    }
+    return 0;
+}
+
+static void rt_tls_close_fds(RtTransport *t) {
+    if (t->in_fd >= 0) rt_os_close(t->in_fd);
+    if (t->out_fd >= 0) rt_os_close(t->out_fd);
+    if (t->err_fd >= 0) rt_os_close(t->err_fd);
+    t->in_fd = t->out_fd = t->err_fd = -1;
+}
+
+/* Spawn the OpenSSL TLS tunnel for url->host:port at the already
+ * resolved `ip`. Returns 0 ok or an error String in *err. The
+ * handshake itself happens inside the child; a verification
+ * failure surfaces as an Err from the first recv (no response
+ * bytes, child stderr explains), before any request data is
+ * trusted. */
+static int rt_tls_spawn(RtUrl *url, uint32_t ip, const char *ctx,
+                        RtTransport *t, int64_t *err) {
+    const char *openssl = rt_tls_find_openssl();
+    if (!openssl) {
+        *err = rt_err_str(
+            ctx, "https unavailable: the system OpenSSL command "
+                 "(/usr/bin/openssl) was not found; install openssl "
+                 "to enable https (TLS is provided by system "
+                 "OpenSSL, not bundled)");
+        return -1;
+    }
+    /* CA bundle override: BONE_CA_BUNDLE wins over SSL_CERT_FILE.
+     * An empty value means "not set". A set-but-unreadable bundle
+     * is an Err, never a silent fall-back to the system store. */
+    const char *ca = rt_env_lookup("BONE_CA_BUNDLE");
+    if (!ca || !*ca) ca = rt_env_lookup("SSL_CERT_FILE");
+    if (ca && !*ca) ca = 0;
+    if (ca) {
+        int64_t fd = rt_os_open(ca, RT_O_RDONLY);
+        char first = 0;
+        /* Also rejects directories and empty files, which open
+         * successfully but are not a PEM bundle. */
+        if (fd >= 0 && rt_os_read_fd(fd, &first, 1) != 1) {
+            rt_os_close(fd);
+            fd = -1;
+        }
+        if (fd < 0) {
+            RtStrBuf sb = {0, 0, 0};
+            rt_sb_put_cstr(&sb, ctx);
+            rt_sb_put_cstr(&sb, ": CA bundle not readable: ");
+            rt_sb_put_cstr(&sb, ca);
+            *err = rt_sb_finish(&sb);
+            return -1;
+        }
+        rt_os_close(fd);
+    }
+    /* Host to verify: URL host without a trailing dot. */
+    int64_t host_len = url->host_len;
+    if (host_len > 1 && url->host[host_len - 1] == '.') host_len--;
+    char host[256];
+    memcpy(host, url->host, (size_t)host_len);
+    host[host_len] = '\0';
+    memcpy(t->host, host, (size_t)host_len + 1);
+    uint32_t parsed_ip;
+    int is_ip = rt_parse_ipv4(host, host_len, &parsed_ip);
+    /* Connect target is the resolved address, not the name. */
+    char target[64];
+    rt_format_ipv4(ip, target);
+    int64_t tlen = (int64_t)strlen(target);
+    target[tlen++] = ':';
+    char port_digits[8];
+    int64_t port = url->port;
+    int pn = 0;
+    if (port == 0) port_digits[pn++] = '0';
+    char rev[8];
+    int rn = 0;
+    while (port > 0) {
+        rev[rn++] = (char)('0' + port % 10);
+        port /= 10;
+    }
+    while (rn > 0) port_digits[pn++] = rev[--rn];
+    memcpy(target + tlen, port_digits, (size_t)pn);
+    target[tlen + pn] = '\0';
+
+    /* argv/envp are fully built before fork: between fork and
+     * exec the child may only use raw syscalls (the parent may
+     * be multithreaded, with allocator locks held elsewhere). */
+    const char *argv[24];
+    int ai = 0;
+    argv[ai++] = openssl;
+    argv[ai++] = "s_client";
+    argv[ai++] = "-connect";
+    argv[ai++] = target;
+    argv[ai++] = "-verify_return_error";
+    argv[ai++] = "-verify_quiet";
+    argv[ai++] = "-quiet";
+    argv[ai++] = "-ign_eof";
+    argv[ai++] = "-alpn";
+    argv[ai++] = "http/1.1";
+    argv[ai++] = "-min_protocol";
+    argv[ai++] = "TLSv1.2";
+    argv[ai++] = is_ip ? "-verify_ip" : "-verify_hostname";
+    argv[ai++] = host;
+    if (is_ip) {
+        argv[ai++] = "-noservername";
+    } else {
+        argv[ai++] = "-servername";
+        argv[ai++] = host;
+    }
+    if (ca) {
+        argv[ai++] = "-CAfile";
+        argv[ai++] = ca;
+    }
+    argv[ai] = 0;
+
+    int64_t env_count = 0;
+    if (g_envp)
+        for (char **e = g_envp; *e; e++) env_count++;
+    char **envp = (char **)(intptr_t)bone_rt_alloc(
+        (env_count + 1) * (int64_t)sizeof(char *));
+    int64_t ei = 0;
+    if (g_envp)
+        for (char **e = g_envp; *e; e++)
+            if (!rt_env_filtered(*e)) envp[ei++] = *e;
+    envp[ei] = 0;
+
+    rt_ignore_sigpipe();
+
+    int32_t in_pipe[2], out_pipe[2], err_pipe[2];
+    int64_t r;
+    r = rt_syscall3(SYS_pipe2, (int64_t)(intptr_t)in_pipe,
+                    0x80000 /* O_CLOEXEC */, 0);
+    if (r < 0) goto spawn_os_err;
+    r = rt_syscall3(SYS_pipe2, (int64_t)(intptr_t)out_pipe,
+                    0x80000, 0);
+    if (r < 0) {
+        rt_os_close(in_pipe[0]);
+        rt_os_close(in_pipe[1]);
+        goto spawn_os_err;
+    }
+    r = rt_syscall3(SYS_pipe2, (int64_t)(intptr_t)err_pipe,
+                    0x80000, 0);
+    if (r < 0) {
+        rt_os_close(in_pipe[0]);
+        rt_os_close(in_pipe[1]);
+        rt_os_close(out_pipe[0]);
+        rt_os_close(out_pipe[1]);
+        goto spawn_os_err;
+    }
+#if defined(__x86_64__)
+    r = rt_syscall1(SYS_fork, 0);
+#else
+    /* aarch64 has no fork: clone(SIGCHLD, stack=NULL) is fork. */
+    r = rt_syscall6(SYS_clone, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+#endif
+    if (r < 0) {
+        rt_os_close(in_pipe[0]);
+        rt_os_close(in_pipe[1]);
+        rt_os_close(out_pipe[0]);
+        rt_os_close(out_pipe[1]);
+        rt_os_close(err_pipe[0]);
+        rt_os_close(err_pipe[1]);
+        goto spawn_os_err;
+    }
+    if (r == 0) {
+        /* Child: raw syscalls only, then exec. */
+#if defined(__x86_64__)
+        if (in_pipe[0] != 0)
+            rt_syscall3(SYS_dup2, in_pipe[0], 0, 0);
+        if (out_pipe[1] != 1)
+            rt_syscall3(SYS_dup2, out_pipe[1], 1, 0);
+        if (err_pipe[1] != 2)
+            rt_syscall3(SYS_dup2, err_pipe[1], 2, 0);
+#else
+        if (in_pipe[0] != 0)
+            rt_syscall3(SYS_dup3, in_pipe[0], 0, 0);
+        if (out_pipe[1] != 1)
+            rt_syscall3(SYS_dup3, out_pipe[1], 1, 0);
+        if (err_pipe[1] != 2)
+            rt_syscall3(SYS_dup3, err_pipe[1], 2, 0);
+#endif
+        /* Do not leak the parent's other fds into OpenSSL. */
+        rt_syscall6(SYS_close_range, 3, 0xffffffffLL, 0, 0, 0, 0);
+        rt_syscall3(SYS_execve, (int64_t)(intptr_t)openssl,
+                    (int64_t)(intptr_t)argv, (int64_t)(intptr_t)envp);
+        /* Exec failed (e.g. wrong-architecture openssl under
+         * emulation): say so on the stderr pipe so the parent
+         * Err is specific instead of a generic TLS failure. */
+        {
+            static const char msg[] =
+                "exec of the system openssl command failed\n";
+            rt_syscall3(SYS_write, 2, (int64_t)(intptr_t)msg,
+                        (int64_t)sizeof(msg) - 1);
+        }
+        rt_syscall1(SYS_exit_group, 127);
+        __builtin_unreachable();
+    }
+    /* Parent. */
+    t->pid = r;
+    rt_os_close(in_pipe[0]);
+    rt_os_close(out_pipe[1]);
+    rt_os_close(err_pipe[1]);
+    t->in_fd = in_pipe[1];
+    t->out_fd = out_pipe[0];
+    t->err_fd = err_pipe[0];
+    rt_set_nonblock(t->in_fd);
+    rt_set_nonblock(t->out_fd);
+    rt_set_nonblock(t->err_fd);
+    bone_rt_free((int64_t)(intptr_t)envp);
+    return 0;
+
+spawn_os_err:
+    bone_rt_free((int64_t)(intptr_t)envp);
+    *err = rt_err_os(ctx, -r);
+    return -1;
+}
+
+#endif /* BONE_LINUX */
+
+/* Open the transport for one request. Returns 0 ok or an error
+ * String in *err. */
+static int rt_transport_open(RtUrl *url, uint32_t ip, const char *ctx,
+                             RtTransport *t, int64_t *err) {
+    rt_transport_init(t);
+    t->tls = url->tls;
+    if (url->tls) {
+#if defined(BONE_LINUX)
+        return rt_tls_spawn(url, ip, ctx, t, err);
+#else
+        (void)ip;
+        *err = rt_err_str(ctx, "https is not supported on Windows yet "
+                               "(no TLS backend); plain http works");
+        return -1;
+#endif
+    }
+    int64_t handle;
+    int64_t code = rt_os_socket(RT_SOCK_TCP, &handle);
+    if (code) {
+        *err = rt_err_os(ctx, code);
+        return -1;
+    }
+    code = rt_os_connect(handle, ip, url->port);
+    if (code) {
+        rt_os_close_socket(handle);
+        *err = rt_err_os(ctx, code);
+        return -1;
+    }
+    rt_os_set_nodelay(handle);
+    rt_os_set_timeout(handle, 30000);
+    t->handle = handle;
+    return 0;
+}
+
+/* Write the whole request. Returns 0 ok or an error String.
+ * On TLS, a child that exits early (verification failure, early
+ * server close) stops the write without error here: the recv
+ * side then surfaces the real failure (or the response that was
+ * already drained into `pending`). */
+static int64_t rt_transport_send_all(RtTransport *t, const char *buf,
+                                     int64_t len, const char *ctx) {
+    if (!t->tls) {
+        int64_t sent = 0;
+        while (sent < len) {
+            int64_t n = rt_os_send(t->handle, buf + sent, len - sent);
+            if (n == -4) continue; /* EINTR */
+            if (n <= 0)
+                return n < 0 ? rt_err_os(ctx, -n)
+                             : rt_err_str(ctx, "connection closed");
+            sent += n;
+        }
+        return 0;
+    }
+#if defined(BONE_LINUX)
+    int64_t sent = 0;
+    while (sent < len) {
+        if (t->in_fd < 0) break;
+        struct RtPollFd fds[3];
+        int nfds = 0;
+        int in_idx = nfds;
+        fds[nfds].fd = (int32_t)t->in_fd;
+        fds[nfds].events = RT_POLLOUT;
+        fds[nfds].revents = 0;
+        nfds++;
+        int out_idx = -1, err_idx = -1;
+        if (!t->out_eof && t->out_fd >= 0) {
+            out_idx = nfds;
+            fds[nfds].fd = (int32_t)t->out_fd;
+            fds[nfds].events = RT_POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+        if (!t->err_eof && t->err_fd >= 0) {
+            err_idx = nfds;
+            fds[nfds].fd = (int32_t)t->err_fd;
+            fds[nfds].events = RT_POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+        int64_t pr = rt_linux_poll(fds, nfds, 30000);
+        if (pr == -4) continue; /* EINTR */
+        if (pr == 0)
+            return rt_err_str(ctx, "timed out sending the request");
+        if (pr < 0) return rt_err_os(ctx, -pr);
+        if (err_idx >= 0 && fds[err_idx].revents) rt_tls_drain_err(t);
+        if (out_idx >= 0 && fds[out_idx].revents) {
+            int64_t failure = rt_tls_drain_out(t, ctx);
+            if (failure) return failure;
+        }
+        if (fds[in_idx].revents) {
+            int64_t want = len - sent;
+            if (want > 65536) want = 65536;
+            int64_t n = rt_os_write_fd(t->in_fd, buf + sent, want);
+            if (n > 0) {
+                sent += n;
+            } else if (n == -4 || n == -11) {
+                continue; /* EINTR/EAGAIN */
+            } else {
+                /* EPIPE and friends: child is gone. Let recv
+                 * report why (or deliver the drained response). */
+                rt_os_close(t->in_fd);
+                t->in_fd = -1;
+                break;
+            }
+        }
+    }
+    /* Request fully written (or child gone): closing stdin is
+     * safe with -ign_eof; the child keeps reading the socket. */
+    if (t->in_fd >= 0) {
+        rt_os_close(t->in_fd);
+        t->in_fd = -1;
+    }
+    return 0;
+#else
+    (void)buf;
+    (void)len;
+    return rt_err_str(ctx, "https is not supported on Windows yet");
+#endif
+}
+
+/* Read up to `len` response bytes: >0 bytes, 0 at EOF, or -1
+ * with an error String in *err. A TLS connection that ends with
+ * no response bytes at all is an error (verification failure,
+ * refused, handshake failure), not an empty response. */
+static int64_t rt_transport_recv(RtTransport *t, char *buf, int64_t len,
+                                 const char *ctx, int64_t *err) {
+    if (!t->tls) {
+        for (;;) {
+            int64_t n = rt_os_recv(t->handle, buf, len);
+            if (n == -4) continue; /* EINTR */
+            if (n < 0) {
+                *err = rt_err_os(ctx, -n);
+                return -1;
+            }
+            return n;
+        }
+    }
+#if defined(BONE_LINUX)
+    if (t->pending_pos < t->pending.len) {
+        int64_t avail = t->pending.len - t->pending_pos;
+        int64_t n = avail < len ? avail : len;
+        memcpy(buf, t->pending.buf + t->pending_pos, (size_t)n);
+        t->pending_pos += n;
+        t->total_read += n;
+        if (t->pending_pos == t->pending.len) {
+            t->pending.len = 0;
+            t->pending_pos = 0;
+        }
+        return n;
+    }
+    for (;;) {
+        if (t->out_eof) {
+            rt_tls_drain_err(t);
+            if (t->total_read == 0) {
+                *err = rt_tls_error(t, ctx);
+                return -1;
+            }
+            return 0;
+        }
+        struct RtPollFd fds[2];
+        int nfds = 0;
+        int out_idx = nfds;
+        fds[nfds].fd = (int32_t)t->out_fd;
+        fds[nfds].events = RT_POLLIN;
+        fds[nfds].revents = 0;
+        nfds++;
+        int err_idx = -1;
+        if (!t->err_eof && t->err_fd >= 0) {
+            err_idx = nfds;
+            fds[nfds].fd = (int32_t)t->err_fd;
+            fds[nfds].events = RT_POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+        int64_t pr = rt_linux_poll(fds, nfds, 30000);
+        if (pr == -4) continue;
+        if (pr == 0) {
+            *err = rt_err_str(ctx, "timed out waiting for the response");
+            return -1;
+        }
+        if (pr < 0) {
+            *err = rt_err_os(ctx, -pr);
+            return -1;
+        }
+        if (err_idx >= 0 && fds[err_idx].revents) rt_tls_drain_err(t);
+        if (fds[out_idx].revents) {
+            int64_t n = rt_os_read_fd(t->out_fd, buf, len);
+            if (n > 0) {
+                t->total_read += n;
+                return n;
+            }
+            if (n == 0) {
+                t->out_eof = 1;
+                continue;
+            }
+            if (n == -4 || n == -11) continue;
+            if (t->total_read == 0) {
+                rt_tls_drain_err(t);
+                *err = rt_tls_error(t, ctx);
+            } else {
+                *err = rt_err_os(ctx, -n);
+            }
+            return -1;
+        }
+    }
+#else
+    (void)buf;
+    (void)len;
+    *err = rt_err_str(ctx, "https is not supported on Windows yet");
+    return -1;
+#endif
+}
+
+static void rt_transport_close(RtTransport *t) {
+    if (!t->tls) {
+        if (t->handle >= 0) rt_os_close_socket(t->handle);
+        t->handle = -1;
+        return;
+    }
+#if defined(BONE_LINUX)
+    rt_tls_close_fds(t);
+    if (t->pid > 0) {
+        int64_t status = 0;
+        int64_t r = rt_syscall6(SYS_wait4, t->pid,
+                                (int64_t)(intptr_t)&status,
+                                1 /* WNOHANG */, 0, 0, 0);
+        if (r == 0) {
+            /* Still running (e.g. response complete by framing
+             * but the server kept the connection open): stop the
+             * tunnel and reap it so no zombie is left behind. */
+            rt_syscall3(SYS_kill, t->pid, 9 /* SIGKILL */, 0);
+            for (;;) {
+                r = rt_syscall6(SYS_wait4, t->pid,
+                                (int64_t)(intptr_t)&status, 0, 0, 0, 0);
+                if (r != -4) break; /* EINTR */
+            }
+        }
+        t->pid = -1;
+    }
+    if (t->pending.buf) rt_sb_dispose(&t->pending);
+    if (t->errbuf.buf) rt_sb_dispose(&t->errbuf);
+#endif
+}
+
 /* One HTTP request (no redirect following). On success returns 0
  * with *status, the raw response in *response (headers+body) and
  * *header_end set; on failure returns an error String. */
@@ -5541,16 +6315,9 @@ static int64_t rt_http_once(const char *method, RtUrl *url,
     int64_t err = 0;
     if (rt_resolve_ipv4(rt_as_str(host_slot), ctx, &ip, &err) != 0)
         return err;
-    int64_t handle;
-    int64_t code = rt_os_socket(RT_SOCK_TCP, &handle);
-    if (code) return rt_err_os(ctx, code);
-    code = rt_os_connect(handle, ip, url->port);
-    if (code) {
-        rt_os_close_socket(handle);
-        return rt_err_os(ctx, code);
-    }
-    rt_os_set_nodelay(handle);
-    rt_os_set_timeout(handle, 30000);
+    RtTransport transport;
+    if (rt_transport_open(url, ip, ctx, &transport, &err) != 0)
+        return err;
 
     RtStrBuf req = {0, 0, 0};
     rt_sb_put_cstr(&req, method);
@@ -5558,7 +6325,7 @@ static int64_t rt_http_once(const char *method, RtUrl *url,
     rt_sb_putn(&req, url->path.buf, url->path.len);
     rt_sb_put_cstr(&req, " HTTP/1.1\r\nHost: ");
     rt_sb_putn(&req, url->host, url->host_len);
-    if (url->port != 80) {
+    if (url->port != (url->tls ? 443 : 80)) {
         rt_sb_put_cstr(&req, ":");
         int64_t p = bone_rt_int_to_string(url->port);
         rt_sb_put_str(&req, rt_as_str(p));
@@ -5575,20 +6342,15 @@ static int64_t rt_http_once(const char *method, RtUrl *url,
     rt_sb_put_cstr(&req, "Connection: close\r\n\r\n");
     if (body && body_len > 0) rt_sb_putn(&req, body, body_len);
 
-    int64_t sent = 0;
-    while (sent < req.len) {
-        int64_t n = rt_os_send(handle, req.buf + sent, req.len - sent);
-        if (n == -4) continue;
-        if (n <= 0) {
-            int64_t e = n < 0 ? rt_err_os(ctx, -n)
-                              : rt_err_str(ctx, "connection closed");
-            if (req.buf) rt_sb_dispose(&req);
-            rt_os_close_socket(handle);
-            return e;
+    {
+        int64_t failure = rt_transport_send_all(&transport, req.buf,
+                                                req.len, ctx);
+        if (req.buf) rt_sb_dispose(&req);
+        if (failure) {
+            rt_transport_close(&transport);
+            return failure;
         }
-        sent += n;
     }
-    if (req.buf) rt_sb_dispose(&req);
 
     /* Read until the body is complete by its framing, or EOF. */
     int64_t cap = (int64_t)64 * 1024 * 1024;
@@ -5609,15 +6371,17 @@ static int64_t rt_http_once(const char *method, RtUrl *url,
             }
         }
         if (response->len > cap) {
-            rt_os_close_socket(handle);
+            rt_transport_close(&transport);
             return rt_err_str(ctx, "response too large (over 64 MiB)");
         }
         rt_sb_reserve(response, 16384);
-        int64_t n = rt_os_recv(handle, response->buf + response->len, 16384);
-        if (n == -4) continue;
+        int64_t recv_err = 0;
+        int64_t n = rt_transport_recv(&transport,
+                                      response->buf + response->len,
+                                      16384, ctx, &recv_err);
         if (n < 0) {
-            rt_os_close_socket(handle);
-            return rt_err_os(ctx, -n);
+            rt_transport_close(&transport);
+            return recv_err;
         }
         if (n == 0) break; /* EOF */
         response->len += n;
@@ -5646,7 +6410,7 @@ static int64_t rt_http_once(const char *method, RtUrl *url,
             }
         }
     }
-    rt_os_close_socket(handle);
+    rt_transport_close(&transport);
 
     if (*header_end < 0)
         return rt_err_str(ctx, "invalid HTTP response (no headers)");
@@ -5684,10 +6448,10 @@ static int64_t rt_http_redirect_url(RtUrl *current, const char *location,
         rt_sb_putn(&sb, location, location_len);
     } else if (location_len >= 2 && location[0] == '/' &&
                location[1] == '/') {
-        rt_sb_put_cstr(&sb, "http:");
+        rt_sb_put_cstr(&sb, current->tls ? "https:" : "http:");
         rt_sb_putn(&sb, location, location_len);
     } else {
-        rt_sb_put_cstr(&sb, "http://");
+        rt_sb_put_cstr(&sb, current->tls ? "https://" : "http://");
         rt_sb_putn(&sb, current->host, current->host_len);
         if (current->port_explicit) {
             rt_sb_put_cstr(&sb, ":");

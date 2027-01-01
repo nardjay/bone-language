@@ -172,7 +172,15 @@ fn attr_names(attrs: &[Attribute]) -> Vec<String> {
 }
 
 fn fn_node(f: &FnDecl) -> Node {
-    let mut n = Node::new("fn", &f.name, if f.is_unsafe { "unsafe" } else { "" })
+    // Canonical modifier text (source order may differ):
+    // "" | "unsafe" | "async" | "unsafe async".
+    let mods = match (f.is_unsafe, f.is_async) {
+        (true, true) => "unsafe async",
+        (true, false) => "unsafe",
+        (false, true) => "async",
+        (false, false) => "",
+    };
+    let mut n = Node::new("fn", &f.name, mods)
         .kid(generics_node(&f.generics))
         .kid(params_node(&f.params))
         .kid(opt(&f.ret, type_node))
@@ -344,6 +352,7 @@ fn expr_node(e: &Expr) -> Node {
             .kids(arms.iter().map(arm_node).collect()),
         ExprKind::Cast(a, t) => Node::new("cast", "", "").kid(expr_node(a)).kid(type_node(t)),
         ExprKind::Try(a) => Node::new("try", "", "").kid(expr_node(a)),
+        ExprKind::Await(a) => Node::new("await", "", "").kid(expr_node(a)),
         ExprKind::Ref(a, m) => {
             Node::new("ref", "", if *m { "mut" } else { "" }).kid(expr_node(a))
         }

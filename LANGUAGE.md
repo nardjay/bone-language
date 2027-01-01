@@ -1,4 +1,4 @@
-# The Bone Language — v0.2.1 (alpha)
+# The Bone Language — v0.3.0 (alpha)
 
 Every example in this file is runnable with `bone run file.bone` unless noted.
 Honest limits are at the end; see also `FEATURES.md`.
@@ -309,8 +309,9 @@ Import only what you use: `import std.math`, then call `math.max(3, 9)`.
 - **std.test**: `assert assert_eq`
 - **std.sys**: `exit getenv platform arch` — `platform()` is
   `"linux"`/`"windows"`, `arch()` is `"x86_64"`/`"arm64"` per build target
-- **std.net**: TCP/UDP/DNS/plain HTTP — table below
+- **std.net**: TCP/UDP/DNS/HTTP/HTTPS — table below
 - **std.thread**: OS threads, channels, mutexes, atomics — table below
+- **std.async**: `async fn` / `await` / `Future<T>` — table below
 
 ```bone
 import std.file
@@ -328,8 +329,11 @@ fn main():
 `import std.net`, then call `net.tcp_connect(...)`. Types:
 `TcpStream`, `TcpListener`, `UdpSocket`. Every fallible call returns
 `Result<_, String>` (use `?` or `.unwrap()`). `tcp_read` returning an
-empty string means EOF. **Plain HTTP only — no TLS/https yet**;
-`resolve` is IPv4 DNS; a non-2xx HTTP status is `Err`, not a body.
+empty string means EOF. `http_get`/`http_post` accept `http://` and
+`https://`; `resolve` is IPv4 DNS; a non-2xx HTTP status is `Err`, not
+a body.
+
+**TLS/https, precisely:** `https://` works on Linux via the system `openssl` command (OpenSSL >= 1.1.1, e.g. `/usr/bin/openssl` — the command, not libssl alone); certificate + hostname verification is always on (system CA store, or `BONE_CA_BUNDLE` / `SSL_CERT_FILE` override; no way to disable it), TLS >= 1.2, and each https request spawns an `openssl` process. On Windows https returns an honest `Err` (no TLS backend yet). No proxy, client certificates, or revocation checking.
 
 | Function | Signature | Notes |
 |---|---|---|
@@ -348,8 +352,8 @@ empty string means EOF. **Plain HTTP only — no TLS/https yet**;
 | `net.udp_recv` | `(socket: UdpSocket, max_bytes: Int) -> Result<String, String>` | one datagram's payload; blocks |
 | `net.udp_close` | `(socket: UdpSocket)` | close the socket |
 | `net.resolve` | `(host: String) -> Result<String, String>` | DNS name → IPv4 address |
-| `net.http_get` | `(url: String) -> Result<String, String>` | plain `http://` only; non-2xx = `Err`; returns body |
-| `net.http_post` | `(url: String, body: String, content_type: String) -> Result<String, String>` | plain `http://` only; non-2xx = `Err`; returns body |
+| `net.http_get` | `(url: String) -> Result<String, String>` | `http://` or `https://` (Linux TLS, see above); non-2xx = `Err`; returns body |
+| `net.http_post` | `(url: String, body: String, content_type: String) -> Result<String, String>` | `http://` or `https://` (Linux TLS, see above); non-2xx = `Err`; returns body |
 
 ```bone
 import std.net
@@ -362,7 +366,8 @@ fn main():
 ```
 
 See `examples/http_server.bone` and `examples/http_client.bone` for a
-full plain-HTTP request/response pair on localhost.
+full HTTP request/response pair on localhost, and
+`examples/https_client.bone` for https.
 
 ### std.thread — threads, channels, mutexes, atomics
 
@@ -370,7 +375,8 @@ full plain-HTTP request/response pair on localhost.
 OS threads. The safe ways to share data are channels, mutexes, and
 atomics: **mutating a shared `Vec`/`Map`/`String` from two threads is
 a data race** — there is no borrow checker yet to stop you, and the
-result is undefined. No async.
+result is undefined. For task-style concurrency see `std.async`
+below (same thread-per-task model).
 
 | Function | Signature | Notes |
 |---|---|---|
@@ -407,6 +413,54 @@ fn main():
 
 See `examples/threads.bone`.
 
+### std.async — async/await
+
+`import std.async`. An `async fn` call **starts its task immediately**
+and returns a `Future<T>`; inside another `async fn`, `await future`
+waits for the value. In plain `fn main`, wait with
+`async.block_on(future)`. `fn main`, `#[test]`, trait, and `extern`
+functions cannot be `async`.
+
+```bone
+import std.async
+
+async fn square(n: Int) -> Int:
+    await async.sleep_ms(50)
+    return n * n
+
+fn main():
+    let a = square(3)   // task starts now
+    let b = square(4)   // runs concurrently with a
+    println(async.block_on(a) + async.block_on(b))   // 25
+```
+
+| Function | Signature | Notes |
+|---|---|---|
+| `async.spawn` | `(f: fn() -> T) -> Future<T>` | run a closure as a task; captures come along |
+| `async.sleep_ms` | `(ms: Int) -> Future<Unit>` | completes after `ms`; `await` it inside an `async fn` |
+| `async.block_on` | `(future: Future<T>) -> T` | block the current thread until done |
+| `async.try_await` | `(future: Future<T>) -> Option<T>` | non-blocking; `None` if not finished |
+| `async.timeout` | `(future: Future<T>, ms: Int) -> Option<T>` | wait at most `ms`; the task keeps running after a timeout |
+| `async.join_all` | `(futures: Vec<Future<T>>) -> Vec<T>` | results in list order |
+| `async.select` | `(futures: Vec<Future<T>>) -> T` | first to finish; losers keep running and can still be awaited |
+
+**Honest model:** thread-per-task — each task is a real OS thread (the
+same spawn `std.thread` uses); there is no event loop. At most **511
+tasks can be live at once** (spawning past that is a clean panic, not a
+hang). There is **no cancellation**: `timeout`/`select` never stop a
+task. A **panic inside a task exits the whole process**. Blocking IO
+inside a task blocks only that task's thread, so other tasks still
+run. `block_on`/`timeout`/`join_all`/`select` wait by blocking the
+current task's thread — inside an `async fn`, prefer `await`.
+
+See `examples/async.bone` and `examples/async_server.bone`.
+
+### Editor support — `bone lsp`
+
+`bone lsp` (stdio) provides diagnostics, hover, completion, go-to-definition, and document symbols; the VS Code extension in `editors/vscode/` is not on the Marketplace (`npm install` needed), package dependencies are not resolved in the editor, and diagnostics show one error at a time.
+The extension also provides syntax highlighting without the server.
+No formatting, rename, references, or semantic tokens yet.
+
 ## 10. Tests in Bone
 
 ```bone
@@ -420,17 +474,24 @@ fn test_add():
 
 Run with `bone test file.bone`.
 
-## 11. Honest limits (v0.2.1-alpha)
+## 11. Honest limits (v0.3.0-alpha)
 
 - `asm!` supports only `asm!("nop")`; other asm is a compile error.
 - `comptime` is a subset: consts + in-function blocks (lets + final value),
   const evaluator covers literals/consts/arithmetic/Vec consts/pure calls.
   Top-level `comptime:` blocks are rejected with guidance.
 - Macros are declarative expression macros only.
-- No dynamic trait objects, async, language server, or borrow
-  checker/lifetimes in this alpha.
-- Networking: plain HTTP only (**no TLS/https**), IPv4 DNS, no HTTP/2
-  or connection pooling; non-2xx HTTP status is `Err`.
+- No dynamic trait objects or borrow checker/lifetimes in this alpha.
+- Async: thread-per-task (max 511 live tasks), no cancellation, no
+  event loop; a task panic exits the process; blocking IO blocks that
+  task's thread.
+- LSP: one diagnostic at a time, package dependencies not resolved in
+  the editor, VS Code extension not on the Marketplace (`npm install`
+  needed), no formatting/rename/references yet.
+- Networking: https is Linux-only (system `openssl` command >= 1.1.1,
+  verification always on, one `openssl` process per request; Windows
+  https returns `Err`; no proxy/client certs/revocation), IPv4 DNS, no
+  HTTP/2 or connection pooling; non-2xx HTTP status is `Err`.
 - Packages: path + git dependencies only (**no central registry**, no
   version solver); a version-only dependency is an error.
 - Threads: real OS threads, but no borrow checker — mutating a shared
@@ -459,7 +520,7 @@ Run with `bone test file.bone`.
   `README.md` ("Platform support and verification").
 - Self-hosting: Stage 0 compiler is Rust; Stage 1 frontend (lexer,
   parser, checker) is written in Bone under `selfhost/` and passes
-  150/150 comparisons against Stage 0 across the documented test
+  168/168 comparisons against Stage 0 across the documented test
   corpus (47 files) — a finite corpus, not proof of complete compiler
   equivalence; the checker is a documented subset, not yet a
   replacement for the complete Stage 0 compiler (see

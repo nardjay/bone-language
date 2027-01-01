@@ -1,0 +1,83 @@
+{
+    "autoClosingPairs": [
+        {
+            "close": ")",
+            "open": "("
+        },
+        {
+            "close": "]",
+            "open": "["
+        },
+        {
+            "close": "}",
+            "open": "{"
+        },
+        {
+            "close": "\"",
+            "notIn": [
+                "string",
+                "comment"
+            ],
+            "open": "\""
+        },
+        {
+            "close": "'",
+            "notIn": [
+                "string",
+                "comment"
+            ],
+            "open": "'"
+        }
+    ],
+    "brackets": [
+        [
+            "(",
+            ")"
+        ],
+        [
+            "[",
+            "]"
+        ],
+        [
+            "{",
+            "}"
+        ]
+    ],
+    "comments": {
+        "blockComment": [
+            "/*",
+            "*/"
+        ],
+        "lineComment": "//"
+    },
+    "folding": {
+        "offSide": true
+    },
+    "indentationRules": {
+        "decreaseIndentPattern": "^\\s*(?:elif|else)\\b",
+        "increaseIndentPattern": "^\\s*(?:(?:pub|unsafe)\\s+)?(?:fn|struct|enum|trait|impl|extern|macro|if|elif|else|while|for|loop|match|unsafe|comptime)\\b.*:\\s*(?://.*)?$"
+    },
+    "surroundingPairs": [
+        [
+            "(",
+            ")"
+        ],
+        [
+            "[",
+            "]"
+        ],
+        [
+            "{",
+            "}"
+        ],
+        [
+            "\"",
+            "\""
+        ],
+        [
+            "'",
+            "'"
+        ]
+    ],
+    "wordPattern": "[A-Za-z_][A-Za-z0-9_]*"
+}

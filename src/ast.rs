@@ -138,6 +138,10 @@ pub struct FnDecl {
     pub ret: Option<Type>,
     pub body: Option<Vec<Stmt>>, // None = signature only (trait/extern)
     pub is_unsafe: bool,
+    /// `async fn`: calling it starts a task and returns Future<ret>;
+    /// the body runs on that task and may use `await`. `ret` is the
+    /// awaited value type, not the call-site type.
+    pub is_async: bool,
     pub is_pub: bool,
     pub attrs: Vec<Attribute>,
     pub span: Span,
@@ -293,6 +297,7 @@ pub enum ExprKind {
     MatchExpr { scrut: Box<Expr>, arms: Vec<MatchArm> },
     Cast(Box<Expr>, Type),
     Try(Box<Expr>), // expr?
+    Await(Box<Expr>), // await expr (only inside async fn)
     Ref(Box<Expr>, bool),
     Deref(Box<Expr>),
     StructUpdate { name: String, fields: Vec<(String, Expr)>, base: Box<Expr> },

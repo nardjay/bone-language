@@ -1,4 +1,4 @@
-# Bone v0.2.1 (alpha) — Feature / Status List
+# Bone v0.3.0 (alpha) — Feature / Status List
 
 Honest status of every spec item. Nothing is faked: a feature is either
 implemented and tested, a real documented subset, or listed as not-yet.
@@ -23,6 +23,12 @@ implemented and tested, a real documented subset, or listed as not-yet.
 - `bone fmt` / `bone fmt --check` — deterministic formatter, idempotent
 - `bone test` — runs `#[test]` functions natively (optimized by default)
 - `bone audit` — lists unsafe/asm/extern/pointer sites with file:line
+- `bone lsp` — language server over stdio: diagnostics, hover,
+  completion, go-to-definition, document symbols. VS Code extension in
+  `editors/vscode/` (syntax highlighting + LSP client; **not on the
+  Marketplace**, `npm install` needed). Limits: package dependencies
+  are not resolved in the editor, diagnostics show one error at a
+  time, no formatting/rename/references/semantic tokens yet
 
 ### Language
 - Style B indent syntax: colon + 4-space blocks, tabs = error, `elif`,
@@ -85,17 +91,23 @@ implemented and tested, a real documented subset, or listed as not-yet.
   `listener_port`/`tcp_accept`/`tcp_read` (empty = EOF)/`tcp_write`/
   `tcp_close`/`listener_close`/`tcp_set_timeout`), UDP (`udp_bind`/
   `udp_port`/`udp_send`/`udp_recv`/`udp_close`), `resolve` (IPv4 DNS),
-  `http_get`/`http_post` (plain HTTP only, non-2xx = `Err`). Types
+  `http_get`/`http_post` (`http://` and `https://`, non-2xx = `Err`;
+  https is Linux-only via the system `openssl` command, verification
+  always on — see subsets below). Types
   `TcpStream`/`TcpListener`/`UdpSocket`; fallible calls return
   `Result<_, String>`
 - `std.thread` — `spawn(fn() -> Unit)`/`join`, `sleep_ms`/`yield`,
   `channel<T>` with `send`/`recv` (blocks)/`try_recv`/`channel_close`,
   `mutex_new`/`lock`/`unlock`, `atomic_new`/`load`/`store`/`add`/`cas`
+- `std.async` — `async fn` -> `Future<T>` (starts immediately),
+  `await` inside an `async fn`, `spawn`/`sleep_ms`/`block_on`/
+  `try_await`/`timeout`/`join_all`/`select`; thread-per-task
+  (see subsets below)
 - Methods on String/Vec/Map/Option/Result/Json/Int/Float/Bool/Char/array
 
 ## Real subsets (documented limits)
 
-- `asm!` — only `asm!("nop")` in v0.2.1-alpha, on all targets. Any other asm is a
+- `asm!` — only `asm!("nop")` in v0.3.0-alpha, on all targets. Any other asm is a
   clear compile error, never faked.
 - `comptime` — const values and in-function `let x = comptime:` blocks with
   let-lines + a final value. Const evaluator covers literals, consts,
@@ -121,13 +133,18 @@ implemented and tested, a real documented subset, or listed as not-yet.
 - Memory: bump + free-list arena for small allocations (16 MiB chunks kept
   until exit); allocations ≥256 KiB use a dedicated OS mapping and return
   to the OS on free (`munmap`/`VirtualFree`). No GC.
-- Networking subset: plain HTTP only (no TLS/https), IPv4 DNS, no
-  HTTP/2, no connection pooling — `http_get`/`http_post` are one-shot
+- Networking subset: `http_get`/`http_post` accept `http://` and
+  `https://`. `https://` works on Linux via the system `openssl` command (OpenSSL >= 1.1.1, e.g. `/usr/bin/openssl` — the command, not libssl alone); certificate + hostname verification is always on (system CA store, or `BONE_CA_BUNDLE` / `SSL_CERT_FILE` override; no way to disable it), TLS >= 1.2, and each https request spawns an `openssl` process. On Windows https returns an honest `Err` (no TLS backend yet). No proxy, client certificates, or revocation checking.
+  IPv4 DNS, no HTTP/2, no connection pooling — one-shot
   request/response helpers, non-2xx is `Err`.
 - Threads subset: OS threads exist, but there is no borrow checker, so
   the compiler cannot stop data races. Mutating a shared
   Vec/Map/String from two threads is a data race (undefined behavior);
-  channels, mutexes, and atomics are the safe paths. No async.
+  channels, mutexes, and atomics are the safe paths.
+- Async subset: `async fn` returns `Future<T>` and starts immediately; `await` inside an `async fn`, plus `std.async` spawn/sleep_ms/block_on/try_await/timeout/join_all/select. Thread-per-task (max 511 live tasks, no cancellation, a task panic exits the process, blocking IO blocks only that task's thread).
+  There is no event loop; `fn main`, `#[test]`, trait, and `extern`
+  functions cannot be `async`. `timeout`/`select` do not stop the
+  losing task.
 - Package manager subset: path + git dependencies only, no central
   registry, no version solver — a version-only dependency is an error.
 - Capability-style stdlib is represented by explicit `import std.file` etc.;
@@ -145,10 +162,10 @@ implemented and tested, a real documented subset, or listed as not-yet.
   fib/matmul/sort — no blanket "fastest" claim.
 - Pointer-pointer subtraction: cast to Int for pointer difference in this alpha.
 
-## Not yet (roadmap, not in v0.2.1-alpha)
+## Not yet (roadmap, not in v0.3.0-alpha)
 
 - Self-hosting Stage 2–3 — Stage 1 frontend (lexer/parser/checker in
-  Bone, `selfhost/`) passes 150/150 comparisons against Stage 0 across
+  Bone, `selfhost/`) passes 168/168 comparisons against Stage 0 across
   the documented test corpus (47 files); that finite corpus does not
   establish complete compiler equivalence, and the checker remains a
   documented subset, not yet a replacement for the complete Stage 0
@@ -156,10 +173,14 @@ implemented and tested, a real documented subset, or listed as not-yet.
   Cranelift, so Bone does not yet compile itself
 - Full inline assembly per target
 - Full comptime (arbitrary code at compile time)
-- Dynamic trait objects, async
-- TLS/https, HTTP/2, IPv6 DNS
+- Dynamic trait objects
+- Windows TLS backend, HTTP/2, IPv6 DNS, proxy/client-certificate/
+  revocation support for https
+- Async cancellation / event-loop executor (async today is
+  thread-per-task, max 511 live tasks)
 - Central package registry / version solver
-- Language server / editor tooling (see `docs/production-roadmap.md`)
+- LSP formatting/rename/references, package-dependency resolution in
+  the editor, Marketplace publishing (see `docs/production-roadmap.md`)
 - Windows ARM64 target (ARM64 here is Linux ARM64)
 - Borrow checker / lifetimes — this alpha uses heap values + allocator instead
 

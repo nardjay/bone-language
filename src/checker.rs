@@ -164,6 +164,10 @@ pub struct Checker {
     pub(crate) next_var: u32,
     pub(crate) scopes: Vec<HashMap<String, VarInfo>>,
     pub(crate) current_ret: Type,
+    /// True while checking an `async fn` body (await is allowed).
+    /// Cleared inside closures and default-argument expressions,
+    /// which are not async contexts.
+    pub(crate) current_async: bool,
     pub(crate) current_fn: String,
     pub(crate) current_module: String,
     pub(crate) generic_params: HashSet<String>,
@@ -197,6 +201,7 @@ pub fn check(program: &Program) -> BResult<Checked> {
         next_var: 1,
         scopes: Vec::new(),
         current_ret: Type::Unit,
+        current_async: false,
         current_fn: String::new(),
         current_module: String::new(),
         generic_params: HashSet::new(),
@@ -214,6 +219,14 @@ pub fn check(program: &Program) -> BResult<Checked> {
     // optionally returning Int (exit code) or Unit. Without this, a
     // wrong-typed parameter silently received the args vector pointer.
     if let Some(f) = c.functions.get(&(String::new(), "main".to_string())) {
+        if f.is_async {
+            return Err(Diagnostic::new(
+                f.span.clone(),
+                "E3125",
+                "fn main cannot be async",
+            )
+            .hint("keep fn main synchronous and wait for tasks with async.block_on(future)"));
+        }
         let bad_param = f.params.len() > 1
             || (f.params.len() == 1
                 && matches!(&f.params[0].ty, Some(t) if *t != Type::VecT(Box::new(Type::StringT))));
@@ -254,7 +267,7 @@ pub fn check(program: &Program) -> BResult<Checked> {
 
 const STD_MODULES: &[&str] = &[
     "math", "string", "list", "map", "file", "json", "time", "random", "test", "sys", "net",
-    "thread",
+    "thread", "async",
 ];
 
 /// Opaque handle types provided by std.net / std.thread. They are
@@ -266,13 +279,19 @@ const STD_MODULES: &[&str] = &[
 pub(crate) fn std_handle_type_arity(name: &str) -> Option<usize> {
     match name {
         "TcpStream" | "TcpListener" | "UdpSocket" | "Thread" | "Mutex" | "Atomic" => Some(0),
-        "Channel" => Some(1),
+        "Channel" | "Future" => Some(1),
         _ => None,
     }
 }
 
 pub(crate) fn std_handle_type(name: &str) -> Type {
     Type::Named(name.to_string(), vec![])
+}
+
+/// `Future<T>`: the handle an async fn call (or std.async spawn /
+/// sleep_ms) returns. Awaiting it yields the T.
+pub(crate) fn future_type(inner: Type) -> Type {
+    Type::Named("Future".to_string(), vec![inner])
 }
 
 /// Flatten an ident/field chain into path segments: `game.player` ->
@@ -977,7 +996,7 @@ impl Checker {
                         dotted,
                         "String" | "Int" | "Float" | "Bool" | "Char" | "Vec" | "Map" | "Option"
                             | "Result" | "Json" | "TcpStream" | "TcpListener" | "UdpSocket"
-                            | "Thread" | "Mutex" | "Atomic" | "Channel"
+                            | "Thread" | "Mutex" | "Atomic" | "Channel" | "Future"
                     )
                 {
                     Ok(dotted.to_string())
@@ -1136,6 +1155,11 @@ impl Checker {
                     let mut methods = methods.clone();
                     for m in &mut methods {
                         m.module = decl.module.clone();
+                        if m.is_async {
+                            return Err(Diagnostic::new(m.span.clone(), "E3125",
+                                format!("trait method '{}' cannot be async yet", m.name))
+                                .hint("declare it returning Future<T> and implement it with a plain fn that starts a task, or make it a free async fn"));
+                        }
                     }
                     self.traits.insert(
                         canon,
@@ -1162,6 +1186,11 @@ impl Checker {
                     }
                     let mut f = f.clone();
                     f.module = decl.module.clone();
+                    if f.is_async && f.attrs.iter().any(|a| a.name == "test") {
+                        return Err(Diagnostic::new(decl.span.clone(), "E3125",
+                            format!("#[test] fn {} cannot be async", f.name))
+                            .hint("keep the test synchronous and wait with async.block_on(future)"));
+                    }
                     if f.attrs.iter().any(|a| a.name == "test") {
                         let display = if decl.module.is_empty() {
                             f.name.clone()
@@ -1209,6 +1238,11 @@ impl Checker {
                     for f in fns {
                         let mut f = f.clone();
                         f.module = decl.module.clone();
+                        if f.is_async {
+                            return Err(Diagnostic::new(f.span.clone(), "E3125",
+                                format!("extern fn {} cannot be async", f.name))
+                                .hint("extern fns are plain C calls; wrap one in an async fn if it should run as a task"));
+                        }
                         // Duplicate extern declarations are checked after
                         // signature canonicalization below: same C symbol
                         // with the same signature is fine, a different
@@ -1530,6 +1564,11 @@ impl Checker {
         caller_module: &str,
         span: &Span,
     ) -> BResult<ConstVal> {
+        if f.is_async {
+            return Err(Diagnostic::new(span.clone(), "E3007",
+                format!("async fn {} cannot run at compile time", f.name))
+                .hint("comptime/const may call pure synchronous Bone functions only"));
+        }
         let mut env: HashMap<String, ConstVal> = HashMap::new();
         for (i, p) in f.params.iter().enumerate() {
             let v = if i < args.len() {
@@ -1701,6 +1740,7 @@ impl Checker {
         self.generic_params.extend(extra_generics.iter().cloned());
         let ret = f.ret.clone().unwrap_or(Type::Unit);
         self.current_ret = ret.clone();
+        self.current_async = f.is_async;
         self.scopes = vec![HashMap::new()];
         self.unsafe_depth = if f.is_unsafe { 1 } else { 0 };
         for p in f.params.clone() {
@@ -1733,7 +1773,12 @@ impl Checker {
                     }
                 };
                 if let Some(d) = &p.default {
-                    let dt = self.expr(d, Some(&ty))?;
+                    // Defaults run synchronously at the call site;
+                    // await is not allowed in them.
+                    let saved_async = std::mem::replace(&mut self.current_async, false);
+                    let dt = self.expr(d, Some(&ty));
+                    self.current_async = saved_async;
+                    let dt = dt?;
                     self.unify(&ty, &dt, &d.span, "in default argument")?;
                 }
                 self.declare(&p.name, ty, false, &p.span)?;

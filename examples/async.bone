@@ -1,0 +1,69 @@
+import std.async
+import std.time
+
+// Async/await in Bone.
+//
+//   bone run examples/async.bone
+//
+// Calling an async fn starts its task right away and returns a
+// Future<T>. Inside another async fn, `await future` waits for the
+// value; in plain fn main, async.block_on(future) does the waiting.
+//
+// Honest model: each task is a real OS thread (thread-per-task, the
+// same spawn std.thread uses). A task that sleeps or blocks on IO
+// blocks only its own thread, so the tasks below truly overlap.
+// There is no event loop. At most 511 tasks/threads can be live at
+// once; spawning past that is a clean panic, not a hang. Inside an
+// async fn prefer await; block_on/timeout/join_all/select wait by
+// blocking the current task's thread (other tasks still run).
+
+async fn square(n: Int) -> Int:
+    await async.sleep_ms(50)
+    return n * n
+
+async fn race(ms: Int, label: String) -> String:
+    await async.sleep_ms(ms)
+    return label
+
+async fn sum_squares() -> Int:
+    // All five tasks start here, before any await.
+    let mut futures: Vec<Future<Int>> = []
+    for n in 1..6:
+        futures.push(square(n))
+    let mut total = 0
+    for f in futures:
+        total += await f
+    return total
+
+fn main():
+    let start = time.now_ms()
+    let total = async.block_on(sum_squares())
+    let elapsed = time.now_ms() - start
+    println("sum of squares: {total}")
+    // Five 50ms sleeps overlapped, so this is far under 250ms.
+    println("concurrent: {elapsed < 200}")
+
+    // async.spawn runs any closure as a task; captures come along.
+    let base = 40
+    let spawned = async.spawn(|| base + 2)
+    println("spawned: {async.block_on(spawned)}")
+
+    // join_all collects futures in list order.
+    let joined = async.join_all([square(3), square(4)])
+    println("joined: {joined[0]} {joined[1]}")
+
+    // select takes the first future to finish. The loser keeps
+    // running and can still be awaited afterwards.
+    let slow = race(80, "slow")
+    let fast = race(10, "fast")
+    println("select winner: {async.select([slow, fast])}")
+    println("loser still finishes: {async.block_on(slow)}")
+
+    // timeout waits at most N ms and answers Option<T>. The task
+    // keeps running after a timeout.
+    let nap = async.sleep_ms(5000)
+    match async.timeout(nap, 30):
+        Some(_):
+            println("timeout: unexpected")
+        None:
+            println("timeout: none after 30ms")

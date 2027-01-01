@@ -37,7 +37,7 @@ fn fix_lines(e: &mut Expr, line: u32) {
             fix_lines(b, line);
         }
         ExprKind::Unary(_, a) | ExprKind::Field(a, _) | ExprKind::Try(a) | ExprKind::Ref(a, _)
-        | ExprKind::Deref(a) | ExprKind::Cast(a, _) => fix_lines(a, line),
+        | ExprKind::Deref(a) | ExprKind::Cast(a, _) | ExprKind::Await(a) => fix_lines(a, line),
         ExprKind::Call { callee, args } => {
             fix_lines(callee, line);
             for a in args {
@@ -320,7 +320,9 @@ impl Parser {
             let alias = if self.eat_kw("as") { Some(self.ident()?.0) } else { None };
             self.expect_newline()?;
             DeclKind::Import { path, alias, resolved: None }
-        } else if self.at_kw("fn") || (self.at_kw("unsafe") && self.peek_is_fn()) {
+        } else if self.at_kw("fn")
+            || ((self.at_kw("unsafe") || self.at_kw("async")) && self.peek_is_fn())
+        {
             DeclKind::Fn(self.fn_decl(attrs.clone(), pub_, true)?)
         } else if self.at_kw("struct") {
             self.bump();
@@ -471,8 +473,17 @@ impl Parser {
         Ok(Decl { kind, pub_, attrs, span, module: String::new() })
     }
 
+    /// True when the tokens ahead are fn modifiers (`unsafe`, `async`,
+    /// in either order) followed by `fn`.
     fn peek_is_fn(&self) -> bool {
-        matches!(self.tokens.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Ident(n)) if n == "fn")
+        let mut i = self.pos + 1;
+        loop {
+            match self.tokens.get(i).map(|t| &t.tok) {
+                Some(Tok::Ident(n)) if n == "unsafe" || n == "async" => i += 1,
+                Some(Tok::Ident(n)) => return n == "fn",
+                _ => return false,
+            }
+        }
     }
 
     fn expect_indent(&mut self) -> BResult<()> {
@@ -558,7 +569,27 @@ impl Parser {
 
     fn fn_decl(&mut self, attrs: Vec<Attribute>, is_pub: bool, body_required: bool) -> BResult<FnDecl> {
         let span = self.span();
-        let is_unsafe = self.eat_kw("unsafe");
+        // Modifiers in either order: `async fn`, `unsafe fn`,
+        // `async unsafe fn`, `unsafe async fn`. Each at most once.
+        let mut is_unsafe = false;
+        let mut is_async = false;
+        loop {
+            if self.at_kw("unsafe") {
+                if is_unsafe {
+                    return Err(self.err_here("'unsafe' is written twice on this fn"));
+                }
+                is_unsafe = true;
+                self.bump();
+            } else if self.at_kw("async") {
+                if is_async {
+                    return Err(self.err_here("'async' is written twice on this fn"));
+                }
+                is_async = true;
+                self.bump();
+            } else {
+                break;
+            }
+        }
         if !self.eat_kw("fn") {
             return Err(self.err_here(&format!("expected 'fn', found {}", self.describe())));
         }
@@ -607,6 +638,7 @@ impl Parser {
             ret,
             body,
             is_unsafe,
+            is_async,
             is_pub,
             attrs,
             span,
@@ -1085,6 +1117,7 @@ impl Parser {
             ("Char", 0) => Type::Char,
             ("Byte", 0) => Type::Byte,
             ("Json", 0) => Type::Json,
+            ("Unit", 0) => Type::Unit,
             ("Vec", 1) => Type::VecT(Box::new(args.into_iter().next().unwrap())),
             ("Map", 2) => {
                 let mut it = args.into_iter();
@@ -1222,6 +1255,13 @@ impl Parser {
 
     fn unary_inner(&mut self) -> BResult<Expr> {
         let span = self.span();
+        if self.at_kw("await") {
+            self.bump();
+            let e = self.unary()?;
+            // Note: `await load()?` parses as await (load()?) and is a
+            // type error; write `(await load())?` for Result futures.
+            return Ok(Expr::new(ExprKind::Await(Box::new(e)), span));
+        }
         if self.at_kw("not") {
             self.bump();
             let e = self.unary()?;

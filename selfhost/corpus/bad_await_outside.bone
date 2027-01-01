@@ -1,0 +1,7 @@
+import std.async
+
+async fn work() -> Int:
+    return 1
+
+fn main():
+    println(await work())

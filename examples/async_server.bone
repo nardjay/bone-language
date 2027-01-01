@@ -1,0 +1,52 @@
+import std.async
+import std.net
+
+// Async TCP echo server with several clients at once.
+//
+//   bone run examples/async_server.bone
+//
+// The accept loop is an async task; every accepted connection gets
+// its own async handler task. tcp_read blocks, but it blocks only
+// that handler's thread (thread-per-task), so one slow client never
+// stalls the others. To keep the example self-contained and quick
+// to verify, main also runs three client tasks against the server
+// and then exits; a real server would loop forever instead of
+// serving a fixed count.
+
+async fn handle(conn: TcpStream) -> String:
+    let data = net.tcp_read(conn, 1024).unwrap_or("")
+    net.tcp_write(conn, "echo:" + data).unwrap()
+    net.tcp_close(conn)
+    return data
+
+async fn serve(listener: TcpListener, count: Int) -> Int:
+    let mut handlers: Vec<Future<String>> = []
+    for _ in 0..count:
+        let conn = net.tcp_accept(listener).unwrap()
+        handlers.push(handle(conn))
+    let mut served = 0
+    for h in handlers:
+        await h
+        served += 1
+    return served
+
+async fn client(port: Int, id: Int, delay_ms: Int) -> String:
+    await async.sleep_ms(delay_ms)
+    let conn = net.tcp_connect("127.0.0.1", port).unwrap()
+    net.tcp_write(conn, "client {id}").unwrap()
+    let reply = net.tcp_read(conn, 1024).unwrap()
+    net.tcp_close(conn)
+    return reply
+
+fn main():
+    let listener = net.tcp_listen(0).unwrap()
+    let port = net.listener_port(listener)
+    println("listening on {port}")
+    let server = serve(listener, 3)
+    // Clients connect out of order (delays 30/10/20ms); join_all
+    // still reports their replies in list order.
+    let replies = async.join_all([client(port, 1, 30), client(port, 2, 10), client(port, 3, 20)])
+    for reply in replies:
+        println(reply)
+    println("served {async.block_on(server)} client(s)")
+    net.listener_close(listener)

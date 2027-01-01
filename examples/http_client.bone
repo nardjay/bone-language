@@ -1,7 +1,9 @@
 import std.net
 import std.sys
 
-// A tiny plain-HTTP client (no https: there is no TLS yet).
+// A tiny plain-HTTP client. (https:// also works in http_get on
+// Linux — see examples/https_client.bone; this one stays plain
+// http:// for the localhost server pair.)
 //
 //   bone run examples/http_client.bone -- http://127.0.0.1:8080/
 //   bone run examples/http_client.bone -- http://example.com/

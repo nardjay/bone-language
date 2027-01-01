@@ -417,6 +417,10 @@ impl<'a> FnGen<'a> {
                 let ty = self.cg.checked.ann.sizeof_types.get(&e.id).unwrap_or(ty);
                 Ok(self.const_i64(b, self.cg.layout_align(ty)))
             }
+            ExprKind::Await(inner) => {
+                let fut = self.expr(b, inner)?;
+                self.async_helper_call(b, "bone_async_await", &[fut])
+            }
             ExprKind::Call { callee, args } => self.call_gen(b, e, callee, args),
             ExprKind::Method { recv, name, args } => self.method_gen(b, e, recv, name, args),
         }
@@ -1131,6 +1135,9 @@ impl<'a> FnGen<'a> {
                 self.call_rt(b, "bone_rt_str_concat", &[acc, close])
             }
             Type::Named(name, args) => {
+                if name == "Future" {
+                    return self.string_ptr(b, "<Future>");
+                }
                 if let Some(info) = self.cg.checked.structs.get(name).cloned() {
                     let mut acc = self.string_ptr(b, &format!("{}(", display_type_name(name)))?;
                     for (i, (fname, fty, _)) in info.fields.iter().enumerate() {

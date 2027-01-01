@@ -2,19 +2,19 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Examples — Bone</title>
-<meta name="description" content="Real Bone examples: hello, player, calculator, sorting, JSON, files, unsafe, modules, a text game, HTTP server/client, and threads — with verified output.">
+<meta name="description" content="Real Bone examples: hello, player, calculator, sorting, JSON, files, unsafe, modules, a text game, HTTP/HTTPS server/client, threads, and async — with verified output.">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/assets/style.css?v=6"></head>
+<link rel="stylesheet" href="/assets/style.css?v=7"></head>
 <body><a class="skip-link" href="#main">Skip to content</a>
 <header class="site-header"><div class="header-inner">
-<a class="brand" href="/" aria-label="Bone — home"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone <span class="brand-version">v0.2.1 alpha</span></a>
+<a class="brand" href="/" aria-label="Bone — home"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone <span class="brand-version">v0.3.0 alpha</span></a>
 <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav"><span class="nav-toggle-icon" aria-hidden="true"></span> Menu</button>
 <nav class="site-nav" id="site-nav" aria-label="Main"><ul class="nav-list"><li><a class="nav-link" href="/">Home</a></li><li><a class="nav-link" href="/download">Download</a></li><li><a class="nav-link" href="/learn">Learn</a></li><li><a class="nav-link" href="/docs">Docs</a></li><li><a class="nav-link" href="/examples">Examples</a></li><li><a class="nav-link" href="https://github.com/nardjay/bone-language">GitHub</a></li></ul></nav>
 </div></header><main id="main"><section class="section"><div class="container docs-layout">
-<aside class="docs-sidebar"><p class="docs-sidebar-title">Examples</p><ul class="docs-nav"><li><a href="#hello-bone">hello.bone</a></li><li><a href="#player-bone">player.bone</a></li><li><a href="#calculator-bone">calculator.bone</a></li><li><a href="#sorting-bone">sorting.bone</a></li><li><a href="#json_demo-bone">json_demo.bone</a></li><li><a href="#file_tool-bone">file_tool.bone</a></li><li><a href="#madaya-bone">madaya.bone</a></li><li><a href="#modules_main-bone">modules_main.bone</a></li><li><a href="#greeter-bone">greeter.bone</a></li><li><a href="#text_game-bone">text_game.bone</a></li><li><a href="#http_server-bone">http_server.bone</a></li><li><a href="#http_client-bone">http_client.bone</a></li><li><a href="#threads-bone">threads.bone</a></li></ul></aside>
+<aside class="docs-sidebar"><p class="docs-sidebar-title">Examples</p><ul class="docs-nav"><li><a href="#hello-bone">hello.bone</a></li><li><a href="#player-bone">player.bone</a></li><li><a href="#calculator-bone">calculator.bone</a></li><li><a href="#sorting-bone">sorting.bone</a></li><li><a href="#json_demo-bone">json_demo.bone</a></li><li><a href="#file_tool-bone">file_tool.bone</a></li><li><a href="#madaya-bone">madaya.bone</a></li><li><a href="#modules_main-bone">modules_main.bone</a></li><li><a href="#greeter-bone">greeter.bone</a></li><li><a href="#text_game-bone">text_game.bone</a></li><li><a href="#http_server-bone">http_server.bone</a></li><li><a href="#http_client-bone">http_client.bone</a></li><li><a href="#threads-bone">threads.bone</a></li><li><a href="#https_client-bone">https_client.bone</a></li><li><a href="#async-bone">async.bone</a></li><li><a href="#async_server-bone">async_server.bone</a></li></ul></aside>
 <div class="docs-content prose">
 <p class="eyebrow">Examples</p><h1>Examples from the repo</h1>
-<p>Real files from <code>examples/</code> in the <a href="https://github.com/nardjay/bone-language">repository</a>, each compiled and run with Bone v0.2.1-alpha. Outputs are exact captures.</p>
+<p>Real files from <code>examples/</code> in the <a href="https://github.com/nardjay/bone-language">repository</a>, Outputs are exact captures (async examples verified with Bone v0.3.0-alpha; https_client output depends on the URL).</p>
 <section class="doc-section" id="hello-bone"><h2>hello.bone</h2>
 <p>Hello world.</p><p><code>bone run examples/hello.bone</code></p>
 <div class="code-block"><div class="code-header"><span class="code-title">examples/hello.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">fn main():
@@ -175,7 +175,7 @@ fn main():
             println("lower")</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">Guess a number 1..100
 guess: bye   (with immediate EOF; interactive otherwise)</code></pre></div></section>
 <section class="doc-section" id="http_server-bone"><h2>http_server.bone</h2>
-<p>Plain-HTTP server on localhost with <code>std.net</code> TCP: listen, accept one request, reply, close. No TLS — plain HTTP only. Run it, then run <code>http_client.bone</code> in another terminal.</p><p><code>bone run examples/http_server.bone</code></p>
+<p>Plain-HTTP server on localhost with <code>std.net</code> TCP: listen, accept one request, reply, close. (This demo server is plain HTTP; for TLS see <a href="#https_client-bone">https_client.bone</a>.) Run it, then run <code>http_client.bone</code> in another terminal.</p><p><code>bone run examples/http_server.bone</code></p>
 <div class="code-block"><div class="code-header"><span class="code-title">examples/http_server.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">import std.net
 
 fn main():
@@ -190,7 +190,7 @@ fn main():
     net.tcp_close(stream)
     net.listener_close(listener)</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">listening on 8080
 got request: GET / HTTP/1.1 ...   (the client's request line and headers)</code></pre></div></section><section class="doc-section" id="http_client-bone"><h2>http_client.bone</h2>
-<p>Plain-HTTP GET with <code>std.net</code>. A non-2xx status is <code>Err</code>, and <code>https://</code> URLs are not supported yet (no TLS). Start <code>http_server.bone</code> first.</p><p><code>bone run examples/http_client.bone</code></p>
+<p>Plain-HTTP GET with <code>std.net</code> against the localhost server. A non-2xx status is <code>Err</code>. (<code>https://</code> URLs also work in <code>http_get</code> on Linux — see <a href="#https_client-bone">https_client.bone</a>.) Start <code>http_server.bone</code> first.</p><p><code>bone run examples/http_client.bone</code></p>
 <div class="code-block"><div class="code-header"><span class="code-title">examples/http_client.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">import std.net
 
 fn main():
@@ -207,10 +207,167 @@ fn main():
     thread.join(handle)
     let counter = thread.atomic_new(0)
     println(thread.atomic_add(counter, 1))</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">42
-1</code></pre></div></section>
+1</code></pre></div></section><section class="doc-section" id="https_client-bone"><h2>https_client.bone</h2>
+<p>HTTPS GET with <code>std.net</code>. <code>https://</code> works on Linux via the system <code>openssl</code> command (OpenSSL &gt;= 1.1.1, e.g. <code>/usr/bin/openssl</code> — the command, not libssl alone); certificate + hostname verification is always on (system CA store, or <code>BONE_CA_BUNDLE</code> / <code>SSL_CERT_FILE</code> override; no way to disable it), TLS &gt;= 1.2, one <code>openssl</code> process per request. On Windows https returns an honest <code>Err</code> (no TLS backend yet). No proxy, client certificates, or revocation. Output depends on the URL, so no captured output is shown — run it (needs network + the system <code>openssl</code> command).</p><p><code>bone run examples/https_client.bone -- https://example.com/</code></p>
+<div class="code-block"><div class="code-header"><span class="code-title">examples/https_client.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">import std.net
+import std.sys
+
+// A tiny HTTPS client. Certificate verification is always on:
+// the system CA store is used by default, or the PEM bundle in
+// the BONE_CA_BUNDLE (else SSL_CERT_FILE) environment variable.
+//
+//   bone run examples/https_client.bone -- https://example.com/
+//   BONE_CA_BUNDLE=my-ca.pem bone run examples/https_client.bone -- https://localhost:8443/
+//
+// Linux only for now (system OpenSSL provides TLS); on Windows
+// https returns an Err. Prints the response body. On error
+// (including a bad/self-signed certificate or non-2xx status) it
+// prints the error and exits with code 1.
+
+fn main(args: Vec&lt;String&gt;):
+    let url = args[0] if args.len() &gt; 0 else &quot;https://example.com/&quot;
+    match net.http_get(url):
+        Ok(body):
+            print(body)
+        Err(e):
+            eprintln(&quot;error: {e}&quot;)
+            sys.exit(1)</code></pre></div></section><section class="doc-section" id="async-bone"><h2>async.bone</h2>
+<p>Async/await with <code>std.async</code>: overlapping tasks, spawn, join_all, select, timeout. <code>async fn</code> returns <code>Future&lt;T&gt;</code> and starts immediately; <code>await</code> inside an <code>async fn</code>, plus <code>std.async</code> spawn/sleep_ms/block_on/try_await/timeout/join_all/select. Thread-per-task: max 511 live tasks, no cancellation, a task panic exits the process, blocking IO blocks only that task's thread.</p><p><code>bone run examples/async.bone</code></p>
+<div class="code-block"><div class="code-header"><span class="code-title">examples/async.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">import std.async
+import std.time
+
+// Async/await in Bone.
+//
+//   bone run examples/async.bone
+//
+// Calling an async fn starts its task right away and returns a
+// Future&lt;T&gt;. Inside another async fn, `await future` waits for the
+// value; in plain fn main, async.block_on(future) does the waiting.
+//
+// Honest model: each task is a real OS thread (thread-per-task, the
+// same spawn std.thread uses). A task that sleeps or blocks on IO
+// blocks only its own thread, so the tasks below truly overlap.
+// There is no event loop. At most 511 tasks/threads can be live at
+// once; spawning past that is a clean panic, not a hang. Inside an
+// async fn prefer await; block_on/timeout/join_all/select wait by
+// blocking the current task&#x27;s thread (other tasks still run).
+
+async fn square(n: Int) -&gt; Int:
+    await async.sleep_ms(50)
+    return n * n
+
+async fn race(ms: Int, label: String) -&gt; String:
+    await async.sleep_ms(ms)
+    return label
+
+async fn sum_squares() -&gt; Int:
+    // All five tasks start here, before any await.
+    let mut futures: Vec&lt;Future&lt;Int&gt;&gt; = []
+    for n in 1..6:
+        futures.push(square(n))
+    let mut total = 0
+    for f in futures:
+        total += await f
+    return total
+
+fn main():
+    let start = time.now_ms()
+    let total = async.block_on(sum_squares())
+    let elapsed = time.now_ms() - start
+    println(&quot;sum of squares: {total}&quot;)
+    // Five 50ms sleeps overlapped, so this is far under 250ms.
+    println(&quot;concurrent: {elapsed &lt; 200}&quot;)
+
+    // async.spawn runs any closure as a task; captures come along.
+    let base = 40
+    let spawned = async.spawn(|| base + 2)
+    println(&quot;spawned: {async.block_on(spawned)}&quot;)
+
+    // join_all collects futures in list order.
+    let joined = async.join_all([square(3), square(4)])
+    println(&quot;joined: {joined[0]} {joined[1]}&quot;)
+
+    // select takes the first future to finish. The loser keeps
+    // running and can still be awaited afterwards.
+    let slow = race(80, &quot;slow&quot;)
+    let fast = race(10, &quot;fast&quot;)
+    println(&quot;select winner: {async.select([slow, fast])}&quot;)
+    println(&quot;loser still finishes: {async.block_on(slow)}&quot;)
+
+    // timeout waits at most N ms and answers Option&lt;T&gt;. The task
+    // keeps running after a timeout.
+    let nap = async.sleep_ms(5000)
+    match async.timeout(nap, 30):
+        Some(_):
+            println(&quot;timeout: unexpected&quot;)
+        None:
+            println(&quot;timeout: none after 30ms&quot;)</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">sum of squares: 55
+concurrent: true
+spawned: 42
+joined: 9 16
+select winner: fast
+loser still finishes: slow
+timeout: none after 30ms</code></pre></div></section><section class="doc-section" id="async_server-bone"><h2>async_server.bone</h2>
+<p>Async TCP echo server: an accept task plus one handler task per client (blocking reads block only that handler's thread). The port is ephemeral, so yours will differ.</p><p><code>bone run examples/async_server.bone</code></p>
+<div class="code-block"><div class="code-header"><span class="code-title">examples/async_server.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">import std.async
+import std.net
+
+// Async TCP echo server with several clients at once.
+//
+//   bone run examples/async_server.bone
+//
+// The accept loop is an async task; every accepted connection gets
+// its own async handler task. tcp_read blocks, but it blocks only
+// that handler&#x27;s thread (thread-per-task), so one slow client never
+// stalls the others. To keep the example self-contained and quick
+// to verify, main also runs three client tasks against the server
+// and then exits; a real server would loop forever instead of
+// serving a fixed count.
+
+async fn handle(conn: TcpStream) -&gt; String:
+    let data = net.tcp_read(conn, 1024).unwrap_or(&quot;&quot;)
+    net.tcp_write(conn, &quot;echo:&quot; + data).unwrap()
+    net.tcp_close(conn)
+    return data
+
+async fn serve(listener: TcpListener, count: Int) -&gt; Int:
+    let mut handlers: Vec&lt;Future&lt;String&gt;&gt; = []
+    for _ in 0..count:
+        let conn = net.tcp_accept(listener).unwrap()
+        handlers.push(handle(conn))
+    let mut served = 0
+    for h in handlers:
+        await h
+        served += 1
+    return served
+
+async fn client(port: Int, id: Int, delay_ms: Int) -&gt; String:
+    await async.sleep_ms(delay_ms)
+    let conn = net.tcp_connect(&quot;127.0.0.1&quot;, port).unwrap()
+    net.tcp_write(conn, &quot;client {id}&quot;).unwrap()
+    let reply = net.tcp_read(conn, 1024).unwrap()
+    net.tcp_close(conn)
+    return reply
+
+fn main():
+    let listener = net.tcp_listen(0).unwrap()
+    let port = net.listener_port(listener)
+    println(&quot;listening on {port}&quot;)
+    let server = serve(listener, 3)
+    // Clients connect out of order (delays 30/10/20ms); join_all
+    // still reports their replies in list order.
+    let replies = async.join_all([client(port, 1, 30), client(port, 2, 10), client(port, 3, 20)])
+    for reply in replies:
+        println(reply)
+    println(&quot;served {async.block_on(server)} client(s)&quot;)
+    net.listener_close(listener)</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">listening on &lt;ephemeral port&gt;
+echo:client 1
+echo:client 2
+echo:client 3
+served 3 client(s)</code></pre></div></section>
 </div></div></section></main><footer class="site-footer"><div class="footer-inner">
 <div><p class="footer-brand"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone</p>
-<p class="footer-note">A statically typed language that compiles straight to native machine code. Currently v0.2.1 alpha — experimental, not production-ready.</p></div>
+<p class="footer-note">A statically typed language that compiles straight to native machine code. Currently v0.3.0 alpha — experimental, not production-ready.</p></div>
 <nav aria-label="Footer"><ul class="footer-links"><li><a href="/">Home</a></li><li><a href="/download">Download</a></li><li><a href="/learn">Learn</a></li><li><a href="/docs">Docs</a></li><li><a href="/examples">Examples</a></li><li><a href="https://github.com/nardjay/bone-language">GitHub</a></li></ul></nav></div>
 <div class="container"><p class="footer-legal">Bone is an independent open-source project. MIT, as declared in Cargo.toml. Note: an older “Bone Lisp” exists, so publishing or selling as just “Bone” may conflict; personal use is fine.</p></div></footer>
-<script src="/assets/app.js?v=6" defer></script></body></html>
+<script src="/assets/app.js?v=7" defer></script></body></html>

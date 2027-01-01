@@ -171,9 +171,21 @@ the allocator and RNG also initialise lazily, so init is idempotent.
   no-op. Double-free / foreign pointer is undefined.
 - Threading (v0.2.0-alpha): allocator, printing, stdin, and RNG are
   internally locked; `std.thread` provides spawn/join, channels,
-  mutexes, and atomics; `std.net` provides TCP/UDP/HTTP (plain HTTP,
-  no TLS). Mutating a shared Vec/Map/String across threads is a data
+  mutexes, and atomics; `std.net` provides TCP/UDP/HTTP/HTTPS.
+  Mutating a shared Vec/Map/String across threads is a data
   race — channel/mutex/atomic are the safe paths.
+- Async (v0.3.0-alpha): `async fn` / `std.async` tasks run
+  thread-per-task on the same OS-thread spawn as `std.thread`
+  (max 511 live tasks, no cancellation, a task panic exits the
+  process, blocking IO blocks only that task's thread).
+- TLS (v0.3.0-alpha): `https://` in `http_get`/`http_post` on Linux
+  spawns the system `openssl` command (OpenSSL >= 1.1.1, looked up at
+  absolute paths such as `/usr/bin/openssl` — the command, not libssl
+  alone) once per request. Certificate + hostname verification is
+  always on (system CA store, or `BONE_CA_BUNDLE` else
+  `SSL_CERT_FILE` PEM bundle; no way to disable), TLS >= 1.2. On
+  Windows https returns an honest `Err` (no TLS backend yet). No
+  proxy, client certificates, or revocation checking.
 
 ### Strings
 

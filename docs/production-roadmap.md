@@ -1,7 +1,7 @@
 # Bone — production roadmap
 
 What Bone still needs before anyone should call it production-ready.
-Current state: **v0.2.1-alpha** — early alpha, experimental; syntax,
+Current state: **v0.3.0-alpha** — early alpha, experimental; syntax,
 stdlib, and behavior may still change. This file is the honest gap
 list, not a schedule. Nothing here is promised for a specific version.
 
@@ -27,10 +27,23 @@ list, not a schedule. Nothing here is promised for a specific version.
 
 ## Standard library
 
-- **TLS/https** for `std.net` (today plain HTTP only, non-2xx = `Err`),
-  HTTP/2, connection pooling, IPv6 DNS (`resolve` is IPv4 today).
-- **Async** (keywords reserved; threads + channels are the current
-  concurrency model).
+Done in v0.3.0-alpha, with limits that remain on this list:
+
+- **TLS/https — done with limits.** `std.net` `http_get`/`http_post`
+  accept `https://` on Linux via the system `openssl` command
+  (OpenSSL >= 1.1.1, e.g. `/usr/bin/openssl`; libssl alone is not
+  enough), certificate + hostname verification always on (system CA,
+  or `BONE_CA_BUNDLE` / `SSL_CERT_FILE` override, no disable),
+  TLS >= 1.2, one `openssl` process per request. Still needed: a
+  Windows TLS backend (https returns `Err` there today), proxy /
+  client-certificate / revocation support, HTTP/2, connection
+  pooling, IPv6 DNS (`resolve` is IPv4 today).
+- **Async — done with limits.** `async fn` -> `Future<T>` (starts
+  immediately), `await`, and `std.async`
+  spawn/sleep_ms/block_on/try_await/timeout/join_all/select.
+  Still needed: cancellation and/or an event-loop executor — today it
+  is thread-per-task (max 511 live tasks, no cancellation, a task
+  panic exits the process, blocking IO blocks that task's thread).
 - More stdlib surface generally (process spawning, dates/times beyond
   `std.time`, crypto primitives) — added only as real implementations,
   never stubs.
@@ -41,9 +54,13 @@ list, not a schedule. Nothing here is promised for a specific version.
   dependencies only; version-only dependencies error). Needs hosting,
   publishing/auth, yank/advisory policy, and supply-chain checks
   beyond the current `bone.lock` checksums. See `package-manager.md`.
-- **Language server (LSP)** and editor tooling: completion, go-to-def,
-  inline diagnostics (`bone check --json` is the current machine
-  interface for tools/AI).
+- **Language server (LSP) — done with limits.** `bone lsp` (stdio)
+  provides diagnostics, hover, completion, go-to-definition, and
+  document symbols; the VS Code extension lives in `editors/vscode/`.
+  Still needed: Marketplace publishing (not published; `npm install`
+  needed today), package-dependency resolution in the editor,
+  multiple diagnostics at once (one error at a time today),
+  formatting/rename/references/semantic tokens.
 - Debugger support, profiler, coverage for `bone test`.
 
 ## Verification and release
@@ -61,7 +78,7 @@ list, not a schedule. Nothing here is promised for a specific version.
 - Independent security audit and a sustained fuzzing campaign (local
   fuzz/robustness harnesses exist; see `../SECURITY.md`).
 - Benchmarks are now published with methodology and caveats
-  (`../benchmarks/RESULTS.md`, v0.2.1-alpha); keep them current and
+  (`../benchmarks/RESULTS.md`, measured at v0.2.1-alpha); keep them current and
   honest as the compiler changes, and rerun on idle hardware before
   quoting. Broader/real-world workloads and other targets are still
   unbenchmarked.
