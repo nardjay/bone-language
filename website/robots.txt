@@ -1,0 +1,7 @@
+# Bone website
+# NOTE: placeholder domain — update if the site moves off
+# bone-language.vercel.app (also update sitemap.xml).
+User-agent: *
+Allow: /
+
+Sitemap: https://bone-language.vercel.app/sitemap.xml

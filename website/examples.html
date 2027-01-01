@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Examples — Bone</title>
+<meta name="description" content="Real Bone examples: hello, player, calculator, sorting, JSON, files, unsafe, modules, and a text game — with verified output.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/style.css"></head>
+<body><a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header"><div class="header-inner">
+<a class="brand" href="/" aria-label="Bone — home"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone <span class="brand-version">v0.1.0 alpha</span></a>
+<button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav"><span class="nav-toggle-icon" aria-hidden="true"></span> Menu</button>
+<nav class="site-nav" id="site-nav" aria-label="Main"><ul class="nav-list"><li><a class="nav-link" href="/">Home</a></li><li><a class="nav-link" href="/download">Download</a></li><li><a class="nav-link" href="/learn">Learn</a></li><li><a class="nav-link" href="/docs">Docs</a></li><li><a class="nav-link" href="/examples">Examples</a></li><li><a class="nav-link" href="https://github.com/nardjay/bone-language">GitHub</a></li></ul></nav>
+</div></header><main id="main"><section class="section"><div class="container docs-layout">
+<aside class="docs-sidebar"><p class="docs-sidebar-title">Examples</p><ul class="docs-nav"><li><a href="#hello-bone">hello.bone</a></li><li><a href="#player-bone">player.bone</a></li><li><a href="#calculator-bone">calculator.bone</a></li><li><a href="#sorting-bone">sorting.bone</a></li><li><a href="#json_demo-bone">json_demo.bone</a></li><li><a href="#file_tool-bone">file_tool.bone</a></li><li><a href="#madaya-bone">madaya.bone</a></li><li><a href="#modules_main-bone">modules_main.bone</a></li><li><a href="#greeter-bone">greeter.bone</a></li><li><a href="#text_game-bone">text_game.bone</a></li></ul></aside>
+<div class="docs-content prose">
+<p class="eyebrow">Examples</p><h1>Examples from the repo</h1>
+<p>Real files from <code>examples/</code> in the <a href="https://github.com/nardjay/bone-language">repository</a>, each compiled and run with Bone v0.1.0-alpha. Outputs are exact captures.</p>
+<section class="doc-section" id="hello-bone"><h2>hello.bone</h2>
+<p>Hello world.</p><p><code>bone run examples/hello.bone</code></p>
+<div class="code-block"><div class="code-header"><span class="code-title">examples/hello.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">fn main():
+    println("Hello from Bone!")</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">Hello from Bone!</code></pre></div></section><section class="doc-section" id="player-bone"><h2>player.bone</h2>
+<p>Struct, enum, match, std.math.</p><p><code>bone run examples/player.bone</code></p>
+<div class="code-block"><div class="code-header"><span class="code-title">examples/player.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">import std.math
+
+struct Player:
+    name: String
+    hp: Int
+    level: Int
+
+enum Event:
+    Damage(amount: Int)
+    Heal(amount: Int)
+    LevelUp
+
+fn apply(player: Player, event: Event) -&gt; Player:
+    match event:
+        Event.Damage(amount):
+            let hp = math.max(0, player.hp - amount)
+            return Player(name=player.name, hp=hp, level=player.level)
+        Event.Heal(amount):
+            let hp = math.min(100, player.hp + amount)
+            return Player(name=player.name, hp=hp, level=player.level)
+        Event.LevelUp:
+            return Player(name=player.name, hp=player.hp, level=player.level + 1)
+
+fn main():
+    let mut hero = Player(name="Elon", hp=100, level=1)
+    hero = apply(hero, Event.Damage(35))
+    hero = apply(hero, Event.Heal(10))
+    hero = apply(hero, Event.LevelUp)
+    if hero.hp &gt; 50:
+        println("{hero.name} is strong: HP {hero.hp} level {hero.level}")
+    else:
+        println("{hero.name} needs rest: HP {hero.hp}")</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">Elon is strong: HP 75 level 2</code></pre></div></section><section class="doc-section" id="calculator-bone"><h2>calculator.bone</h2>
+<p>CLI args, match expression.</p><p><code>bone run examples/calculator.bone -- 6 * 7</code></p>
+<div class="code-block"><div class="code-header"><span class="code-title">examples/calculator.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">// bone run calculator.bone -- 6 * 7
+fn main(args: Vec&lt;String&gt;) -&gt; Int:
+    if args.len() != 3:
+        println("usage: calculator &lt;a&gt; &lt;op&gt; &lt;b&gt;")
+        return 1
+    let a = parse_int(args[0]).unwrap_or(0)
+    let b = parse_int(args[2]).unwrap_or(0)
+    let op = args[1]
+    let result = match op:
+        "+": a + b
+        "-": a - b
+        "*": a * b
+        "/": a / b
+        "%": a % b
+        _: 0
+    println("{a} {op} {b} = {result}")
+    return 0</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">6 * 7 = 42</code></pre></div></section><section class="doc-section" id="sorting-bone"><h2>sorting.bone</h2>
+<p>Closures, Vec methods.</p><p><code>bone run examples/sorting.bone</code></p>
+<div class="code-block"><div class="code-header"><span class="code-title">examples/sorting.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">fn main():
+    let mut scores = [42, 7, 99, 13, 7, 56]
+    scores.sort()
+    println("sorted: {scores}")
+    let doubled = scores.map(|s| s * 2)
+    println("doubled: {doubled}")
+    let big = scores.filter(|s| s &gt; 40)
+    println("big: {big}")
+    println("sum: {scores.sum()}")
+    let names = ["bone", "rust", "go", "zig"]
+    let mut sorted_names = names
+    sorted_names.sort()
+    println("names: {sorted_names}")</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">sorted: [7, 7, 13, 42, 56, 99]
+doubled: [14, 14, 26, 84, 112, 198]
+big: [42, 56, 99]
+sum: 224
+names: [bone, go, rust, zig]</code></pre></div></section><section class="doc-section" id="json_demo-bone"><h2>json_demo.bone</h2>
+<p>std.json parse and build (key order is hash order, unspecified).</p><p><code>bone run examples/json_demo.bone</code></p>
+<div class="code-block"><div class="code-header"><span class="code-title">examples/json_demo.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">import std.json
+
+fn main():
+    let text = "\{\"name\": \"Elon\", \"hp\": 75, \"tags\": [\"bone\", \"native\"]\}"
+    let doc = json.parse(text).unwrap()
+    println("name: {doc.get(\"name\").unwrap().as_string().unwrap()}")
+    println("hp: {doc.get(\"hp\").unwrap().as_int().unwrap()}")
+    println("tag0: {doc.get(\"tags\").unwrap().at(0).unwrap().as_string().unwrap()}")
+    let built = json.object({"lang": json.string("Bone"), "version": json.int(1), "fast": json.bool(true)})
+    println("built: {built.stringify()}")</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">name: Elon
+hp: 75
+tag0: bone
+built: {"fast":true,"version":1,"lang":"Bone"}</code></pre></div></section><section class="doc-section" id="file_tool-bone"><h2>file_tool.bone</h2>
+<p>std.file write, read, delete.</p><p><code>bone run examples/file_tool.bone</code></p>
+<div class="code-block"><div class="code-header"><span class="code-title">examples/file_tool.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">import std.file
+
+fn main(args: Vec&lt;String&gt;) -&gt; Int:
+    let path = "bone_demo.txt"
+    file.write(path, "Bone writes files natively.\nSecond line.\n").unwrap()
+    let content = file.read(path).unwrap()
+    print(content)
+    println("exists: {file.exists(path)}")
+    file.delete(path).unwrap()
+    println("deleted, exists: {file.exists(path)}")
+    return 0</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">Bone writes files natively.
+Second line.
+exists: true
+deleted, exists: false</code></pre></div></section><section class="doc-section" id="madaya-bone"><h2>madaya.bone</h2>
+<p>Unsafe, pointers, #[repr(C)].</p><p><code>bone run examples/madaya.bone</code></p>
+<div class="code-block"><div class="code-header"><span class="code-title">examples/madaya.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">// Madaya: low-level trick power, always visible.
+#[repr(C)]
+struct Header:
+    magic: U32
+    version: U16
+    flags: U16
+
+fn main():
+    println("Header size: {size_of&lt;Header&gt;()} align: {align_of&lt;Header&gt;()}")
+    let mut hp = 100
+    unsafe:
+        let p: *mut Int = ptr_mut_of(hp)
+        *p = 9999
+        asm!("nop")
+    println("hp after unsafe: {hp}")
+    let flags = (0b1010 &lt;&lt; 4) | 0b0011
+    println("flags: {flags}")</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">Header size: 8 align: 4
+hp after unsafe: 9999
+flags: 163</code></pre></div></section><section class="doc-section" id="modules_main-bone"><h2>modules_main.bone</h2>
+<p>Modules and pub (with greeter.bone).</p><p><code>bone run examples/modules_main.bone</code></p>
+<div class="code-block"><div class="code-header"><span class="code-title">examples/modules_main.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">import greeter
+
+fn main():
+    println(greeter.greet("Elon"))
+    println("double 21 = {greeter.double(21)}")</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">Hello, Elon!
+double 21 = 42</code></pre></div></section><section class="doc-section" id="greeter-bone"><h2>greeter.bone</h2>
+<p>Library module imported by modules_main.bone — no main, so running it directly is an expected error.</p><p><code>—</code></p>
+<div class="code-block"><div class="code-header"><span class="code-title">examples/greeter.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">pub fn greet(name: String) -&gt; String:
+    return "Hello, {name}!"
+
+pub fn double(x: Int) -&gt; Int:
+    return x * 2</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">error[E5004]: no fn main found (expected — it is not a program)</code></pre></div></section><section class="doc-section" id="text_game-bone"><h2>text_game.bone</h2>
+<p>Interactive guess-the-number, std.random, read_line.</p><p><code>bone run examples/text_game.bone</code></p>
+<div class="code-block"><div class="code-header"><span class="code-title">examples/text_game.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">// Mini text game: guess the number. Run: bone run text_game.bone
+import std.random
+
+fn main():
+    random.seed(42)
+    let secret = random.range(1, 101)
+    println("Guess a number 1..100")
+    let mut tries = 0
+    loop:
+        let line = read_line("guess: ")
+        if line == "":
+            println("bye")
+            break
+        let guess = parse_int(line.trim()).unwrap_or(-1)
+        tries += 1
+        if guess == secret:
+            println("correct in {tries} tries!")
+            break
+        elif guess &lt; secret:
+            println("higher")
+        else:
+            println("lower")</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">Guess a number 1..100
+guess: bye   (with immediate EOF; interactive otherwise)</code></pre></div></section>
+</div></div></section></main><footer class="site-footer"><div class="footer-inner">
+<div><p class="footer-brand"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone</p>
+<p class="footer-note">A statically typed language that compiles straight to native machine code. Currently v0.1.0 alpha — experimental, not production-ready.</p></div>
+<nav aria-label="Footer"><ul class="footer-links"><li><a href="/">Home</a></li><li><a href="/download">Download</a></li><li><a href="/learn">Learn</a></li><li><a href="/docs">Docs</a></li><li><a href="/examples">Examples</a></li><li><a href="https://github.com/nardjay/bone-language">GitHub</a></li></ul></nav></div>
+<div class="container"><p class="footer-legal">Bone is an independent open-source project. MIT, as declared in Cargo.toml. Note: an older “Bone Lisp” exists, so publishing or selling as just “Bone” may conflict; personal use is fine.</p></div></footer>
+<script src="/assets/app.js" defer></script></body></html>

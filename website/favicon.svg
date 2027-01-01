@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Bone">
+  <title>Bone</title>
+  <rect width="32" height="32" rx="7" fill="#131210"/>
+  <!-- Original bone mark: one flat color, bold shapes so it stays
+       readable at 16x16. Shaft plus four knobs, same fill. -->
+  <g fill="#ede8da">
+    <polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/>
+    <circle cx="13.26" cy="23.26" r="4.6"/>
+    <circle cx="8.74" cy="18.74" r="4.6"/>
+    <circle cx="23.26" cy="13.26" r="4.6"/>
+    <circle cx="18.74" cy="8.74" r="4.6"/>
+  </g>
+</svg>

@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Direct to machine code — Bone</title>
+<meta name="description" content="Bone is an experimental general-purpose programming language that compiles directly to native machine code. v0.1.0-alpha.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/style.css"></head>
+<body><a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header"><div class="header-inner">
+<a class="brand" href="/" aria-label="Bone — home"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone <span class="brand-version">v0.1.0 alpha</span></a>
+<button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav"><span class="nav-toggle-icon" aria-hidden="true"></span> Menu</button>
+<nav class="site-nav" id="site-nav" aria-label="Main"><ul class="nav-list"><li><a class="nav-link" href="/">Home</a></li><li><a class="nav-link" href="/download">Download</a></li><li><a class="nav-link" href="/learn">Learn</a></li><li><a class="nav-link" href="/docs">Docs</a></li><li><a class="nav-link" href="/examples">Examples</a></li><li><a class="nav-link" href="https://github.com/nardjay/bone-language">GitHub</a></li></ul></nav>
+</div></header><main id="main">
+<section class="hero"><div class="container"><div class="hero-grid">
+<div>
+<p class="eyebrow">v0.1.0-alpha — early alpha, experimental</p>
+<h1 class="hero-title">Bone — direct to machine code.</h1>
+<p class="hero-lede">Bone is an experimental, serious general-purpose programming language in the spirit of Rust, built to compile directly to native machine code — no bytecode, no VM, no interpreter, no transpiling to another language. Indent blocks instead of braces, no null, no exceptions, and low-level power that is always visible in the code.</p>
+<p class="hero-actions"><a class="btn btn-primary" href="/download">Get started</a> <a class="btn btn-secondary" href="/learn">Take the tour</a> <a class="btn btn-secondary" href="https://github.com/nardjay/bone-language">GitHub</a></p>
+<p class="hero-note">Early alpha — not production-ready. Syntax, stdlib, and behavior may still change.</p>
+</div>
+<div><div class="code-block"><div class="code-header"><span class="code-title">player.bone</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bone">import std.math
+
+struct Player:
+    name: String
+    hp: Int
+    level: Int
+
+enum Event:
+    Damage(amount: Int)
+    Heal(amount: Int)
+    LevelUp
+
+fn apply(player: Player, event: Event) -&gt; Player:
+    match event:
+        Event.Damage(amount):
+            let hp = math.max(0, player.hp - amount)
+            return Player(name=player.name, hp=hp, level=player.level)
+        Event.Heal(amount):
+            let hp = math.min(100, player.hp + amount)
+            return Player(name=player.name, hp=hp, level=player.level)
+        Event.LevelUp:
+            return Player(name=player.name, hp=player.hp, level=player.level + 1)
+
+fn main():
+    let mut hero = Player(name="Elon", hp=100, level=1)
+    hero = apply(hero, Event.Damage(35))
+    hero = apply(hero, Event.Heal(10))
+    hero = apply(hero, Event.LevelUp)
+    if hero.hp &gt; 50:
+        println("{hero.name} is strong: HP {hero.hp} level {hero.level}")
+    else:
+        println("{hero.name} needs rest: HP {hero.hp}")</code></pre></div><div class="code-block"><div class="code-header"><span class="code-title">Output</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">Elon is strong: HP 75 level 2</code></pre></div></div>
+</div></div></section>
+
+<section class="section"><div class="container">
+<h2 class="section-title">Four goals</h2>
+<p class="section-lede">Bone’s goals keep their Filipino names, with the precise English meaning next to each.</p>
+<div class="feature-grid">
+<div class="feature"><h3 class="feature-title">Mabilis <span class="text-muted">(fast)</span></h3><p>Ahead-of-time native code via a Cranelift backend, small static executables (~50–60 KB), no garbage-collector pauses. Freestanding runtime, no libc. No benchmark numbers — none are published.</p></div>
+<div class="feature"><h3 class="feature-title">Madaya <span class="text-muted">(low-level trick power)</span></h3><p>Power when you ask for it, always visible: <code>unsafe:</code> blocks, raw pointers, pointer arithmetic, bit operations, <code>#[repr(C)]</code> / <code>#[packed]</code> layout, <code>extern "C"</code> FFI — plus current subsets of <code>comptime</code>, macros, and <code>asm!</code> (currently <code>asm!("nop")</code> only). <code>bone audit</code> lists every unsafe site.</p></div>
+<div class="feature"><h3 class="feature-title">Secured na nakakamatay</h3><p>Literally “secured to a deadly degree” — stated precisely as: <strong>memory safety by default, with explicit unsafe escape hatches.</strong> No null (<code>Option</code> instead), <code>Result</code> + <code>?</code> instead of exceptions, bounds and overflow checks, checked casts, hardened binaries where the OS supports it. A design goal backed by those checks, not a proven security guarantee.</p></div>
+<div class="feature"><h3 class="feature-title">Madali sa tao at AI <span class="text-muted">(easy for humans and AI)</span></h3><p>One obvious way to do things, clear errors with file + line + hint, <code>bone check --json</code> machine-readable diagnostics for AI tools, one deterministic formatter style. Indent blocks, no braces, no semicolons.</p></div>
+</div></div></section>
+
+<section class="section"><div class="container">
+<h2 class="section-title">What’s in the language</h2>
+<div class="feature-grid feature-grid--3">
+<div class="feature"><h3 class="feature-title">Indent syntax</h3><p>Colon + 4-space blocks, <code>elif</code>, no semicolons, one-line blocks. Tabs are an error. Braces only for map literals and string interpolation.</p></div>
+<div class="feature"><h3 class="feature-title">Structs, enums, traits</h3><p><code>impl</code> methods, enums with payloads, exhaustive <code>match</code> (a missing arm is a compile error), traits with default methods, static dispatch. No classes, no inheritance.</p></div>
+<div class="feature"><h3 class="feature-title">Option &amp; Result</h3><p>No null, no exceptions. <code>if let</code>, <code>while let</code>, <code>let ... else:</code>, and <code>?</code> propagation.</p></div>
+<div class="feature"><h3 class="feature-title">Generics &amp; closures</h3><p>Generic functions with trait bounds, closures <code>|x| expr</code> capturing by value, function values.</p></div>
+<div class="feature"><h3 class="feature-title">Modules</h3><p><code>import greeter</code>, <code>pub</code> visibility enforced, circular-import detection, per-module namespacing for duplicate names.</p></div>
+<div class="feature"><h3 class="feature-title">Standard library</h3><p><code>std.math</code>, <code>std.string</code>, <code>std.list</code>, <code>std.map</code>, <code>std.file</code>, <code>std.json</code>, <code>std.time</code>, <code>std.random</code>, <code>std.test</code>, <code>std.sys</code>. No networking module yet.</p></div>
+</div>
+<p><a href="/learn">Learn Bone step by step →</a> · <a href="/examples">See the examples →</a> · <a href="/docs">Read the reference →</a></p>
+</div></section>
+
+<section class="section"><div class="container">
+<h2 class="section-title">How it compiles</h2>
+<div class="code-block"><div class="code-header"><span class="code-title">Pipeline</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">.bone source\n  -&gt; lexer (INDENT/DEDENT)\n  -&gt; parser\n  -&gt; type checker\n  -&gt; Cranelift backend (native machine code)\n  -&gt; linker (ld.lld / lld-link, freestanding runtime, no libc)\n  -&gt; standalone executable</code></pre></div>
+<p class="text-muted">The Stage 0 compiler is written in Rust. The native runtime is freestanding C with no libc, embedded in the compiler and linked into every executable.</p>
+</div></section>
+
+<section class="section"><div class="container">
+<h2 class="section-title">Targets</h2>
+<div class="table-wrap"><table><caption>Platform verification — exactly what has been tested</caption>
+<thead><tr><th>Target</th><th>Output</th><th>Executed</th><th>Physical hardware</th><th>GitHub CI</th></tr></thead><tbody>
+<tr><td><code>--target linux</code> (Linux x86_64)</td><td>ELF, static PIE, stripped</td><td><strong>Yes — native run verified</strong> locally</td><td>Yes (the build machine)</td><td>Not run</td></tr>
+<tr><td><code>--target windows</code> (Windows x86_64)</td><td>PE32+ <code>.exe</code>, kernel32 only</td><td><strong>Locally under Wine only</strong></td><td><strong>Not verified</strong> on real Windows hardware</td><td>Not run</td></tr>
+<tr><td><code>--target arm64</code> (Linux ARM64)</td><td>ELF, static PIE, stripped</td><td><strong>Locally under QEMU only</strong></td><td><strong>Not verified</strong> on real ARM64 hardware</td><td>Not run</td></tr>
+</tbody></table></div>
+<p class="text-muted">Linux x86_64 is the only natively verified target. Wine is a compatibility layer, not Windows; QEMU is an emulator, not ARM64 hardware. GitHub CI is not operational yet: the workflow is implemented locally only, not committed to GitHub, and has never been executed there. The compiler itself is only verified on Linux x86_64.</p>
+</div></section>
+
+<section class="section"><div class="container">
+<h2 class="section-title">Self-hosting status</h2>
+<div class="spec-list">
+<div class="spec-row"><span class="spec-term">Stage 0 — this release</span><span class="spec-desc">Compiler written in Rust.</span></div>
+<div class="spec-row"><span class="spec-term">Stage 1 — done (frontend)</span><span class="spec-desc">Lexer, parser, AST, diagnostics, module loader, and a core type checker written in Bone (~6,600 lines), passing 141/141 comparisons against Stage 0 across the documented 47-file test corpus. A finite corpus does not prove complete equivalence; the checker is a documented subset, not yet a replacement for the full compiler.</span></div>
+<div class="spec-row"><span class="spec-term">Stage 2 — next</span><span class="spec-desc">Codegen written in Bone, then the Bone compiler compiles itself with a fixed-point check. Codegen is still Rust + Cranelift, so <strong>Bone does not yet compile itself.</strong></span></div>
+<div class="spec-row"><span class="spec-term">Stage 3</span><span class="spec-desc">Rust retired to a frozen bootstrap seed.</span></div>
+</div>
+<div class="callout callout-warning"><p class="callout-title">Early alpha — honest warning</p>
+<p>Bone v0.1.0-alpha is experimental and <strong>not production-ready</strong>. Syntax, standard library, and behavior may still change, and some headline features are documented subsets. Build things, break things, report what you find — don’t ship critical software on it yet.</p></div>
+<p><a class="btn btn-primary" href="/download">Download v0.1.0-alpha</a> <a class="btn btn-secondary" href="/learn">Start the tutorial</a></p>
+</div></section>
+</main><footer class="site-footer"><div class="footer-inner">
+<div><p class="footer-brand"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone</p>
+<p class="footer-note">A statically typed language that compiles straight to native machine code. Currently v0.1.0 alpha — experimental, not production-ready.</p></div>
+<nav aria-label="Footer"><ul class="footer-links"><li><a href="/">Home</a></li><li><a href="/download">Download</a></li><li><a href="/learn">Learn</a></li><li><a href="/docs">Docs</a></li><li><a href="/examples">Examples</a></li><li><a href="https://github.com/nardjay/bone-language">GitHub</a></li></ul></nav></div>
+<div class="container"><p class="footer-legal">Bone is an independent open-source project. MIT, as declared in Cargo.toml. Note: an older “Bone Lisp” exists, so publishing or selling as just “Bone” may conflict; personal use is fine.</p></div></footer>
+<script src="/assets/app.js" defer></script></body></html>
