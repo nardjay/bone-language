@@ -7,8 +7,9 @@
 // hex/bin/oct/decimal/float numbers, macro idents (name!), the
 // longest-first symbol table, and the same E1001-E1012 error codes,
 // messages, hints, and line/col positions. Columns count codepoints
-// (work happens on Vec<Char>, like Rust's Vec<char>), and a literal
-// NUL behaves as EOF, exactly like the Rust peek() sentinel.
+// (work happens on Vec<Char>, like Rust's Vec<char>). A literal NUL
+// byte is E1007, not EOF (the Rust peek() sentinel once truncated
+// the rest of the file silently; both lexers now reject it).
 //
 // Known deviations from the Rust lexer:
 // - Char classification: ASCII ranges plus code >= 128 treated as
@@ -202,6 +203,9 @@ impl LexerState:
                 continue
             let c = self.peek()
             if c == '\0':
+                if self.pos < self.chars.len():
+                    self.set_err(self.line, self.col, "E1007", "unexpected NUL character in source", "remove the NUL byte; Bone source is plain text")
+                    return
                 break
             if c == '\n':
                 self.bump()
@@ -255,6 +259,9 @@ impl LexerState:
                     break
             let c = self.peek()
             if c == '\0':
+                if self.pos < self.chars.len():
+                    self.set_err(self.line, self.col, "E1007", "unexpected NUL character in source", "remove the NUL byte; Bone source is plain text")
+                    return -1
                 return 0
             if c == '\n':
                 self.bump()

@@ -8,6 +8,12 @@ kernel32 only (declared by hand, no `windows.h`). One file, three targets:
 - Linux ARM64 (aarch64)
 - Windows x86_64
 
+Verification status: Linux x86_64 native run verified; Windows x86_64
+executed locally under Wine only; Linux ARM64 locally under QEMU only;
+physical Windows/ARM64 hardware not verified; GitHub CI implemented
+locally only, not committed to GitHub, never executed there. See the
+verification matrix in `../README.md`.
+
 `test_main.c` is a smoke test (144 checks) that exercises most of the ABI.
 
 ## Building
@@ -109,7 +115,8 @@ JSON:    { int64_t kind; int64_t i; double f; void *p; }
 
 ### Program entry
 
-The compiler emits **exactly one** of:
+The compiler emits **both** entry symbols (the real shim plus a
+return-0 stub for the other); the runtime calls only the selected one:
 
 ```c
 int64_t bone_main(void);
@@ -118,8 +125,11 @@ int64_t bone_main_args(int64_t args_vec);   /* Vec<String> */
 
 plus the data symbol `int64_t bone_main_wants_args` (0 or 1). The
 runtime provides weak defaults for all three symbols, so linking works
-with either main on ELF and COFF. The args vector contains the full
-argv, **program name at index 0**. Main's return value is the exit
+with either main on ELF and COFF. The vector passed to
+`bone_main_args` contains the full argv, **program name at index 0**;
+the compiler shim slices it off, so Bone `main(args)` sees only user
+arguments (`args[0]` = first user argument). See
+`docs/architecture/runtime-abi.md`. Main's return value is the exit
 code, clamped to C `int` range.
 
 `_start` is the OS entry point on every target (Linux: asm stub reading

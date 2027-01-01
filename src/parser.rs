@@ -2,16 +2,28 @@ use crate::ast::*;
 use crate::diag::{BResult, Diagnostic, Span};
 use crate::lexer::{lex, StrTokPart, Tok, Token};
 
+/// Maximum nesting depth (expressions, blocks, patterns, types) and
+/// maximum length of an operator/postfix chain. Without a limit,
+/// adversarial input like 5000 nested parentheses overflowed the
+/// compiler's own stack and aborted the process (SIGABRT) instead of
+/// producing a diagnostic. 256 is far beyond hand-written code.
+pub const MAX_DEPTH: usize = 256;
+
 pub fn parse(src: &str, file: &str) -> BResult<Program> {
     let tokens = lex(src, file)?;
-    let mut p = Parser { tokens, pos: 0, file: file.to_string() };
+    let mut p = Parser { tokens, pos: 0, file: file.to_string(), depth: 0 };
     p.program()
 }
 
 /// Parse a single expression (for string interpolation).
+#[allow(dead_code)] // kept as the depth-0 entry point
 pub fn parse_expr_src(src: &str, file: &str, line: u32) -> BResult<Expr> {
+    parse_expr_src_depth(src, file, line, 0)
+}
+
+fn parse_expr_src_depth(src: &str, file: &str, line: u32, depth: usize) -> BResult<Expr> {
     let tokens = lex(src, file)?;
-    let mut p = Parser { tokens, pos: 0, file: file.to_string() };
+    let mut p = Parser { tokens, pos: 0, file: file.to_string(), depth };
     let mut e = p.expr()?;
     fix_lines(&mut e, line);
     Ok(e)
@@ -50,6 +62,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     file: String,
+    depth: usize,
 }
 
 impl Parser {
@@ -111,6 +124,22 @@ impl Parser {
     }
     fn err_here(&self, msg: &str) -> Diagnostic {
         Diagnostic::new(self.span(), "E2001", msg.to_string())
+    }
+    fn depth_err(&self) -> Diagnostic {
+        Diagnostic::new(
+            self.span(),
+            "E2007",
+            format!("source is nested too deeply (limit {} levels)", MAX_DEPTH),
+        )
+        .hint("split the expression or block into smaller pieces")
+    }
+    fn enter(&mut self) -> BResult<()> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            self.depth -= 1;
+            return Err(self.depth_err());
+        }
+        Ok(())
     }
     fn ident(&mut self) -> BResult<(String, Span)> {
         let span = self.span();
@@ -588,6 +617,13 @@ impl Parser {
 
     /// Block after ':' already consumed. Either one-line statement or newline+indent.
     fn block(&mut self) -> BResult<Vec<Stmt>> {
+        self.enter()?;
+        let r = self.block_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn block_inner(&mut self) -> BResult<Vec<Stmt>> {
         if matches!(self.cur(), Tok::Newline) {
             self.bump();
             self.expect_indent()?;
@@ -806,6 +842,13 @@ impl Parser {
     }
 
     fn pattern(&mut self) -> BResult<Pattern> {
+        self.enter()?;
+        let r = self.pattern_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn pattern_inner(&mut self) -> BResult<Pattern> {
         let span = self.span();
         let first = self.pattern_atom()?;
         if self.at_sym("|") {
@@ -938,14 +981,21 @@ impl Parser {
     }
 
     fn int_lit(&mut self) -> BResult<i64> {
+        // Iterative: a long run of '-' must not recurse.
+        let mut neg = false;
+        let mut signs = 0usize;
+        while self.at_sym("-") {
+            self.bump();
+            neg = !neg;
+            signs += 1;
+            if signs > MAX_DEPTH {
+                return Err(self.depth_err());
+            }
+        }
         match self.cur().clone() {
             Tok::Int(v) => {
                 self.bump();
-                Ok(v)
-            }
-            Tok::Sym(s) if s == "-" => {
-                self.bump();
-                Ok(-self.int_lit()?)
+                Ok(if neg { -v } else { v })
             }
             _ => Err(self.err_here("expected an integer")),
         }
@@ -953,6 +1003,13 @@ impl Parser {
 
     // ---- types ----
     fn type_(&mut self) -> BResult<Type> {
+        self.enter()?;
+        let r = self.type_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn type_inner(&mut self) -> BResult<Type> {
         let span = self.span();
         if self.eat_sym("&") {
             let m = self.eat_kw("mut");
@@ -1047,7 +1104,10 @@ impl Parser {
 
     // ---- expressions ----
     pub fn expr(&mut self) -> BResult<Expr> {
-        self.ternary()
+        self.enter()?;
+        let r = self.ternary();
+        self.depth -= 1;
+        r
     }
 
     fn ternary(&mut self) -> BResult<Expr> {
@@ -1059,7 +1119,7 @@ impl Parser {
             if !self.eat_kw("else") {
                 return Err(self.err_here("expected 'else' in conditional expression: value if cond else other"));
             }
-            let else_ = self.ternary()?;
+            let else_ = self.expr()?;
             return Ok(Expr::new(
                 ExprKind::Ternary { value: Box::new(value), cond: Box::new(cond), else_: Box::new(else_) },
                 span,
@@ -1085,7 +1145,12 @@ impl Parser {
         F: FnMut(&mut Self) -> BResult<Expr>,
     {
         let mut lhs = next(self)?;
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            if chain > MAX_DEPTH {
+                return Err(self.depth_err());
+            }
             let op = ops
                 .iter()
                 .find(|op| self.at_sym(op) || self.at_kw(op))
@@ -1149,6 +1214,13 @@ impl Parser {
     }
 
     fn unary(&mut self) -> BResult<Expr> {
+        self.enter()?;
+        let r = self.unary_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn unary_inner(&mut self) -> BResult<Expr> {
         let span = self.span();
         if self.at_kw("not") {
             self.bump();
@@ -1185,7 +1257,12 @@ impl Parser {
 
     fn postfix(&mut self) -> BResult<Expr> {
         let mut e = self.primary()?;
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            if chain > MAX_DEPTH {
+                return Err(self.depth_err());
+            }
             let span = self.span();
             if self.at_sym("(") {
                 // call — but not if this is a new statement starting with '(' on next line:
@@ -1294,7 +1371,7 @@ impl Parser {
                     match p {
                         StrTokPart::Text(t) => out.push(StrPart::Text(t)),
                         StrTokPart::ExprSrc(src, line, _col) => {
-                            let e = parse_expr_src(&src, &self.file, line)?;
+                            let e = parse_expr_src_depth(&src, &self.file, line, self.depth)?;
                             out.push(StrPart::Expr(Box::new(e)));
                         }
                     }

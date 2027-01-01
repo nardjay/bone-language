@@ -23,9 +23,10 @@
  *       Map:    { int64_t len; int64_t cap; int64_t *keys;
  *                 int64_t *vals; int64_t key_kind; ...runtime-private... }
  *       JSON:   { int64_t kind; int64_t i; double f; void *p; }
- *   - The compiler emits exactly one of bone_main / bone_main_args plus
- *     the data symbol bone_main_wants_args (0 or 1). The runtime provides
- *     weak defaults for all three so linking succeeds with either main.
+ *   - The compiler emits both bone_main and bone_main_args (the real
+ *     entry shim plus a return-0 stub) plus the data symbol
+ *     bone_main_wants_args (0 or 1); the runtime calls only the
+ *     selected one. Weak defaults cover all three symbols.
  *
  * OS interface:
  *   - Linux: raw syscalls via inline asm (x86_64 `syscall`, aarch64

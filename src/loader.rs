@@ -50,6 +50,16 @@ fn load_file(
     if visited.contains(&canon) {
         return Ok(());
     }
+    // Bound import-chain recursion so a generated chain of thousands
+    // of modules cannot overflow the compiler stack.
+    if stack.len() >= 128 {
+        return Err(Diagnostic::new(
+            Span::new(&path.display().to_string(), 1, 1),
+            "E4004",
+            "import chain is nested too deeply (limit 128 modules)",
+        )
+        .hint("flatten the module structure"));
+    }
     visited.insert(canon.clone());
     stack.push(canon.clone());
     files.push(canon.clone());

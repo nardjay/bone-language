@@ -5,6 +5,15 @@ labeled "v1.0"; the project was relabeled v0.1.0 alpha to match its actual
 maturity, and this file was renamed/retitled to match. Findings below are
 unchanged.
 
+Update note (later than this audit): the "UNVERIFIED execution (no
+qemu/Wine)" statements below describe this audit's build environment at
+the time. Since then, Windows x86_64 has been executed locally under
+Wine only and Linux ARM64 locally under QEMU only; neither is verified
+on physical hardware, and GitHub CI is implemented locally only — not
+committed to GitHub and never executed there. Current status lives in
+the verification matrix in `../README.md`; the findings below are kept
+unchanged as the historical record.
+
 Method: every finding below was confirmed with a failing program/test first,
 fixed, then rechecked. No invented issues. Verification labels:
 VERIFIED = evidence observed in this build; UNVERIFIED = not run here.

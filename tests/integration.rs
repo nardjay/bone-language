@@ -816,3 +816,82 @@ run_test!(nested_generics_no_space, "fn main():\n    let mut grid: Vec<Vec<Int>>
 // Regression (self-host Stage 1): Vec<Char>.join typechecked but crashed
 // at runtime; join is Vec<String> only and must be a compile error.
 error_test!(join_non_string_vec_error, "fn main():\n    println(['a', 'b'].join(\"-\"))\n", "join works on Vec<String>");
+
+// ---- integer / allocator boundaries (review finding 8) ----
+// Existing coverage: + overflow, bounds, div-by-zero, cast range.
+// These pin the remaining edges so they panic cleanly (101) or fail
+// at compile time, never wrap, segfault, or try to allocate exabytes.
+
+#[test]
+fn sub_mul_neg_overflow_panic() {
+    for src in [
+        "fn main():\n    let x = -9223372036854775807 - 1\n    println(x - 1)\n",
+        "fn main():\n    let x = 9223372036854775807\n    println(x * 2)\n",
+        "fn main():\n    let x = -9223372036854775807 - 1\n    println(-x)\n",
+    ] {
+        let out = run_src(src);
+        assert_eq!(out.code, 101, "src {:?} stderr: {}", src, out.stderr);
+        assert!(out.stderr.contains("integer overflow"), "{}", out.stderr);
+    }
+}
+
+#[test]
+fn min_div_mod_neg_one_panics_not_sigfpe() {
+    for op in ["/", "%"] {
+        let src = format!(
+            "fn main():\n    let x = -9223372036854775807 - 1\n    let y = 0 - 1\n    println(x {} y)\n",
+            op
+        );
+        let out = run_src(&src);
+        assert_eq!(out.code, 101, "op {} stderr: {}", op, out.stderr);
+        assert!(out.stderr.contains("integer overflow"), "{}", out.stderr);
+    }
+}
+
+#[test]
+fn shift_out_of_range_panics() {
+    for src in [
+        "fn main():\n    println(1 << 100)\n",
+        "fn main():\n    let y = 0 - 1\n    println(1 << y)\n",
+    ] {
+        let out = run_src(src);
+        assert_eq!(out.code, 101, "stderr: {}", out.stderr);
+        assert!(out.stderr.contains("shift amount out of range"), "{}", out.stderr);
+    }
+}
+
+error_test!(
+    const_overflow_is_compile_error,
+    "const X: Int = 9223372036854775807 + 1\nfn main():\n    println(X)\n",
+    "const integer overflow"
+);
+
+#[test]
+fn huge_string_repeat_panics_not_oom() {
+    for src in [
+        "fn main():\n    let s = \"ab\".repeat(9223372036854775807)\n    println(s.len())\n",
+        "fn main():\n    let s = \"ab\".repeat(0 - 5)\n    println(s.len())\n",
+    ] {
+        let out = run_src(src);
+        assert_eq!(out.code, 101, "stderr: {}", out.stderr);
+        assert!(
+            out.stderr.contains("string too large") || out.stderr.contains("repeat count is negative"),
+            "{}",
+            out.stderr
+        );
+    }
+}
+
+#[test]
+fn main_signature_validated() {
+    // Regression: fn main(x: Int) used to pass check and receive the
+    // args vector pointer in an Int slot.
+    let out = check_src("fn main(x: Int) -> Int:\n    return x\n");
+    assert_ne!(out.code, 0, "stdout: {}", out.stdout);
+    assert!(out.stderr.contains("E5004"), "{}", out.stderr);
+    let out = check_src("fn main() -> String:\n    return \"x\"\n");
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("E5004"), "{}", out.stderr);
+    let out = check_src("fn main(args: Vec<String>) -> Int:\n    return args.len()\n");
+    assert_eq!(out.code, 0, "{}", out.stderr);
+}

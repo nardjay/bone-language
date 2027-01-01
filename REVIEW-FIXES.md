@@ -104,3 +104,22 @@ Exclude: `.github/workflows/ci.yml` (connector 403 on workflows — owner
 adds it via web UI, see `docs/github-setup.md`), `target/`, `bone`
 binary, zips.
 Remote deletes: none this pass.
+
+## Engineering review #2 (2027-01-01, 7.5/10)
+
+- [x] Platform-verification matrix single-sourced in README; Wine/QEMU
+  local-only, physical hardware not verified, GitHub CI implemented
+  locally / not committed / never executed on GitHub — wording aligned
+  across all docs (grep-audited; historical audit/archive bannered).
+- [x] Install/quick-start reproducible (prerequisites, build, binary
+  path, PATH); commands verified locally.
+- [x] Tone: Filipino identity + English equivalents; security slogan
+  replaced with precise memory-safety wording.
+- [x] Parity claims scoped to documented corpus; checker subset.
+- [x] Fuzz harnesses + formatter safety tests; confirmed crashes/
+  damage fixed with regression tests (see CHANGELOG). AST formatter
+  still deferred per docs/fmt-ast-plan.md.
+- [x] Runtime ABI + compiler pipeline architecture docs.
+- [x] CONTRIBUTING.md + SECURITY.md.
+- [ ] GitHub presentation (description/topics/release/CI file) —
+  owner-side, kit in docs/github-setup.md.

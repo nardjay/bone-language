@@ -1,4 +1,10 @@
 > **Superseded — historical only.** This braces-based syntax draft was
+
+> **Historical archive — superseded draft, kept unchanged.** Wording in
+> this file (including design-goal slogans) is the original draft's, not
+> current claims. Current precise wording: memory safety by default,
+> with explicit unsafe escape hatches. Current platform/CI verification
+> status is in the verification matrix in `../../README.md`.
 > replaced by Style B indent syntax (colon + 4-space blocks, no braces)
 > on 2027-01-01. The current syntax law is `../SYNTAX.md`; the Bone
 > v0.1.0 alpha compiler implements Style B, not this draft. Kept for

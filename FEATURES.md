@@ -102,8 +102,12 @@ implemented and tested, a real documented subset, or listed as not-yet.
 ## Not yet (roadmap, not in v0.1.0)
 
 - Self-hosting Stage 2–3 — Stage 1 frontend (lexer/parser/checker in
-  Bone, `selfhost/`, parity-verified vs Stage 0) is done; codegen is
-  still Rust + Cranelift, so Bone does not yet compile itself
+  Bone, `selfhost/`) passes 141/141 comparisons against Stage 0 across
+  the documented test corpus (47 files); that finite corpus does not
+  establish complete compiler equivalence, and the checker remains a
+  documented subset, not yet a replacement for the complete Stage 0
+  compiler (see `selfhost/README.md`). Codegen is still Rust +
+  Cranelift, so Bone does not yet compile itself
 - Full inline assembly per target
 - Full comptime (arbitrary code at compile time)
 - Dynamic trait objects, async, threads, networking stdlib
@@ -111,3 +115,11 @@ implemented and tested, a real documented subset, or listed as not-yet.
 - Language server / editor tooling
 - Windows ARM64 target (ARM64 here is Linux ARM64)
 - Borrow checker / lifetimes — this alpha uses heap values + allocator instead
+
+## Platform verification
+
+Linux x86_64 is built and run natively. Windows x86_64 has been executed locally under Wine only and
+Linux ARM64 locally under QEMU only; neither is verified on physical
+hardware, and GitHub CI is implemented locally only — not committed
+to GitHub and never executed there. See the verification matrix in
+`README.md` ("Platform support and verification").

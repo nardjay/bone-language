@@ -4,7 +4,7 @@ Status: Style B chosen by user 2027-01-01 — indent, walang braces. This is
 the syntax the Bone v0.1.0 alpha compiler implements (see `../LANGUAGE.md`
 for what works today). The superseded braces draft is archived at
 `archive/SYNTAX-braces-v1.md`.
-Design goals: mabilis, madaya (low-level trick power), secured na nakakamatay, madali sa tao at AI.
+Design goals: mabilis (fast), madaya (low-level trick power), secured na nakakamatay (literally "secured to a deadly degree"; precisely: memory safety by default, with explicit unsafe escape hatches), madali sa tao at AI (easy for humans and AI).
 
 ## 0. Syntax rules (the feel of Bone)
 1. **Indent = block.** A line ending in `:` opens a block; the next lines indented 4 spaces are inside it.
@@ -228,7 +228,7 @@ match event:
         println("healed")
     Event.LevelUp:
         println("level up")
-// compiler errors if a case is missing — exhaustive, secured
+// compiler errors if a case is missing — exhaustive match
 
 let label = match score:
     0: "zero"
@@ -377,4 +377,4 @@ and the expected indent, with a `--json` form for AI fixes.
 ## 16. Formatter law (`bone fmt`, one official style)
 4-space indent, no tabs, no semicolons, one statement per line, trailing commas in multi-line
 lists, max 100 columns then wrap at operators/commas, sorted imports, blank line between declarations.
-`bone fmt --check` for CI/AI. Already-formatted code never changes (idempotent, tested).
+`bone fmt --check` for use in CI/AI tooling. Already-formatted code never changes (idempotent, tested).

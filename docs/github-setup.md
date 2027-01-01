@@ -11,7 +11,7 @@ Repo page → gear icon next to **About** (right sidebar).
 Description (paste exactly):
 
 ```text
-Bone — a serious general-purpose programming language (early alpha). Indent syntax, direct to native machine code via Cranelift. Fast, madaya (low-level trick power), killer security, easy for humans and AI.
+Bone — a serious general-purpose programming language (early alpha). Indent syntax, direct to native machine code via Cranelift. Fast (mabilis), madaya (low-level trick power), memory safety by default with explicit unsafe escape hatches, easy for humans and AI.
 ```
 
 Website: leave blank.
@@ -31,10 +31,17 @@ Then **Save changes**.
 
 ## 2. Add the CI workflow file
 
-This makes GitHub run `cargo test` + the Windows (Wine) and ARM64
-(QEMU) runtime checks on every push. The file already exists in the
-local repo at `.github/workflows/ci.yml`; it just has to be created
-once through the web UI.
+**Current CI status: not operational.** The workflow is implemented
+locally only (`.github/workflows/ci.yml` in the local repo); it is
+**not committed to GitHub** (the automation connector gets 403 on
+workflow files) and has **never been executed on GitHub**. Do not
+describe CI as added, running, or passing until the steps below are
+done and a run has passed in the Actions tab.
+
+Once added through the web UI, it makes GitHub run `cargo test` + the
+Windows (Wine) and ARM64 (QEMU) runtime checks on every push. The file
+already exists in the local repo; it just has to be created once
+through the web UI.
 
 1. Open https://github.com/nardjay/bone-language
 2. Click **Add file** → **Create new file**.
@@ -72,8 +79,9 @@ Repo page → **Releases** (right sidebar) → **Draft a new release**.
 
   ```markdown
   First public alpha of Bone, a serious general-purpose programming
-  language aiming to be fast, "madaya" (explicit low-level trick power),
-  killer-secure by default, and easy for humans and AI.
+  language aiming to be fast ("mabilis"), "madaya" (explicit low-level
+  trick power), memory-safe by default with explicit unsafe escape
+  hatches, and easy for humans and AI ("madali sa tao at AI").
 
   - Style B indent syntax (no braces, no semicolons), `.bone` files
   - Direct to native machine code: lexer → parser → type checker →
@@ -81,7 +89,10 @@ Repo page → **Releases** (right sidebar) → **Draft a new release**.
     no transpiling.
   - Targets: Linux x86_64 (static PIE, ASLR), Windows x86_64 `.exe`,
     Linux ARM64 (static PIE). Player example verified running natively
-    on Linux, under Wine for Windows, and under QEMU for ARM64.
+    on Linux x86_64; Windows x86_64 executed locally under Wine only
+    and Linux ARM64 locally under QEMU only — neither verified on
+    physical hardware, and GitHub CI not yet run (workflow not yet
+    committed to GitHub).
   - Structs/enums/traits/generics/closures, Option/Result + `?`,
     modules with per-module function + type namespacing, macros,
     comptime subset, unsafe/raw pointers/FFI, stdlib (math, string,
@@ -92,7 +103,8 @@ Repo page → **Releases** (right sidebar) → **Draft a new release**.
   Honest alpha limits: `asm!` is `asm!("nop")`-only, comptime is a
   subset, macros are expression-only, static trait dispatch only, no
   borrow checker/async/threads/networking/package manager yet, real
-  Windows/ARM64 hardware not yet tested.
+  physical Windows/ARM64 hardware not yet verified (Wine/QEMU locally
+  only), GitHub CI not yet committed or executed.
 
   Requires a computer with `clang` + `lld` on PATH to link executables.
   The compiler binary is Linux x86_64.
@@ -103,8 +115,10 @@ Repo page → **Releases** (right sidebar) → **Draft a new release**.
 
 ## After these steps
 
-- CI badge/runs appear under the **Actions** tab; a red run means a
-  real failure to look at, not a setup problem.
+- Only after step 2 above: CI runs appear under the **Actions** tab
+  (no badge until a run has actually passed — do not add one before
+  that); a red run then means a real failure to look at, not a setup
+  problem.
 - Remaining known naming risk: an older "Bone Lisp" exists, so
   publishing/selling simply as "Bone" may conflict later. Personal
   use is fine; distinct branding is a future decision.

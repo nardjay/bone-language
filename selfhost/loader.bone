@@ -65,6 +65,9 @@ impl Loader:
             return
         if self.visited.contains(key):
             return
+        if self.stack.len() >= 128:
+            self.diag = diag.make(path, 1, 1, "E4004", "import chain is nested too deeply (limit 128 modules)", "flatten the module structure")
+            return
         if not file.exists(path):
             self.diag = diag.make(path, 1, 1, "E4001", "cannot open file {path}", "check the path exists")
             return

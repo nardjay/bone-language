@@ -1,14 +1,45 @@
 # Bone
 
-> **Status: Bone v0.1.0, early alpha.** Bone is a young, experimental
-> compiler project — not production-ready. Syntax, stdlib, and behavior
-> may still change, and
-> some headline features are documented subsets (see the caveats below and
+**Bone** is an experimental, serious general-purpose programming language
+in the spirit of Rust, built to compile **directly to native machine
+code** — no bytecode, no VM, no interpreter, no transpiling to another
+language.
+
+> **Status: Bone v0.1.0-alpha, early alpha.** Bone is a young,
+> experimental compiler project — not production-ready. Syntax, stdlib,
+> and behavior may still change, and some headline features are
+> documented subsets (see [Known limitations](#known-limitations) and
 > `FEATURES.md` for the honest implemented-vs-subset-vs-not-yet list).
 
-**Bone** is aiming to be a serious general-purpose programming language in
-the spirit of Rust, built to compile **directly to native machine code** —
-no bytecode, no VM, no interpreter, no transpiling to another language.
+## Features at a glance
+
+Bone's goals keep their Filipino names, with the precise English meaning
+next to each:
+
+- **Mabilis (fast)** — AOT native code, small static executables
+  (~50–60 KB), no garbage-collector pauses.
+- **Madaya (low-level trick power)** — power when you ask for it, always
+  visible in the code: `unsafe:` blocks, raw pointers, pointer
+  arithmetic, bit operations, `#[repr(C)]` / `#[packed]` layout,
+  `extern "C"` FFI, plus current subsets of `comptime` (consts +
+  in-function blocks only), macros (declarative expression macros only),
+  and `asm!` (currently `asm!("nop")` only — anything else is a clear
+  compile error). `bone audit` lists every unsafe site.
+- **Secured na nakakamatay (literally "secured to a deadly degree")** —
+  the aspiration, stated precisely as: **memory safety by default, with
+  explicit unsafe escape hatches.** So far that means no null (`Option`
+  instead), `Result` + `?` instead of exceptions, bounds checks, integer
+  overflow checks, checked casts, and hardened binaries where the OS
+  supports it (NX stack, RELRO, Windows NXCompat + ASLR flags). This is
+  a design goal backed by the checks above, not a proven security
+  guarantee — Bone has had no independent security audit or fuzzing
+  campaign yet (see `SECURITY.md`).
+- **Madali sa tao at AI (easy for humans and AI)** — one obvious way to
+  do things, clear errors with file + line + hint, `bone check --json`
+  machine-readable diagnostics for AI tools, one deterministic formatter
+  style.
+
+## Syntax example
 
 ```bone
 fn main():
@@ -17,50 +48,77 @@ fn main():
     println("HP {hp}")
 ```
 
-Pipeline: lexer (INDENT/DEDENT) → parser → type checker → Cranelift backend →
-native machine code → linker → standalone executable.
+Blocks are colon + 4-space indent (no braces, no semicolons). The full
+language reference is `LANGUAGE.md`; this README only introduces the
+project.
 
-## Goals
+## Installation
 
-- **Mabilis** — fast AOT native code, small static executables (~50–60 KB),
-  no garbage-collector pauses.
-- **Madaya** — low-level trick power when you ask for it: `unsafe:` blocks,
-  raw pointers, pointer arithmetic, bit operations, `#[repr(C)]` /
-  `#[packed]` layout, `extern "C"` FFI, plus current subsets of `comptime`
-  (consts + in-function blocks only), macros (declarative expression macros
-  only), and `asm!` (currently `asm!("nop")` only — anything else is a clear
-  compile error). Always visible, never hidden — `bone audit` lists every
-  unsafe site.
-- **Secured na nakakamatay** — the goal, not a finished claim. Memory-safe
-  by default so far: no null (`Option` instead), `Result` + `?` instead of
-  exceptions, bounds checks, integer overflow checks, checked casts, no
-  undefined behavior in safe code, hardened binaries where the OS supports
-  it (NX stack, RELRO, Windows NXCompat + ASLR flags). Current limits,
-  honestly:
-  - Linux binaries are static PIEs (ASLR, self-relocating, no dynamic
-    linker or libc needed); Windows uses NXCompat + ASLR flags.
-  - Large allocations (≥256 KiB) return to the OS on free; the small-object
-    arena chunks are kept until exit, so small-allocation spikes are not
-    returned.
-  - Recursion is depth-guarded (call depth limit 10000, clean panic exit
-    101 instead of a segfault); the guard counts calls, not stack bytes,
-    so functions with very large frames have less headroom.
-  - Windows x86_64 and Linux ARM64 outputs are format/disassembly-verified
-    only — not yet runtime-tested (CI cross-run checks via Wine/qemu are
-    being added; until they pass on GitHub, treat those targets as
-    unverified).
-- **Madali sa tao at AI** — one obvious way to do things, clear errors with
-  file + line + hint, `bone check --json` machine-readable diagnostics for AI
-  tools, one deterministic formatter style.
+There is no package-manager release yet: you build the compiler (Stage 0,
+written in Rust) from source.
+
+### Prerequisites
+
+- **Rust toolchain** (`cargo` + `rustc`, stable) — to build the compiler.
+  Install via <https://rustup.rs> if you don't have it.
+- **`clang` + `ld.lld`** on PATH — the compiler embeds its freestanding
+  native runtime (`runtime/bone_runtime.c`, no libc) and uses these to
+  assemble/link Linux x86_64 and Linux ARM64 executables.
+- **Additionally `lld-link` + `llvm-dlltool`** on PATH — only needed for
+  `--target windows` (linking the `.exe` and generating the kernel32
+  import library).
+
+On Debian/Ubuntu, the `clang` and `lld` packages provide all four tools
+(versioned names like `lld-link-18` also work if the unversioned name is
+missing — Bone tries both).
+
+### Build
+
+From the repository root:
+
+```sh
+cargo build --release      # produces target/release/bone
+cp target/release/bone ./bone
+./bone --version           # bone 0.1.0-alpha
+```
+
+Invoke it as `./bone` from the repo root, or use the full path
+`target/release/bone`. Nothing is installed system-wide by the build.
+
+### Optional: put `bone` on your PATH
+
+Linux/macOS shell:
+
+```sh
+mkdir -p ~/.local/bin
+cp target/release/bone ~/.local/bin/bone   # ensure ~/.local/bin is on PATH
+bone --version
+```
+
+Windows (PowerShell, after building with a Windows Rust toolchain —
+note the built compiler itself is only verified on Linux x86_64 so far,
+see the verification matrix below):
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\bin"
+Copy-Item target\release\bone.exe "$env:USERPROFILE\bin\bone.exe"
+# add $env:USERPROFILE\bin to your user PATH, then open a new terminal
+bone --version
+```
+
+The examples below write `bone`; if you skipped the PATH step, read that
+as `./bone`.
 
 ## Quick start
 
 ```sh
 bone new myproj            # create a project (main.bone + bone.toml)
 bone run myproj/main.bone  # compile to native code and run
-bone build main.bone --target windows   # cross-compile a .exe
-bone build main.bone --target linux     # Linux x86_64
-bone build main.bone --target arm64     # Linux ARM64
+# Hello from Bone!
+
+bone build main.bone --target linux     # Linux x86_64 executable
+bone build main.bone --target windows   # cross-compile a Windows .exe
+bone build main.bone --target arm64     # Linux ARM64 executable
 bone check main.bone       # type-check only
 bone check --json main.bone
 bone fmt main.bone         # official formatting
@@ -68,53 +126,129 @@ bone test main.bone        # run #[test] functions
 bone audit main.bone       # list unsafe / asm / extern sites
 ```
 
-Building the compiler itself (Stage 0, written in Rust):
+## Architecture
 
-```sh
-cargo build --release      # produces target/release/bone
+```text
+.bone source
+  -> lexer (INDENT/DEDENT)
+  -> parser
+  -> type checker
+  -> Cranelift backend (native machine code)
+  -> linker (ld.lld / lld-link, freestanding runtime, no libc)
+  -> standalone executable
 ```
 
-The compiler embeds its freestanding native runtime
-(`runtime/bone_runtime.c`, no libc) and needs `clang` + `ld.lld` /
-`lld-link` on PATH to link executables.
+Details: [`docs/architecture/compiler-pipeline.md`](docs/architecture/compiler-pipeline.md)
+and [`docs/architecture/runtime-abi.md`](docs/architecture/runtime-abi.md);
+the runtime contract is also in `runtime/README.md`.
 
-## Targets
+## Platform support and verification
 
-| Target flag | Output | Verified |
-|---|---|---|
-| `--target linux` | Linux x86_64 ELF, static, stripped | built **and run** |
-| `--target windows` | Windows x86_64 PE32+ `.exe`, kernel32 only | built **and run under Wine** locally (exit 0); real Windows + GitHub CI pending |
-| `--target arm64` | Linux ARM64 ELF, static PIE, stripped | built **and run under QEMU** locally (exit 0); real ARM64 hardware + GitHub CI pending |
+This matrix is the single source of truth for verification claims in
+this repository. Other documents link here instead of restating it.
+
+| Target | Output | Built | Executed | Physical hardware | GitHub CI |
+|---|---|---|---|---|---|
+| `--target linux` (Linux x86_64) | ELF, static PIE, stripped | Yes | **Yes — native run verified** locally | Yes (the build machine) | Not run (see below) |
+| `--target windows` (Windows x86_64) | PE32+ `.exe`, kernel32 only | Yes | **Locally under Wine only** | **Not verified** on real Windows hardware | Not run (see below) |
+| `--target arm64` (Linux ARM64) | ELF, static PIE, stripped | Yes | **Locally under QEMU only** | **Not verified** on real ARM64 hardware | Not run (see below) |
+
+Precisely:
+
+- Linux x86_64 executables are built and run natively; this is the only
+  natively verified target.
+- Windows x86_64 executables have been executed **locally under Wine
+  only** (a compatibility layer, not Windows), and Linux ARM64
+  executables **locally under QEMU only** (an emulator, not ARM64
+  hardware). Neither target is verified on its physical hardware or
+  real operating system yet.
+- **GitHub CI is not operational.** A workflow
+  (`.github/workflows/ci.yml`, `cargo test` + Wine/QEMU cross-run
+  checks) is **implemented locally only**: it is **not committed to
+  GitHub** (the automation connector gets 403 on workflow files) and has
+  **never been executed on GitHub**. Until the owner adds it through the
+  GitHub web UI (`docs/github-setup.md`) and a run passes there, no CI
+  verification exists. Do not describe CI as added, running, or passing.
 
 ## Examples
 
-In `examples/`: `hello`, `player` (struct/enum/match), `calculator` (args),
-`sorting` (closures), `json_demo`, `file_tool`, `text_game` (interactive),
-`madaya` (unsafe/pointers/repr), `modules_main` + `greeter` (modules).
+In `examples/`: `hello`, `player` (struct/enum/match), `calculator`
+(args), `sorting` (closures), `json_demo`, `file_tool`, `text_game`
+(interactive), `madaya` (unsafe/pointers/repr), `modules_main` +
+`greeter` (modules). Run one with `bone run examples/player.bone`.
 
-## Docs
+## Documentation
 
-- `LANGUAGE.md` — every implemented feature + stdlib, with runnable examples
-  and an honest limits section.
-- `FEATURES.md` — feature/status list: implemented vs subset vs not-yet.
-- `docs/SPEC.md` / `docs/SYNTAX.md` — the original design spec and Style B
-  indent syntax law (the superseded braces draft is archived at
-  `docs/archive/SYNTAX-braces-v1.md`).
-- `docs/AUDIT-v0.1.0.md` — pre-release audit with evidence.
-- `CHANGELOG.md` — release notes, starting with the v0.1.0 alpha relabel.
-- `runtime/README.md` — native runtime ABI contract.
+- [`LANGUAGE.md`](LANGUAGE.md) — every implemented feature + stdlib,
+  with runnable examples and an honest limits section.
+- [`FEATURES.md`](FEATURES.md) — feature/status list: implemented vs
+  subset vs not-yet.
+- [`docs/architecture/compiler-pipeline.md`](docs/architecture/compiler-pipeline.md)
+  — compiler stages and module boundaries.
+- [`docs/architecture/runtime-abi.md`](docs/architecture/runtime-abi.md)
+  — runtime value representation, entry points, and ABI rules.
+- [`runtime/README.md`](runtime/README.md) — native runtime contract.
+- [`selfhost/README.md`](selfhost/README.md) — Stage 1 frontend written
+  in Bone, parity harness, and checker coverage.
+- [`docs/SPEC.md`](docs/SPEC.md) / [`docs/SYNTAX.md`](docs/SYNTAX.md) —
+  the original design spec and Style B indent syntax law (the superseded
+  braces draft is archived at `docs/archive/SYNTAX-braces-v1.md`).
+- [`docs/AUDIT-v0.1.0.md`](docs/AUDIT-v0.1.0.md) — pre-release audit
+  with evidence (historical snapshot; see its update note).
+- [`docs/github-setup.md`](docs/github-setup.md) — owner steps for repo
+  metadata, the CI workflow file, and the alpha release.
+- [`CHANGELOG.md`](CHANGELOG.md) — release notes, starting with the
+  v0.1.0 alpha relabel.
+- [`REVIEW-FIXES.md`](REVIEW-FIXES.md) — audit/review fix trail.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — how to build, test, and
+  contribute.
+- [`SECURITY.md`](SECURITY.md) — supported versions and how to report
+  security issues.
 
-## Self-hosting roadmap
+## Known limitations
 
-Stage 0 (this release): compiler written in Rust. Stage 1 (done, frontend):
-lexer, parser, AST, diagnostics, module loader, and a core type checker
-written in Bone under `selfhost/`, verified against Stage 0 by a parity
-harness (141/141 comparisons; see `selfhost/README.md`). Codegen is still
-Rust + Cranelift. Stage 2: Bone-written codegen, then the Bone compiler
-compiles itself with a fixed-point check. Stage 3: Rust retired to a
-frozen seed.
+Honest alpha limits (full list in `FEATURES.md` / `LANGUAGE.md` §11):
+
+- `asm!` is `asm!("nop")`-only; `comptime` and macros are documented
+  subsets; trait dispatch is static only.
+- No borrow checker/lifetimes, async, threads, networking stdlib,
+  package manager, or language server yet.
+- Large allocations (≥256 KiB) return to the OS on free; small-object
+  arena chunks are kept until exit, so small-allocation spikes are not
+  returned.
+- Recursion is depth-guarded (call depth limit 10000, clean panic exit
+  101 instead of a segfault); the guard counts calls, not stack bytes,
+  so functions with very large frames have less headroom.
+- Windows/ARM64 verification and CI status: see the
+  [verification matrix](#platform-support-and-verification) above —
+  Wine/QEMU locally only, no physical-hardware verification, GitHub CI
+  not committed and never executed.
+
+## Roadmap: self-hosting
+
+Stage 0 (this release): compiler written in Rust. Stage 1 (done,
+frontend): lexer, parser, AST, diagnostics, module loader, and a core
+type checker written in Bone under `selfhost/`. The Stage 1 frontend
+passes **141/141 comparisons against Stage 0 across the documented test
+corpus (47 files)** — a finite corpus, so this does not establish
+complete compiler equivalence; the checker remains a documented subset
+and is **not yet a replacement for the complete Stage 0 compiler**
+(details and exclusions in `selfhost/README.md`). Codegen is still Rust
++ Cranelift, so Bone does not yet compile itself. Stage 2: Bone-written
+codegen, then the Bone compiler compiles itself with a fixed-point
+check. Stage 3: Rust retired to a frozen seed.
+
+## Contributing
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md). Security reports:
+[`SECURITY.md`](SECURITY.md).
 
 ## Name note
 
 An older "Bone Lisp" exists, so publishing/selling as just "Bone" may
 conflict. Personal use is fine.
+
+## License
+
+MIT, as declared in `Cargo.toml`. (A standalone `LICENSE` file is not
+yet in the repository.)

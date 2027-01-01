@@ -51,13 +51,24 @@ python3 selfhost/parity.py
 # parity: 141/141 comparisons passed across 47 files
 ```
 
+Scope, precisely: the Stage 1 frontend passes 141/141 comparisons
+against Stage 0 across this documented test corpus (47 files). A
+finite comparison corpus does not establish complete compiler
+equivalence. The checker remains a documented subset (see "Checker
+coverage" below, including its exclusions) and is not yet a
+replacement for the complete Stage 0 compiler.
+
 For each file in `examples/`, `selfhost/` (dogfood: the frontend
 checks its own source), and `selfhost/corpus/`, the harness diffs
 tokens and AST exactly (stdout + exit code; on error, position and
 code), and compares `check --json` ok/error plus first diagnostic
-line and code. The frontend binary also cross-compiles and runs:
-Windows `.exe` under Wine and Linux ARM64 under QEMU both check
-`examples/player.bone` successfully (verified locally).
+line and code. The frontend binary also cross-compiles and runs
+locally: the Windows `.exe` under Wine and the Linux ARM64 binary
+under QEMU both check `examples/player.bone` successfully. That is
+local Wine/QEMU execution only — not physical Windows/ARM64 hardware
+verification, and GitHub CI has not run (workflow implemented locally
+only, not committed to GitHub, never executed there). See the
+verification matrix in `../README.md`.
 
 ## Checker coverage — honest subset
 

@@ -297,11 +297,18 @@ Run with `bone test file.bone`.
 - Linux binaries are static PIEs with ASLR (NX/RELRO/BIND_NOW/stripped,
   self-relocating, no dynamic linker/libc); Windows
   binaries use NXCompat + ASLR flags. ARM64 target is Linux ARM64.
-- Windows and ARM64 executables are format/disassembly-verified in this
-  build environment; they were not executed here (no Wine/qemu). Linux
-  x86_64 executables are built and run in tests.
+- Platform verification: Linux x86_64 executables are built and run
+  natively in tests. Windows x86_64 has been executed locally under Wine only and
+  Linux ARM64 locally under QEMU only; neither is verified on physical
+  hardware, and GitHub CI is implemented locally only — not committed
+  to GitHub and never executed there. See the verification matrix in
+  `README.md` ("Platform support and verification").
 - Self-hosting: Stage 0 compiler is Rust; Stage 1 frontend (lexer,
-  parser, checker) is written in Bone under `selfhost/` and
-  parity-verified against Stage 0, but codegen is still Rust +
-  Cranelift. Stage 2 self-compiles with fixed-point check, Stage 3
-  retires Rust to a frozen seed.
+  parser, checker) is written in Bone under `selfhost/` and passes
+  141/141 comparisons against Stage 0 across the documented test
+  corpus (47 files) — a finite corpus, not proof of complete compiler
+  equivalence; the checker is a documented subset, not yet a
+  replacement for the complete Stage 0 compiler (see
+  `selfhost/README.md`). Codegen is still Rust + Cranelift. Stage 2
+  self-compiles with fixed-point check, Stage 3 retires Rust to a
+  frozen seed.

@@ -57,6 +57,7 @@ struct Parser:
     file: String
     arena: ast.Arena
     diag: diag.Diag
+    depth: Int
 
 impl Parser:
     fn ok(self) -> Bool:
@@ -148,6 +149,21 @@ impl Parser:
 
     fn fail_here_hint(mut self, message: String, hint: String) -> Int:
         return self.fail(self.cur_line(), self.cur_col(), "E2001", message, hint)
+
+    // Nesting-depth guard, mirroring Rust MAX_DEPTH (E2007). Without
+    // it, deeply nested input panicked the frontend (call-depth
+    // limit) or made the checker take cubic time on field chains
+    // instead of producing a diagnostic.
+    fn enter(mut self) -> Bool:
+        self.depth += 1
+        if self.depth > 256:
+            self.depth -= 1
+            self.fail(self.cur_line(), self.cur_col(), "E2007", "source is nested too deeply (limit 256 levels)", "split the expression or block into smaller pieces")
+            return false
+        return true
+
+    fn fail_depth(mut self) -> Int:
+        return self.fail(self.cur_line(), self.cur_col(), "E2007", "source is nested too deeply (limit 256 levels)", "split the expression or block into smaller pieces")
 
     fn expect_sym(mut self, sym: String) -> Bool:
         if self.eat_sym(sym):
@@ -786,6 +802,13 @@ impl Parser:
     // Block after ':' already consumed: either one statement on the
     // same line, or newline + indent + statements + dedent.
     fn block(mut self) -> Int:
+        if not self.enter():
+            return -1
+        let result = self.block_inner()
+        self.depth -= 1
+        return result
+
+    fn block_inner(mut self) -> Int:
         let node = self.mk("block", "", "", self.cur_line(), self.cur_col())
         if self.at_kind("newline"):
             self.bump()
@@ -1146,6 +1169,13 @@ impl Parser:
         return arms
 
     fn pattern(mut self) -> Int:
+        if not self.enter():
+            return -1
+        let result = self.pattern_inner()
+        self.depth -= 1
+        return result
+
+    fn pattern_inner(mut self) -> Int:
         let line = self.cur_line()
         let col = self.cur_col()
         let first = self.pattern_atom()
@@ -1272,16 +1302,22 @@ impl Parser:
     // negative patterns, and array lengths. Rust returns i64 and
     // recurses on '-', so --5 is 5.
     fn int_lit_text(mut self) -> String:
+        // Iterative: a long run of '-' must not recurse (mirrors Rust).
+        let mut neg = false
+        let mut signs = 0
+        while self.at_sym("-"):
+            self.bump()
+            neg = not neg
+            signs += 1
+            if signs > 256:
+                self.fail_depth()
+                return ""
         if self.cur_kind() == "int":
             let text = self.cur_text()
             self.bump()
+            if neg:
+                return par_negate_text(text)
             return text
-        if self.at_sym("-"):
-            self.bump()
-            let inner = self.int_lit_text()
-            if not self.ok():
-                return ""
-            return par_negate_text(inner)
         self.fail_here("expected an integer")
         return ""
 
@@ -1294,6 +1330,13 @@ impl Parser:
     // With build false the type is parsed and discarded (let-else
     // types, which Rust drops) and 0 is returned on success.
     fn type_(mut self, build: Bool) -> Int:
+        if not self.enter():
+            return -1
+        let result = self.type_inner(build)
+        self.depth -= 1
+        return result
+
+    fn type_inner(mut self, build: Bool) -> Int:
         let line = self.cur_line()
         let col = self.cur_col()
         if self.eat_sym("&"):
@@ -1430,7 +1473,11 @@ impl Parser:
     // bit xor, bit and, shift, additive, multiplicative, unary,
     // cast, postfix, primary.
     fn expr(mut self) -> Int:
-        return self.ternary()
+        if not self.enter():
+            return -1
+        let result = self.ternary()
+        self.depth -= 1
+        return result
 
     fn ternary(mut self) -> Int:
         let line = self.cur_line()
@@ -1445,7 +1492,7 @@ impl Parser:
                 return -1
             if not self.eat_kw("else"):
                 return self.fail_here("expected 'else' in conditional expression: value if cond else other")
-            let else_expr = self.ternary()
+            let else_expr = self.expr()
             if else_expr < 0:
                 return -1
             let node = self.mk("ternary", "", "", line, col)
@@ -1505,7 +1552,11 @@ impl Parser:
         if lhs < 0:
             return -1
         let ops = self.level_ops(level)
+        let mut chain = 0
         while true:
+            chain += 1
+            if chain > 256:
+                return self.fail_depth()
             let mut op = ""
             for candidate in ops:
                 if self.at_sym(candidate) or self.at_kw(candidate):
@@ -1555,6 +1606,13 @@ impl Parser:
         return node
 
     fn unary(mut self) -> Int:
+        if not self.enter():
+            return -1
+        let result = self.unary_inner()
+        self.depth -= 1
+        return result
+
+    fn unary_inner(mut self) -> Int:
         let line = self.cur_line()
         let col = self.cur_col()
         if self.at_kw("not"):
@@ -1611,7 +1669,11 @@ impl Parser:
         let mut inner = self.primary()
         if inner < 0:
             return -1
+        let mut chain = 0
         while true:
+            chain += 1
+            if chain > 256:
+                return self.fail_depth()
             let line = self.cur_line()
             let col = self.cur_col()
             if self.at_sym("("):
@@ -1949,6 +2011,6 @@ pub fn parse(src: String, file: String) -> ast.ParseResult:
     let mut toks = lexed.tokens
     if toks.len() == 0:
         toks.push(ast.Token(kind="eof", text="", line=1, col=1, parts=[]))
-    let mut parser = Parser(toks=toks, pos=0, file=file, arena=ast.Arena(nodes=[]), diag=diag.ok_diag())
+    let mut parser = Parser(toks=toks, pos=0, file=file, arena=ast.Arena(nodes=[]), diag=diag.ok_diag(), depth=0)
     let root = parser.program()
     return ast.ParseResult(arena=parser.arena, root=root, diag=parser.diag)

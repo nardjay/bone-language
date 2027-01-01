@@ -210,6 +210,22 @@ pub fn check(program: &Program) -> BResult<Checked> {
         loop_labels: Vec::new(),
     };
     c.collect(program)?;
+    // Entry-point signature: fn main() or fn main(args: Vec<String>),
+    // optionally returning Int (exit code) or Unit. Without this, a
+    // wrong-typed parameter silently received the args vector pointer.
+    if let Some(f) = c.functions.get(&(String::new(), "main".to_string())) {
+        let bad_param = f.params.len() > 1
+            || (f.params.len() == 1
+                && matches!(&f.params[0].ty, Some(t) if *t != Type::VecT(Box::new(Type::StringT))));
+        let bad_ret = matches!(&f.ret, Some(t) if *t != Type::Int && *t != Type::Unit);
+        if bad_param || bad_ret {
+            return Err(Diagnostic::new(
+                f.span.clone(),
+                "E5004",
+                "fn main takes no arguments or one Vec<String> argument and returns Int or nothing",
+            ));
+        }
+    }
     c.eval_consts()?;
     c.check_bodies(program)?;
     let fn_symbols = c

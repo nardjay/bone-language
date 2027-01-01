@@ -93,6 +93,16 @@ impl Lexer {
     fn err(&self, msg: &str, hint: &str) -> Diagnostic {
         Diagnostic::new(self.span(), "E1001", msg.to_string()).hint(hint.to_string())
     }
+    /// peek() returns '\0' both at EOF and for a literal NUL byte in
+    /// the source. A literal NUL must be an error, not silently
+    /// truncate the rest of the file.
+    fn at_real_nul(&self) -> bool {
+        self.pos < self.chars.len() && self.chars[self.pos] == '\0'
+    }
+    fn nul_err(&self) -> Diagnostic {
+        Diagnostic::new(self.span(), "E1007", "unexpected NUL character in source")
+            .hint("remove the NUL byte; Bone source is plain text")
+    }
 
     fn run(&mut self) -> BResult<()> {
         loop {
@@ -104,6 +114,9 @@ impl Lexer {
             }
             let c = self.peek();
             if c == '\0' {
+                if self.at_real_nul() {
+                    return Err(self.nul_err());
+                }
                 break;
             }
             if c == '\n' {
@@ -189,6 +202,9 @@ impl Lexer {
             }
             let c = self.peek();
             if c == '\0' {
+                if self.at_real_nul() {
+                    return Err(self.nul_err());
+                }
                 return Ok(false);
             }
             if c == '\n' {

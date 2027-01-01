@@ -1,12 +1,28 @@
 # `bone fmt` — AST-based formatter plan (deferred)
 
-Status: **assessed, not implemented in the v0.1.0-alpha review-fix pass.**
-Current formatter (`src/fmt.rs`, 132 lines) is line-based: indent
-normalization to 4 spaces, trailing-whitespace trim, comma spacing,
-sorted top imports, blank-line collapse, final newline. It is
-deterministic and idempotent (integration-tested) and preserves comments
-and strings, but it cannot fix spacing inside expressions, wrap long
-lines, or normalize constructs it does not parse.
+Status: **AST rewrite still deferred; line-based formatter hardened
+in the review-2 fix pass (finding 6).** Current formatter
+(`src/fmt.rs`) is line-based: indent normalization to 4 spaces,
+trailing-whitespace trim, comma spacing, sorted top imports,
+blank-line collapse, final newline. It cannot fix spacing inside
+expressions, wrap long lines, or normalize constructs it does not
+parse.
+
+Hardening done instead of the rewrite (fuzz + targeted tests found
+real silent-damage bugs, now fixed with regressions):
+- A tab inside a string literal was expanded to four spaces,
+  changing program output; tabs/commas inside string, char, and
+  raw-string literals and both comment kinds are now verbatim.
+- Block-comment interiors were re-indented, comma-fixed, and
+  blank-collapsed; lines inside a multi-line block comment are now
+  left completely untouched.
+- `,\t` was not idempotent; comma spacing now consumes tabs too.
+- `tests/formatter.rs` gates: idempotence over examples + corpus +
+  selfhost sources, literal/comment preservation cases,
+  malformed-input idempotence, formatted examples still check, and
+  a formatted program runs byte-identically. The fuzz harness
+  (`tests/fuzz_robustness.rs`) also asserts fmt idempotence on
+  every generated input.
 
 ## Why not in this pass
 
@@ -26,7 +42,10 @@ current documented limit.
    (group/nest/line), one official style: 4-space indent, Style B blocks,
    max line width decided once (e.g. 100), deterministic operator
    spacing and parenthesization from AST structure (not source text).
-4. **Safety gates before replacing line-based fmt**:
+4. **Safety gates before replacing line-based fmt** (idempotence,
+   comment/literal preservation, and check/run preservation for the
+   current formatter are now covered by `tests/formatter.rs`; an AST
+   printer must pass the same gates plus AST equality):
    - Idempotence: `fmt(fmt(x)) == fmt(x)` on all examples + test corpus.
    - Semantic preservation: `bone check` + run output identical pre/post
      fmt for every example; AST equality ignoring spans/trivia.

@@ -17,11 +17,16 @@ You write `.bone` files in any editor, then compile/run them with the `bone` com
 - Linux x86_64
 - ARM64 (Linux/Android; Windows ARM64 later)
 `bone build main.bone --target windows|linux|arm64`
+(Verification status today: Linux x86_64 native run verified; Windows
+x86_64 executed locally under Wine only; Linux ARM64 locally under QEMU
+only; physical Windows/ARM64 hardware not verified; GitHub CI workflow
+implemented locally only, not committed to GitHub, never executed
+there. See the verification matrix in `../README.md`.)
 
 ## Core goals (user, 2027-01-01)
 1. **Mabilis (fast)** — AOT native machine code, Cranelift optimizations, zero-cost abstractions,
    no GC pauses, small static executables, fast compile times (parallel codegen).
-2. **Secured na nakakamatay (killer security)** — memory-safe by default: no null, no dangling
+2. **Secured na nakakamatay (literally "secured to a deadly degree"; precisely: memory safety by default, with explicit unsafe escape hatches)** — memory-safe by default: no null, no dangling
    pointers, bounds-checked indexing, integer-overflow checks in debug / defined wrap-or-trap in release,
    no undefined behavior in safe Bone, `unsafe` only in explicit marked blocks, capability-style stdlib
    (file/network access must be declared), hardened binaries (PIE/ASLR, stack canaries, NX, RELRO where the OS supports).
@@ -34,7 +39,7 @@ You write `.bone` files in any editor, then compile/run them with the `bone` com
    bit operations + bitfields, exact memory layout `#[repr(C)]` / `#[packed]`, inline assembly `asm!`,
    direct syscalls `std.sys`, FFI to C libraries, compile-time execution `comptime`, and macros.
    Trick power is always visible in the code (`unsafe`/`asm!`/`comptime`) so humans and AI can audit it —
-   that is how madaya and killer security coexist: power on purpose, never by accident.
+   that is how madaya and memory-safety-by-default coexist: power on purpose, never by accident.
 
 ## Honest architecture
 Source `.bone` -> Lexer -> Parser (AST) -> Type checker -> Bone IR -> Cranelift backend -> native machine code -> linker -> executable.
