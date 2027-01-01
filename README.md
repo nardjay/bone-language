@@ -1,1 +1,93 @@
-# bone-language
+# Bone
+
+**Bone** is a serious general-purpose programming language (like Rust), built to
+compile **directly to native machine code** — no bytecode, no VM, no
+interpreter, no transpiling to another language.
+
+```bone
+fn main():
+    let mut hp = 100
+    hp = hp - 35
+    println("HP {hp}")
+```
+
+Pipeline: lexer (INDENT/DEDENT) → parser → type checker → Cranelift backend →
+native machine code → linker → standalone executable.
+
+## Goals
+
+- **Mabilis** — fast AOT native code, small static executables (~50–60 KB),
+  no garbage-collector pauses.
+- **Madaya** — low-level trick power when you ask for it: `unsafe:` blocks,
+  raw pointers, pointer arithmetic, bit operations, `#[repr(C)]` /
+  `#[packed]` layout, `extern "C"` FFI, `comptime`, macros. Always visible,
+  never hidden — `bone audit` lists every unsafe site.
+- **Secured na nakakamatay** — memory-safe by default: no null (`Option`
+  instead), `Result` + `?` instead of exceptions, bounds checks, integer
+  overflow checks, checked casts, no undefined behavior in safe code,
+  hardened binaries where the OS supports it (NX stack, RELRO, Windows
+  NXCompat + ASLR flags).
+- **Madali sa tao at AI** — one obvious way to do things, clear errors with
+  file + line + hint, `bone check --json` machine-readable diagnostics for AI
+  tools, one deterministic formatter style.
+
+## Quick start
+
+```sh
+bone new myproj            # create a project (main.bone + bone.toml)
+bone run myproj/main.bone  # compile to native code and run
+bone build main.bone --target windows   # cross-compile a .exe
+bone build main.bone --target linux     # Linux x86_64
+bone build main.bone --target arm64     # Linux ARM64
+bone check main.bone       # type-check only
+bone check --json main.bone
+bone fmt main.bone         # official formatting
+bone test main.bone        # run #[test] functions
+bone audit main.bone       # list unsafe / asm / extern sites
+```
+
+Building the compiler itself (Stage 0, written in Rust):
+
+```sh
+cargo build --release      # produces target/release/bone
+```
+
+The compiler embeds its freestanding native runtime
+(`runtime/bone_runtime.c`, no libc) and needs `clang` + `ld.lld` /
+`lld-link` on PATH to link executables.
+
+## Targets
+
+| Target flag | Output | Verified |
+|---|---|---|
+| `--target linux` | Linux x86_64 ELF, static, stripped | built **and run** |
+| `--target windows` | Windows x86_64 PE32+ `.exe`, kernel32 only | format + imports verified; not run here (no Wine) |
+| `--target arm64` | Linux ARM64 ELF, static, stripped | format + disassembly verified; not run here (no qemu) |
+
+## Examples
+
+In `examples/`: `hello`, `player` (struct/enum/match), `calculator` (args),
+`sorting` (closures), `json_demo`, `file_tool`, `text_game` (interactive),
+`madaya` (unsafe/pointers/repr), `modules_main` + `greeter` (modules).
+
+## Docs
+
+- `LANGUAGE.md` — every implemented feature + stdlib, with runnable examples
+  and an honest limits section.
+- `FEATURES.md` — feature/status list: implemented vs subset vs not-yet.
+- `SPEC.md` / `SYNTAX.md` — the original design spec and Style B indent
+  syntax law.
+- `AUDIT-v1.0.md` — pre-release audit with evidence.
+- `runtime/README.md` — native runtime ABI contract.
+
+## Self-hosting roadmap
+
+Stage 0 (this release): compiler written in Rust. Stage 1: rewrite the Bone
+compiler in Bone (FFI to Cranelift first, later Bone-written native codegen).
+Stage 2: Bone compiler compiles itself, full tests + fixed-point check.
+Stage 3: Rust retired to a frozen seed.
+
+## Name note
+
+An older "Bone Lisp" exists, so publishing/selling as just "Bone" may
+conflict. Personal use is fine.

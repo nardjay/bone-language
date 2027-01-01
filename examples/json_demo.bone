@@ -1,0 +1,10 @@
+import std.json
+
+fn main():
+    let text = "\{\"name\": \"Elon\", \"hp\": 75, \"tags\": [\"bone\", \"native\"]\}"
+    let doc = json.parse(text).unwrap()
+    println("name: {doc.get(\"name\").unwrap().as_string().unwrap()}")
+    println("hp: {doc.get(\"hp\").unwrap().as_int().unwrap()}")
+    println("tag0: {doc.get(\"tags\").unwrap().at(0).unwrap().as_string().unwrap()}")
+    let built = json.object({"lang": json.string("Bone"), "version": json.int(1), "fast": json.bool(true)})
+    println("built: {built.stringify()}")

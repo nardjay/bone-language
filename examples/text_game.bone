@@ -1,0 +1,22 @@
+// Mini text game: guess the number. Run: bone run text_game.bone
+import std.random
+
+fn main():
+    random.seed(42)
+    let secret = random.range(1, 101)
+    println("Guess a number 1..100")
+    let mut tries = 0
+    loop:
+        let line = read_line("guess: ")
+        if line == "":
+            println("bye")
+            break
+        let guess = parse_int(line.trim()).unwrap_or(-1)
+        tries += 1
+        if guess == secret:
+            println("correct in {tries} tries!")
+            break
+        elif guess < secret:
+            println("higher")
+        else:
+            println("lower")

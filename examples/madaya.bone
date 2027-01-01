@@ -1,0 +1,17 @@
+// Madaya: low-level trick power, always visible.
+#[repr(C)]
+struct Header:
+    magic: U32
+    version: U16
+    flags: U16
+
+fn main():
+    println("Header size: {size_of<Header>()} align: {align_of<Header>()}")
+    let mut hp = 100
+    unsafe:
+        let p: *mut Int = ptr_mut_of(hp)
+        *p = 9999
+        asm!("nop")
+    println("hp after unsafe: {hp}")
+    let flags = (0b1010 << 4) | 0b0011
+    println("flags: {flags}")

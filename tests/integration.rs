@@ -1,0 +1,381 @@
+// Bone integration tests: compile real .bone programs to native code and run them.
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn bone() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_bone"))
+}
+
+fn temp_dir() -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("bone_test_{}_{}", std::process::id(), n));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct Output {
+    stdout: String,
+    stderr: String,
+    code: i32,
+}
+
+fn run_src(src: &str) -> Output {
+    run_src_args(src, &[], None)
+}
+
+fn run_src_args(src: &str, args: &[&str], stdin: Option<&str>) -> Output {
+    let dir = temp_dir();
+    let file = dir.join("main.bone");
+    std::fs::write(&file, src).unwrap();
+    let mut cmd = Command::new(bone());
+    cmd.arg("run").arg(&file);
+    if !args.is_empty() {
+        cmd.arg("--").args(args);
+    }
+    cmd.current_dir(&dir);
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    if let Some(input) = stdin {
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    Output {
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        code: out.status.code().unwrap_or(-1),
+    }
+}
+
+fn check_src(src: &str) -> Output {
+    let dir = temp_dir();
+    let file = dir.join("main.bone");
+    std::fs::write(&file, src).unwrap();
+    let out = Command::new(bone()).arg("check").arg(&file).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    Output {
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        code: out.status.code().unwrap_or(-1),
+    }
+}
+
+macro_rules! run_test {
+    ($name:ident, $src:expr, $expected:expr) => {
+        #[test]
+        fn $name() {
+            let out = run_src($src);
+            assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+            assert_eq!(out.stdout.trim(), $expected);
+        }
+    };
+}
+
+macro_rules! error_test {
+    ($name:ident, $src:expr, $needle:expr) => {
+        #[test]
+        fn $name() {
+            let out = check_src($src);
+            assert_ne!(out.code, 0, "expected failure, stdout: {}", out.stdout);
+            assert!(
+                out.stderr.contains($needle),
+                "stderr {:?} should contain {:?}",
+                out.stderr,
+                $needle
+            );
+        }
+    };
+}
+
+run_test!(hello, "fn main():\n    println(\"Hello from Bone!\")\n", "Hello from Bone!");
+run_test!(arithmetic, "fn main():\n    println(2 + 3 * 4)\n    println(17 % 5)\n    println(2 << 10)\n", "14\n2\n2048");
+run_test!(interpolation, "fn main():\n    let hp = 75\n    println(\"HP {hp} of {hp + 25}\")\n", "HP 75 of 100");
+run_test!(if_elif_else, "fn main():\n    let x = 7\n    if x > 10:\n        println(\"big\")\n    elif x > 5:\n        println(\"mid\")\n    else:\n        println(\"small\")\n", "mid");
+run_test!(while_loop, "fn main():\n    let mut i = 0\n    let mut sum = 0\n    while i < 5:\n        sum += i\n        i += 1\n    println(sum)\n", "10");
+run_test!(for_range, "fn main():\n    let mut sum = 0\n    for i in 1..=100:\n        sum += i\n    println(sum)\n", "5050");
+run_test!(for_vec, "fn main():\n    let mut sum = 0\n    for n in [1, 2, 3, 4]:\n        sum += n\n    println(sum)\n", "10");
+run_test!(recursion_fib, "fn fib(n: Int) -> Int:\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n\nfn main():\n    println(fib(15))\n", "610");
+run_test!(struct_and_method, "struct Point:\n    x: Int\n    y: Int\n\nimpl Point:\n    fn sum(self) -> Int:\n        return self.x + self.y\n\nfn main():\n    let p = Point(x=3, y=4)\n    println(p.sum())\n", "7");
+run_test!(enum_match, "enum Event:\n    Damage(amount: Int)\n    Heal(amount: Int)\n    Idle\n\nfn apply(hp: Int, e: Event) -> Int:\n    match e:\n        Event.Damage(a):\n            return hp - a\n        Event.Heal(a):\n            return hp + a\n        Event.Idle:\n            return hp\n\nfn main():\n    println(apply(100, Event.Damage(35)))\n    println(apply(65, Event.Heal(10)))\n", "65\n75");
+run_test!(match_expr, "fn main():\n    let grade = match 85:\n        90..100: \"A\"\n        80..89: \"B\"\n        _: \"C\"\n    println(grade)\n", "B");
+run_test!(match_guard, "fn main():\n    let x = 42\n    match x:\n        n if n > 100:\n            println(\"huge\")\n        n if n > 10:\n            println(\"big {n}\")\n        _:\n            println(\"small\")\n", "big 42");
+run_test!(option_result, "fn div(a: Int, b: Int) -> Result<Int, String>:\n    if b == 0:\n        return Err(\"div by zero\")\n    return Ok(a / b)\n\nfn calc() -> Result<Int, String>:\n    let x = div(10, 2)?\n    return Ok(x + 1)\n\nfn main():\n    println(calc().unwrap())\n    println(div(1, 0).unwrap_or(9))\n    let o: Option<Int> = Some(5)\n    println(o.map(|v| v * 2).unwrap())\n", "6\n9\n10");
+run_test!(if_let, "fn main():\n    let o: Option<Int> = Some(3)\n    if let Some(v) = o:\n        println(v)\n    else:\n        println(\"none\")\n", "3");
+run_test!(closures_capture, "fn main():\n    let base = 100\n    let add = |x| x + base\n    println(add(5))\n    let nums = [1, 2, 3]\n    println(nums.map(|n| n * 10))\n    println(nums.filter(|n| n > 1))\n    println(nums.fold(0, |acc, n| acc + n))\n", "105\n[10, 20, 30]\n[2, 3]\n6");
+run_test!(generics, "fn identity<T>(x: T) -> T:\n    return x\n\nstruct Box<T>:\n    value: T\n\nfn main():\n    println(identity(42))\n    println(identity(\"bone\"))\n    println(Box(value=7).value)\n", "42\nbone\n7");
+run_test!(trait_default, "trait Named:\n    fn name(self) -> String\n    fn shout(self) -> String:\n        return self.name().upper() + \"!\"\n\nstruct Hero:\n    title: String\n\nimpl Named for Hero:\n    fn name(self) -> String:\n        return self.title\n\nfn main():\n    println(Hero(title=\"bone\").shout())\n", "BONE!");
+run_test!(strings, "fn main():\n    let s = \"  Bone Language  \"\n    println(s.trim().lower())\n    println(\"a,b,c\".split(\",\"))\n    println([\"x\", \"y\"].join(\"-\"))\n    println(\"hello\".replace(\"l\", \"L\"))\n    println(\"héllo\".char_count())\n", "bone language\n[a, b, c]\nx-y\nheLLo\n5");
+run_test!(vec_methods, "fn main():\n    let mut nums = [5, 3, 8, 1]\n    nums.push(9)\n    nums.sort()\n    println(nums)\n    println(nums.pop().unwrap())\n    println(nums.sum())\n    println(nums[1..3])\n", "[1, 3, 5, 8, 9]\n9\n17\n[3, 5]");
+run_test!(map_methods, "fn main():\n    let mut scores: Map<String, Int> = {\"elon\": 100, \"bone\": 90}\n    println(scores.get(\"elon\").unwrap())\n    println(scores.get_or(\"missing\", 7))\n    scores.set(\"new\", 1)\n    println(scores.len())\n    println(scores.has(\"bone\"))\n", "100\n7\n3\ntrue");
+run_test!(floats, "fn main():\n    println(3.5 + 1.5)\n    println(to_int(9.9))\n    println(to_float(3))\n    println(parse_float(\"2.5\").unwrap())\n", "5\n9\n3\n2.5");
+run_test!(bool_logic, "fn main():\n    println(true and not false)\n    println(false or true)\n    println(1 < 2 && 3 > 2)\n", "true\ntrue\ntrue");
+run_test!(ternary, "fn main():\n    let hp = 75\n    println(\"strong\" if hp > 50 else \"weak\")\n", "strong");
+run_test!(tuples, "fn main():\n    let pair = (1, \"one\")\n    let (a, b) = pair\n    println(a)\n    println(b)\n", "1\none");
+run_test!(default_and_named_args, "fn greet(name: String, punct: String = \"!\") -> String:\n    return \"Hello {name}{punct}\"\n\nfn main():\n    println(greet(\"Elon\"))\n    println(greet(\"Elon\", punct=\"?\"))\n", "Hello Elon!\nHello Elon?");
+run_test!(const_and_comptime, "const MAX: Int = 100\n\nfn main():\n    let x = comptime:\n        6 * 7\n    println(MAX + x)\n", "142");
+run_test!(macro_expand, "macro double_it(x):\n    x + x\n\nfn main():\n    println(double_it!(21))\n", "42");
+run_test!(unsafe_pointer, "fn main():\n    let mut hp = 100\n    unsafe:\n        let p: *mut Int = ptr_mut_of(hp)\n        *p = 9999\n        asm!(\"nop\")\n    println(hp)\n", "9999");
+run_test!(repr_c_size, "#[repr(C)]\nstruct Header:\n    magic: U32\n    version: U16\n    flags: U16\n\nfn main():\n    println(size_of<Header>())\n    println(align_of<Header>())\n", "8\n4");
+run_test!(labeled_break, "fn main():\n    let mut found = 0\n    for i in 0..10 outer:\n        for j in 0..10:\n            if i * j == 12:\n                found = i * 100 + j\n                break outer\n    println(found)\n", "206");
+run_test!(while_let, "fn main():\n    let mut stack = [1, 2, 3]\n    let mut sum = 0\n    while let Some(v) = stack.pop():\n        sum += v\n    println(sum)\n", "6");
+run_test!(let_else, "fn main():\n    let o: Option<Int> = Some(3)\n    let Some(v) = o else:\n        panic(\"nope\")\n    println(v)\n", "3");
+run_test!(struct_update, "struct Player:\n    name: String\n    hp: Int\n\nfn main():\n    let p = Player(name=\"Elon\", hp=100)\n    let hurt = Player(..p, hp=50)\n    println(\"{hurt.name} {hurt.hp}\")\n", "Elon 50");
+run_test!(fixed_array, "fn main():\n    let arr: [Int; 3] = [10, 20, 30]\n    println(arr[1])\n    println(arr.len())\n", "20\n3");
+run_test!(raw_string, "fn main():\n    let p = r\"C:\\path\"\n    println(p.len())\n", "7");
+run_test!(std_math, "import std.math\n\nfn main():\n    println(math.max(3, 9))\n    println(math.clamp(15, 0, 10))\n    println(math.sqrt(16.0))\n", "9\n10\n4");
+run_test!(std_string_list, "import std.string\nimport std.list\n\nfn main():\n    println(string.upper(\"bone\"))\n    println(list.range(0, 5))\n    println(list.sum([1, 2, 3]))\n", "BONE\n[0, 1, 2, 3, 4]\n6");
+run_test!(std_json, "import std.json\n\nfn main():\n    let doc = json.parse(\"\\{\\\"name\\\": \\\"Elon\\\", \\\"hp\\\": 75\\}\").unwrap()\n    println(doc.get(\"name\").unwrap().as_string().unwrap())\n    println(doc.get(\"hp\").unwrap().as_int().unwrap())\n", "Elon\n75");
+run_test!(std_random_deterministic, "import std.random\n\nfn main():\n    random.seed(7)\n    let a = random.range(1, 100)\n    random.seed(7)\n    println(random.range(1, 100) == a)\n", "true");
+run_test!(std_sys, "import std.sys\n\nfn main():\n    println(sys.platform())\n    println(sys.arch())\n", "linux\nx86_64");
+error_test!(err_shadowing_same_block, "fn main():\n    let x = 1\n    let x = 2\n    println(x)\n", "already declared");
+run_test!(string_index_char, "fn main():\n    println(\"abc\"[1])\n    println(\"bone\".chars())\n", "b\n[b, o, n, e]");
+run_test!(higher_order_fn, "fn twice(f: fn(Int) -> Int, x: Int) -> Int:\n    return f(f(x))\n\nfn inc(x: Int) -> Int:\n    return x + 1\n\nfn main():\n    println(twice(inc, 10))\n    println(twice(|v| v * 3, 2))\n", "12\n18");
+
+#[test]
+fn exit_code_is_returned() {
+    let out = run_src("fn main() -> Int:\n    return 7\n");
+    assert_eq!(out.code, 7);
+}
+
+#[test]
+fn args_exclude_program_name() {
+    let out = run_src_args(
+        "fn main(args: Vec<String>):\n    println(args.len())\n    println(args[0])\n",
+        &["hello"],
+        None,
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.stdout.trim(), "1\nhello");
+}
+
+#[test]
+fn read_line_from_stdin() {
+    let out = run_src_args(
+        "fn main():\n    let line = read_line()\n    println(\"got: {line}\")\n",
+        &[],
+        Some("bone\n"),
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.stdout.trim(), "got: bone");
+}
+
+#[test]
+fn file_round_trip() {
+    let out = run_src(
+        "import std.file\n\nfn main():\n    file.write(\"demo.txt\", \"native bone\\n\").unwrap()\n    print(file.read(\"demo.txt\").unwrap())\n    println(file.exists(\"demo.txt\"))\n    file.delete(\"demo.txt\").unwrap()\n    println(file.exists(\"demo.txt\"))\n",
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.stdout.trim(), "native bone\ntrue\nfalse");
+}
+
+#[test]
+fn overflow_panics() {
+    let out = run_src("fn main():\n    let x = 9223372036854775807\n    println(x + 1)\n");
+    assert_eq!(out.code, 101);
+    assert!(out.stderr.contains("integer overflow"), "{}", out.stderr);
+}
+
+#[test]
+fn bounds_panics() {
+    let out = run_src("fn main():\n    let v = [1, 2, 3]\n    println(v[10])\n");
+    assert_eq!(out.code, 101);
+    assert!(out.stderr.contains("index out of bounds"), "{}", out.stderr);
+}
+
+#[test]
+fn div_zero_panics() {
+    let out = run_src("fn main():\n    let y = 0\n    println(10 / y)\n");
+    assert_eq!(out.code, 101);
+    assert!(out.stderr.contains("division by zero"), "{}", out.stderr);
+}
+
+#[test]
+fn cast_out_of_range_panics() {
+    let out = run_src("fn main():\n    println(300 as U8)\n");
+    assert_eq!(out.code, 101);
+    assert!(out.stderr.contains("cast to U8 out of range"), "{}", out.stderr);
+}
+
+error_test!(err_immutable, "fn main():\n    let x = 1\n    x = 2\n", "immutable");
+error_test!(err_unknown_name, "fn main():\n    println(hp)\n", "unknown name 'hp'");
+error_test!(err_type_mismatch, "fn main():\n    let x: Int = \"hi\"\n", "type mismatch");
+error_test!(err_nonexhaustive, "enum E:\n    A\n    B\n\nfn f(e: E) -> Int:\n    match e:\n        E.A:\n            return 1\n\nfn main():\n    println(f(E.A))\n", "not exhaustive");
+error_test!(err_tab, "fn main():\n\tprintln(\"hi\")\n", "tab character");
+error_test!(err_semicolon, "fn main():\n    println(\"hi\");\n", "semicolons are not used");
+error_test!(err_unsafe_required, "fn main():\n    let mut x = 1\n    let p = ptr_mut_of(x)\n    println(x)\n", "only allowed inside unsafe");
+error_test!(err_null, "fn main():\n    let x = null\n", "unknown name 'null'");
+error_test!(err_wrong_arg_count, "fn add(a: Int, b: Int) -> Int:\n    return a + b\n\nfn main():\n    println(add(1))\n", "takes 2 argument");
+error_test!(err_missing_return, "fn f() -> Int:\n    let x = 1\n\nfn main():\n    println(f())\n", "return");
+error_test!(err_chained_comparison, "fn main():\n    println(1 < 2 < 3)\n", "cannot be chained");
+error_test!(err_asm_unsupported, "fn main():\n    unsafe:\n        asm!(\"mov rax, 1\")\n", "asm!");
+
+#[test]
+fn check_json_ok_and_error() {
+    let dir = temp_dir();
+    let good = dir.join("good.bone");
+    std::fs::write(&good, "fn main():\n    println(\"hi\")\n").unwrap();
+    let out = Command::new(bone()).arg("check").arg("--json").arg(&good).output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\"ok\":true"));
+    let bad = dir.join("bad.bone");
+    std::fs::write(&bad, "fn main():\n    let x: Int = \"hi\"\n").unwrap();
+    let out = Command::new(bone()).arg("check").arg("--json").arg(&bad).output().unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("\"ok\":false"), "{}", text);
+    assert!(text.contains("\"line\":2"), "{}", text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fmt_is_idempotent() {
+    let dir = temp_dir();
+    let file = dir.join("main.bone");
+    std::fs::write(&file, "import std.math\n\nfn main():\n    let x=1\n    println( x )\n").unwrap();
+    let out = Command::new(bone()).arg("fmt").arg(&file).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let once = std::fs::read_to_string(&file).unwrap();
+    let out = Command::new(bone()).arg("fmt").arg("--check").arg(&file).output().unwrap();
+    assert!(out.status.success(), "fmt --check after fmt must pass");
+    let out = Command::new(bone()).arg("fmt").arg(&file).output().unwrap();
+    assert!(out.status.success());
+    let twice = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(once, twice);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bone_new_creates_runnable_project() {
+    let dir = temp_dir();
+    let proj = dir.join("myproj");
+    let out = Command::new(bone()).arg("new").arg(&proj).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(proj.join("main.bone").exists());
+    assert!(proj.join("bone.toml").exists());
+    let out = Command::new(bone()).arg("run").arg(proj.join("main.bone")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Hello"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bone_test_runs_test_fns() {
+    let dir = temp_dir();
+    let file = dir.join("main.bone");
+    std::fs::write(
+        &file,
+        "fn add(a: Int, b: Int) -> Int:\n    return a + b\n\n#[test]\nfn test_add():\n    assert_eq(add(2, 3), 5)\n\nfn main():\n    println(add(1, 2))\n",
+    )
+    .unwrap();
+    let out = Command::new(bone()).arg("test").arg(&file).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("ok test_add"), "{}", text);
+    assert!(text.contains("1 test(s) passed"), "{}", text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bone_audit_lists_unsafe() {
+    let dir = temp_dir();
+    let file = dir.join("main.bone");
+    std::fs::write(
+        &file,
+        "fn main():\n    let mut x = 1\n    unsafe:\n        let p = ptr_mut_of(x)\n        *p = 2\n    println(x)\n",
+    )
+    .unwrap();
+    let out = Command::new(bone()).arg("audit").arg(&file).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("unsafe"), "{}", text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn modules_and_privacy() {
+    let dir = temp_dir();
+    std::fs::write(
+        dir.join("greeter.bone"),
+        "pub fn greet(name: String) -> String:\n    return \"Hello, {name}!\"\n\nfn secret() -> Int:\n    return 42\n",
+    )
+    .unwrap();
+    let main = dir.join("main.bone");
+    std::fs::write(&main, "import greeter\n\nfn main():\n    println(greeter.greet(\"Elon\"))\n").unwrap();
+    let out = Command::new(bone()).arg("run").arg(&main).current_dir(&dir).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Hello, Elon!");
+    std::fs::write(&main, "import greeter\n\nfn main():\n    println(greeter.secret())\n").unwrap();
+    let out = Command::new(bone()).arg("check").arg(&main).current_dir(&dir).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("private"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn circular_import_is_error() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("a.bone"), "import b\n\nfn main():\n    println(b.f())\n").unwrap();
+    std::fs::write(dir.join("b.bone"), "import a\n\npub fn f() -> Int:\n    return 1\n").unwrap();
+    let out = Command::new(bone()).arg("check").arg(dir.join("a.bone")).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("circular import"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_target_artifacts() {
+    let dir = temp_dir();
+    let file = dir.join("main.bone");
+    std::fs::write(&file, "fn main():\n    println(\"Hello from Bone!\")\n").unwrap();
+    // Linux: ELF x86-64, and it runs.
+    let linux = dir.join("hello_linux");
+    let out = Command::new(bone())
+        .args(["build"])
+        .arg(&file)
+        .args(["--target", "linux", "-o"])
+        .arg(&linux)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let bytes = std::fs::read(&linux).unwrap();
+    assert_eq!(&bytes[0..4], b"\x7fELF");
+    assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 62, "x86-64 machine");
+    let run = Command::new(&linux).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "Hello from Bone!");
+    // Windows: PE32+ x86-64 (format-verified only; cannot run here).
+    let win = dir.join("hello.exe");
+    let out = Command::new(bone())
+        .args(["build"])
+        .arg(&file)
+        .args(["--target", "windows", "-o"])
+        .arg(&win)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let bytes = std::fs::read(&win).unwrap();
+    assert_eq!(&bytes[0..2], b"MZ");
+    let pe_off = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+    assert_eq!(&bytes[pe_off..pe_off + 4], b"PE\0\0");
+    assert_eq!(u16::from_le_bytes([bytes[pe_off + 4], bytes[pe_off + 5]]), 0x8664, "x86-64 COFF");
+    // ARM64: ELF aarch64 (format-verified only; cannot run here).
+    let arm = dir.join("hello_arm64");
+    let out = Command::new(bone())
+        .args(["build"])
+        .arg(&file)
+        .args(["--target", "arm64", "-o"])
+        .arg(&arm)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let bytes = std::fs::read(&arm).unwrap();
+    assert_eq!(&bytes[0..4], b"\x7fELF");
+    assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 183, "aarch64 machine");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,106 @@
+# Bone v1.0 — Feature / Status List
+
+Honest status of every spec item. Nothing is faked: a feature is either
+implemented and tested, a real documented subset, or listed as not-yet.
+
+## Implemented and tested
+
+### Toolchain
+- `bone new` — project scaffold (main.bone + bone.toml), runnable immediately
+- `bone run` — compile to native code and run (host Linux x86_64), `-- args`
+- `bone build --target linux|windows|arm64` — cross-compile native executables
+- `bone check` / `bone check --json` — type-check, machine-readable diagnostics
+- `bone fmt` / `bone fmt --check` — deterministic formatter, idempotent
+- `bone test` — runs `#[test]` functions natively
+- `bone audit` — lists unsafe/asm/extern/pointer sites with file:line
+
+### Language
+- Style B indent syntax: colon + 4-space blocks, tabs = error, `elif`,
+  no semicolons (except inside `[T; N]` array types), one-line blocks
+- Types after name, inference, `let` immutable / `let mut` / `const`
+- Int (i64), Float (f64), Bool, String, Char, Byte, exact ints
+  (I8..I64, U8..U64), checked casts with `as`
+- String interpolation `"{hp}"`, escapes, raw strings `r"..."`,
+  `\{` / `\}` for literal braces, nested strings in interpolation
+- Functions: default args, named args, recursion, generics with trait bounds
+- Closures `|x| expr` with by-value captures, function values `fn(Int) -> Int`
+- Structs + `impl` methods (`self`, `mut self`), struct update `Player(..p, hp=50)`
+- Enums with payloads, exhaustive `match`, patterns, guards, or-patterns,
+  range patterns, match expressions
+- Traits with default methods, static dispatch
+- `Option` / `Result` + `?`, `if let`, `while let`, `let ... else:`
+- Vec / Map / tuple / fixed array `[T; N]` literals and methods
+- Modules: `import greeter`, `import game.player`, `pub` visibility enforced,
+  circular import detection
+- Control flow: if/elif/else, while, loop, for (range/vec/map/string/array),
+  labeled `break outer` / `continue`, ternary `a if cond else b`
+- Operators: arithmetic, comparison (no chaining), `and`/`or`/`not` + `&&`/`||`/`!`,
+  bit ops, shifts, ranges `0..10` / `0..=10`
+- Safety checks at runtime: integer overflow, division by zero, index bounds,
+  shift range, cast range — all panic with message + file:line, exit 101
+- Errors: file:line:column, error code, message, fix-it hint
+
+### Madaya (low-level, always visible)
+- `unsafe:` blocks, raw pointers `*T` / `*mut T`, deref read/write,
+  pointer arithmetic, `ptr_of` / `ptr_mut_of`, `string.as_ptr()`
+- `#[repr(C)]`, `#[packed]`, `size_of<T>()`, `align_of<T>()`
+- `extern "C":` FFI declarations (calls require `unsafe:`)
+- Declarative expression macros: `macro double_it(x): x + x`, call `double_it!(21)`
+- `#[deprecated("...")]` warnings, `#[test]`
+
+### Standard library
+- Global: println/print/eprintln, panic, assert, assert_eq, read_line/input,
+  to_int/to_float/to_string, parse_int/parse_float, len, range, exit,
+  math aliases (abs/min/max/clamp/sqrt/sin/cos/tan/exp/log/floor/ceil/round/pow)
+- `std.math` — abs/min/max/clamp, sqrt/sin/cos/tan/exp/log/floor/ceil/round/pow, pi/e
+- `std.string` — split/join/trim/upper/lower/contains/starts_with/ends_with/
+  replace/repeat/len/index_of/parse_int/parse_float
+- `std.list` — map/filter/fold/find/any/all/sort/reverse/sum/min/max/range
+- `std.map` — new/get/set/insert/has/remove/keys/values/len
+- `std.file` — read/write/append/exists/delete (Result-returning)
+- `std.json` — parse/stringify + null/bool/int/float/string/array/object builders
+- `std.time` — now_ms/sleep_ms/format/now_string
+- `std.random` — seed/next/range/float/choice/shuffle (deterministic per seed)
+- `std.test` — assert/assert_eq
+- `std.sys` — exit/getenv/platform/arch
+- Methods on String/Vec/Map/Option/Result/Json/Int/Float/Bool/Char/array
+
+## Real subsets (documented limits)
+
+- `asm!` — only `asm!("nop")` in v1.0, on all targets. Any other asm is a
+  clear compile error, never faked.
+- `comptime` — const values and in-function `let x = comptime:` blocks with
+  let-lines + a final value. Const evaluator covers literals, consts,
+  arithmetic, Vec consts, and pure function calls with limited statements.
+  Top-level `comptime:` blocks are rejected with guidance.
+- Macros — declarative expression macros with parameter substitution only.
+  No preprocessor, no token-stream macros.
+- Traits — static dispatch only. No dynamic trait objects (`dyn`) in v1.
+- Modules — one shared global namespace: duplicate function/type names across
+  modules are an error. `pub` visibility is enforced.
+- Formatter — line-based: indent normalization, spacing, sorted top imports,
+  blank-line collapse. Preserves comments/strings; does not reprint the AST.
+- Closures capture by value (snapshot at creation), not by reference.
+- String `len()`/`slice`/`index_of` use byte indices; `s[i]` and iteration
+  use codepoint indices. `char_count()` counts codepoints.
+- Map/Json object iteration order is hash order (unspecified).
+- Linux executables: static, NX stack, RELRO, BIND_NOW, stripped; non-PIE
+  (no ASLR claim on Linux). Windows: NXCompat + DynamicBase + HighEntropyVA.
+- Memory: bump + free-list allocator, chunks never return to the OS,
+  single-threaded runtime, no GC. Long-running programs that allocate in a
+  loop will grow memory until exit.
+- Capability-style stdlib is represented by explicit `import std.file` etc.;
+  no separate capability declaration system yet.
+- Deep recursion can overflow the native stack (no guard page check in v1).
+- Pointer-pointer subtraction: cast to Int for pointer difference in v1.
+
+## Not yet (roadmap, not in v1.0)
+
+- Self-hosting (Stage 1–3, see README) — v1 compiler is Rust (Stage 0)
+- Full inline assembly per target
+- Full comptime (arbitrary code at compile time)
+- Dynamic trait objects, async, threads, networking stdlib
+- Package manager / dependency system
+- Language server / editor tooling
+- Windows ARM64 target (ARM64 here is Linux ARM64)
+- Borrow checker / lifetimes — v1 uses heap values + allocator instead

@@ -1,0 +1,32 @@
+import std.math
+
+struct Player:
+    name: String
+    hp: Int
+    level: Int
+
+enum Event:
+    Damage(amount: Int)
+    Heal(amount: Int)
+    LevelUp
+
+fn apply(player: Player, event: Event) -> Player:
+    match event:
+        Event.Damage(amount):
+            let hp = math.max(0, player.hp - amount)
+            return Player(name=player.name, hp=hp, level=player.level)
+        Event.Heal(amount):
+            let hp = math.min(100, player.hp + amount)
+            return Player(name=player.name, hp=hp, level=player.level)
+        Event.LevelUp:
+            return Player(name=player.name, hp=player.hp, level=player.level + 1)
+
+fn main():
+    let mut hero = Player(name="Elon", hp=100, level=1)
+    hero = apply(hero, Event.Damage(35))
+    hero = apply(hero, Event.Heal(10))
+    hero = apply(hero, Event.LevelUp)
+    if hero.hp > 50:
+        println("{hero.name} is strong: HP {hero.hp} level {hero.level}")
+    else:
+        println("{hero.name} needs rest: HP {hero.hp}")

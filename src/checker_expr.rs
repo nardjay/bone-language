@@ -1,0 +1,1010 @@
+use crate::ast::*;
+use crate::checker::{subst_generics, Checker, ConstVal, Resolved};
+use crate::diag::{BResult, Diagnostic};
+use std::collections::HashSet;
+
+impl Checker {
+    pub(crate) fn expr(&mut self, e: &Expr, expected: Option<&Type>) -> BResult<Type> {
+        let ty = self.expr_inner(e, expected)?;
+        let resolved = self.resolve(&ty);
+        self.ann.types.insert(e.id, resolved.clone());
+        Ok(resolved)
+    }
+
+    fn expr_inner(&mut self, e: &Expr, expected: Option<&Type>) -> BResult<Type> {
+        match &e.kind {
+            ExprKind::IntLit(_) => Ok(expected
+                .filter(|t| t.is_int_like())
+                .cloned()
+                .unwrap_or(Type::Int)),
+            ExprKind::FloatLit(_) => Ok(Type::Float),
+            ExprKind::BoolLit(_) => Ok(Type::Bool),
+            ExprKind::CharLit(_) => Ok(Type::Char),
+            ExprKind::StrLit(parts) => {
+                for p in parts {
+                    if let StrPart::Expr(inner) = p {
+                        self.expr(inner, None)?;
+                    }
+                }
+                Ok(Type::StringT)
+            }
+            ExprKind::Ident(name) => {
+                if let Some(info) = self.lookup(name) {
+                    return Ok(info.ty);
+                }
+                if let Some(cv) = self.ann.consts.get(name).cloned() {
+                    return Ok(match cv {
+                        ConstVal::Int(_) => Type::Int,
+                        ConstVal::Float(_) => Type::Float,
+                        ConstVal::Bool(_) => Type::Bool,
+                        ConstVal::Str(_) => Type::StringT,
+                        ConstVal::Vec(items) => {
+                            let elem = items.first().map(|v| match v {
+                                ConstVal::Int(_) => Type::Int,
+                                ConstVal::Float(_) => Type::Float,
+                                ConstVal::Bool(_) => Type::Bool,
+                                ConstVal::Str(_) => Type::StringT,
+                                ConstVal::Vec(_) => Type::VecT(Box::new(Type::Int)),
+                            }).unwrap_or(Type::Int);
+                            Type::VecT(Box::new(elem))
+                        }
+                    });
+                }
+                if name == "None" {
+                    let inner = self.fresh();
+                    self.ann.calls.insert(e.id, Resolved::VariantCtor("Option".into(), 0));
+                    return Ok(Type::OptionT(Box::new(inner)));
+                }
+                if let Some(f) = self.functions.get(name).cloned() {
+                    // function as value
+                    let ps: Vec<Type> = f.params.iter().filter_map(|p| p.ty.clone()).collect();
+                    self.ann.calls.insert(e.id, Resolved::Function(f.mangled()));
+                    return Ok(Type::FnT(ps, Box::new(f.ret.clone().unwrap_or(Type::Unit))));
+                }
+                Err(Diagnostic::new(e.span.clone(), "E3101", format!("unknown name '{}'", name))
+                    .hint("check the spelling, or declare it with let first"))
+            }
+            ExprKind::Path(_) => Err(Diagnostic::new(e.span.clone(), "E3101", "unexpected path")),
+            ExprKind::Binary(a, op, b) => {
+                // short-circuit still type-checks both sides
+                let lt = self.expr(a, None)?;
+                let rt = self.expr(b, Some(&lt))?;
+                self.binary_type(op, &lt, &rt, &e.span)
+            }
+            ExprKind::Unary(op, inner) => {
+                let t = self.expr(inner, None)?;
+                match op.as_str() {
+                    "!" => {
+                        self.unify(&Type::Bool, &t, &e.span, "after !")?;
+                        Ok(Type::Bool)
+                    }
+                    "-" => {
+                        if t.is_numeric() || matches!(t, Type::Var(_)) {
+                            if matches!(t, Type::Var(_)) {
+                                self.unify(&t, &Type::Int, &e.span, "after -")?;
+                                return Ok(Type::Int);
+                            }
+                            Ok(t)
+                        } else {
+                            Err(Diagnostic::new(e.span.clone(), "E3102",
+                                format!("cannot negate {}", t.display())))
+                        }
+                    }
+                    "~" => {
+                        if t.is_int_like() {
+                            Ok(t)
+                        } else {
+                            Err(Diagnostic::new(e.span.clone(), "E3102",
+                                format!("~ needs an integer, found {}", t.display())))
+                        }
+                    }
+                    _ => Err(Diagnostic::new(e.span.clone(), "E3102", format!("unknown unary {}", op))),
+                }
+            }
+            ExprKind::Deref(inner) => {
+                self.require_unsafe(&e.span, "dereferencing a raw pointer")?;
+                let t = self.expr(inner, None)?;
+                match self.resolve(&t) {
+                    Type::Ptr(elem, _) | Type::Ref(elem, _) => Ok(*elem),
+                    other => Err(Diagnostic::new(e.span.clone(), "E3103",
+                        format!("cannot dereference {}", other.display()))
+                        .hint("only *T raw pointers and &T references can be dereferenced")),
+                }
+            }
+            ExprKind::Ref(inner, mutable) => {
+                let t = self.expr(inner, None)?;
+                Ok(Type::Ref(Box::new(t), *mutable))
+            }
+            ExprKind::Cast(inner, target) => {
+                self.validate_type(target, &e.span)?;
+                let t = self.expr(inner, None)?;
+                let t = self.resolve(&t);
+                let target = target.clone();
+                if matches!(target, Type::Ptr(_, _)) {
+                    self.require_unsafe(&e.span, "casting to a raw pointer")?;
+                }
+                let ok = (t.is_numeric() && target.is_numeric())
+                    || (matches!(t, Type::Ptr(_, _)) && (matches!(target, Type::Ptr(_, _)) || target == Type::Int))
+                    || (t == Type::Int && matches!(target, Type::Ptr(_, _)))
+                    || t == target
+                    || matches!(t, Type::Var(_));
+                if !ok {
+                    return Err(Diagnostic::new(e.span.clone(), "E3104",
+                        format!("cannot cast {} as {}", t.display(), target.display()))
+                        .hint("as casts are for numeric sizes and pointers; use to_string/to_float/to_int otherwise"));
+                }
+                Ok(target)
+            }
+            ExprKind::Try(inner) => {
+                let t = self.expr(inner, None)?;
+                match self.resolve(&t) {
+                    Type::ResultT(ok, err) => {
+                        // current fn must return Result with same error type (or String)
+                        match self.resolve(&self.current_ret.clone()) {
+                            Type::ResultT(_, rerr) => {
+                                self.unify(&rerr, &err, &e.span, "in ? error type")?;
+                            }
+                            other => {
+                                return Err(Diagnostic::new(e.span.clone(), "E3105",
+                                    format!("? needs the function to return Result, but it returns {}", other.display()))
+                                    .hint("change the return type to Result<T, E>, or match on the Result"));
+                            }
+                        }
+                        Ok(*ok)
+                    }
+                    Type::OptionT(inner_t) => {
+                        match self.resolve(&self.current_ret.clone()) {
+                            Type::OptionT(_) => Ok(*inner_t),
+                            other => Err(Diagnostic::new(e.span.clone(), "E3105",
+                                format!("? on Option needs the function to return Option, but it returns {}", other.display()))),
+                        }
+                    }
+                    other => Err(Diagnostic::new(e.span.clone(), "E3105",
+                        format!("? only works on Result and Option, found {}", other.display()))),
+                }
+            }
+            ExprKind::VecLit(items) => {
+                let elem_expected = match expected {
+                    Some(Type::VecT(e)) | Some(Type::Slice(e)) | Some(Type::Array(e, _)) => Some((**e).clone()),
+                    _ => None,
+                };
+                let mut elem_ty = elem_expected.clone().unwrap_or_else(|| self.fresh());
+                for item in items {
+                    let t = self.expr(item, Some(&elem_ty))?;
+                    self.unify(&elem_ty, &t, &item.span, "in list literal")?;
+                    elem_ty = self.resolve(&elem_ty);
+                }
+                if let Some(Type::Array(_, n)) = expected {
+                    if *n != items.len() {
+                        return Err(Diagnostic::new(e.span.clone(), "E3106",
+                            format!("array needs {} elements, found {}", n, items.len())));
+                    }
+                    return Ok(Type::Array(Box::new(elem_ty), *n));
+                }
+                Ok(Type::VecT(Box::new(elem_ty)))
+            }
+            ExprKind::MapLit(pairs) => {
+                let (mut kt, mut vt) = match expected {
+                    Some(Type::MapT(k, v)) => ((**k).clone(), (**v).clone()),
+                    _ => (self.fresh(), self.fresh()),
+                };
+                for (k, v) in pairs {
+                    let t = self.expr(k, Some(&kt))?;
+                    self.unify(&kt, &t, &k.span, "in map key")?;
+                    kt = self.resolve(&kt);
+                    let t = self.expr(v, Some(&vt))?;
+                    self.unify(&vt, &t, &v.span, "in map value")?;
+                    vt = self.resolve(&vt);
+                }
+                if pairs.is_empty() && matches!(kt, Type::Var(_)) {
+                    // default empty map key to String so codegen has a kind; annotation fixes it
+                    if expected.is_none() {
+                        kt = Type::StringT;
+                    }
+                }
+                Ok(Type::MapT(Box::new(kt), Box::new(vt)))
+            }
+            ExprKind::TupleLit(items) => {
+                let mut ts = Vec::new();
+                for item in items {
+                    ts.push(self.expr(item, None)?);
+                }
+                if ts.is_empty() {
+                    Ok(Type::Unit)
+                } else {
+                    Ok(Type::Tuple(ts))
+                }
+            }
+            ExprKind::Field(recv, field) => {
+                // std module constant: math.PI
+                if let ExprKind::Ident(name) = &recv.kind {
+                    if let Some(module) = self.std_aliases.get(name).cloned() {
+                        let canon = format!("{}.{}", module, field);
+                        if let Some(ty) = std_constant_type(&canon) {
+                            self.ann.calls.insert(e.id, Resolved::Builtin(canon));
+                            return Ok(ty);
+                        }
+                        return Err(Diagnostic::new(e.span.clone(), "E3107",
+                            format!("std.{} has no constant '{}'", module, field)));
+                    }
+                    // Enum.Variant unit value
+                    if self.enums.contains_key(name) {
+                        let ty = match expected {
+                            Some(t) => t.clone(),
+                            None => {
+                                let n = self.enums.get(name).map(|i| i.generics.len()).unwrap_or(0);
+                                Type::Named(name.clone(), (0..n).map(|_| self.fresh()).collect())
+                            }
+                        };
+                        let (payload, enum_name, tag) =
+                            self.variant_payload(&[name.clone(), field.clone()], &ty, &e.span)?;
+                        if !payload.is_empty() {
+                            return Err(Diagnostic::new(e.span.clone(), "E3108",
+                                format!("variant {}.{} needs {} value(s): {}.{}(...)",
+                                    name, field, payload.len(), name, field)));
+                        }
+                        self.ann.calls.insert(e.id, Resolved::VariantCtor(enum_name, tag));
+                        return Ok(ty);
+                    }
+                }
+                let rt = self.expr(recv, None)?;
+                let rt = self.resolve(&rt);
+                self.field_type(&rt, field, e)
+            }
+            ExprKind::Index(recv, idx) => {
+                let rt = self.expr(recv, None)?;
+                let rt = self.resolve(&rt);
+                match &rt {
+                    Type::VecT(elem) | Type::Slice(elem) | Type::Array(elem, _) => {
+                        if let ExprKind::Range { lo, hi, .. } = &idx.kind {
+                            let lt = self.expr(lo, Some(&Type::Int))?;
+                            self.unify(&Type::Int, &lt, &lo.span, "in slice range")?;
+                            let ht = self.expr(hi, Some(&Type::Int))?;
+                            self.unify(&Type::Int, &ht, &hi.span, "in slice range")?;
+                            self.ann.types.insert(idx.id, Type::Named("Range".into(), vec![]));
+                            return Ok(Type::VecT(elem.clone()));
+                        }
+                        let it = self.expr(idx, Some(&Type::Int))?;
+                        self.unify(&Type::Int, &it, &idx.span, "in index")?;
+                        Ok((**elem).clone())
+                    }
+                    Type::StringT => {
+                        if let ExprKind::Range { lo, hi, .. } = &idx.kind {
+                            self.expr(lo, Some(&Type::Int))?;
+                            self.expr(hi, Some(&Type::Int))?;
+                            self.ann.types.insert(idx.id, Type::Named("Range".into(), vec![]));
+                            return Ok(Type::StringT);
+                        }
+                        let it = self.expr(idx, Some(&Type::Int))?;
+                        self.unify(&Type::Int, &it, &idx.span, "in string index")?;
+                        Ok(Type::Char)
+                    }
+                    Type::MapT(k, v) => {
+                        let it = self.expr(idx, Some(k))?;
+                        self.unify(k, &it, &idx.span, "in map key")?;
+                        Ok(Type::OptionT(v.clone()))
+                    }
+                    Type::Ptr(elem, _) => {
+                        self.require_unsafe(&e.span, "indexing a raw pointer")?;
+                        let it = self.expr(idx, Some(&Type::Int))?;
+                        self.unify(&Type::Int, &it, &idx.span, "in pointer index")?;
+                        Ok((**elem).clone())
+                    }
+                    Type::Var(_) => {
+                        let elem = self.fresh();
+                        self.unify(&rt, &Type::VecT(Box::new(elem.clone())), &e.span, "in index")?;
+                        let it = self.expr(idx, Some(&Type::Int))?;
+                        self.unify(&Type::Int, &it, &idx.span, "in index")?;
+                        Ok(elem)
+                    }
+                    other => Err(Diagnostic::new(e.span.clone(), "E3109",
+                        format!("cannot index {}", other.display()))),
+                }
+            }
+            ExprKind::Range { lo, hi, .. } => {
+                let lt = self.expr(lo, Some(&Type::Int))?;
+                self.unify(&Type::Int, &lt, &lo.span, "in range")?;
+                let ht = self.expr(hi, Some(&Type::Int))?;
+                self.unify(&Type::Int, &ht, &hi.span, "in range")?;
+                Ok(Type::Named("Range".into(), vec![]))
+            }
+            ExprKind::Ternary { value, cond, else_ } => {
+                let ct = self.expr(cond, Some(&Type::Bool))?;
+                self.unify(&Type::Bool, &ct, &cond.span, "in conditional expression")?;
+                let vt = self.expr(value, expected)?;
+                let et = self.expr(else_, Some(&vt))?;
+                self.unify(&vt, &et, &e.span, "in conditional expression branches")?;
+                Ok(self.resolve(&vt))
+            }
+            ExprKind::Closure { params, body } => {
+                let (exp_params, exp_ret) = match expected {
+                    Some(Type::FnT(ps, r)) => (ps.clone(), Some((**r).clone())),
+                    _ => (Vec::new(), None),
+                };
+                self.push_scope();
+                let mut param_types = Vec::new();
+                for (i, p) in params.iter().enumerate() {
+                    let ty = p
+                        .ty
+                        .clone()
+                        .or_else(|| exp_params.get(i).cloned())
+                        .unwrap_or_else(|| self.fresh());
+                    self.declare(&p.name, ty.clone(), false, &p.span)?;
+                    param_types.push(ty);
+                }
+                // captures: idents in body that resolve to outer scopes
+                let mut used = HashSet::new();
+                collect_idents(body, &mut used);
+                let param_names: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+                let mut captures: Vec<String> = used
+                    .into_iter()
+                    .filter(|n| !param_names.contains(n) && self.lookup_outer(n))
+                    .collect();
+                captures.sort();
+                self.ann.closures.insert(e.id, captures);
+                let bt = self.expr(body, exp_ret.as_ref())?;
+                self.pop_scope();
+                Ok(Type::FnT(param_types, Box::new(bt)))
+            }
+            ExprKind::MatchExpr { scrut, arms } => {
+                let st = self.expr(scrut, None)?;
+                let st = self.resolve(&st);
+                self.check_exhaustive(&st, arms, &e.span)?;
+                let mut result_ty = expected.cloned().unwrap_or_else(|| self.fresh());
+                for arm in arms {
+                    self.push_scope();
+                    self.bind_pattern(&arm.pattern, &st, false, true)?;
+                    if let Some(g) = &arm.guard {
+                        let gt = self.expr(g, Some(&Type::Bool))?;
+                        self.unify(&Type::Bool, &gt, &g.span, "in match guard")?;
+                    }
+                    // arm body: statements; last expr statement is the value
+                    let n = arm.body.len();
+                    for (i, st2) in arm.body.iter().enumerate() {
+                        if i == n - 1 {
+                            if let StmtKind::Expr(inner) = &st2.kind {
+                                let t = self.expr(inner, Some(&result_ty))?;
+                                self.unify(&result_ty, &t, &inner.span, "in match arm")?;
+                                result_ty = self.resolve(&result_ty);
+                                continue;
+                            }
+                        }
+                        self.stmt(st2)?;
+                    }
+                    self.pop_scope();
+                }
+                Ok(result_ty)
+            }
+            ExprKind::StructUpdate { .. } => Err(Diagnostic::new(e.span.clone(), "E3110",
+                "struct update must be used as StructName(field=value, ..base)")),
+            ExprKind::Comptime(body) => {
+                // subset: optional let lines, final expression line; all const-evaluated
+                let mut result: Option<(ConstVal, Type)> = None;
+                for st in body {
+                    match &st.kind {
+                        StmtKind::Let { pattern, value, .. } => {
+                            let v = self.const_eval(value, 0)?;
+                            let vt = self.expr(value, None)?;
+                            if let PatternKind::Binding(name) = &pattern.kind {
+                                self.ann.consts.insert(name.clone(), v);
+                                self.declare(name, self.resolve(&vt), false, &st.span)?;
+                            } else {
+                                return Err(Diagnostic::new(st.span.clone(), "E3016",
+                                    "comptime only supports simple let name = value"));
+                            }
+                        }
+                        StmtKind::Expr(value) => {
+                            let v = self.const_eval(value, 0)?;
+                            let vt = self.expr(value, expected)?;
+                            result = Some((v, vt));
+                        }
+                        _ => {
+                            return Err(Diagnostic::new(st.span.clone(), "E3016",
+                                "comptime expression blocks may only contain let lines and a final value in v1"));
+                        }
+                    }
+                }
+                match result {
+                    Some((v, vt)) => {
+                        self.ann.consts.insert(format!("__comptime_expr_{}", e.id), v);
+                        Ok(vt)
+                    }
+                    None => Err(Diagnostic::new(e.span.clone(), "E3016",
+                        "comptime expression needs a final value line")),
+                }
+            }
+            ExprKind::Asm(text) => {
+                self.require_unsafe(&e.span, "inline assembly")?;
+                if text.trim() != "nop" {
+                    return Err(Diagnostic::new(e.span.clone(), "E3111",
+                        format!("asm!(\"{}\") is not supported in Bone v1.0", text))
+                        .hint("v1.0 supports asm!(\"nop\") on all targets; other instructions are a documented limit, not faked"));
+                }
+                self.unsafe_sites.push((e.span.clone(), "asm!".to_string()));
+                Ok(Type::Unit)
+            }
+            ExprKind::SizeOf(ty) | ExprKind::AlignOf(ty) => {
+                self.validate_type(ty, &e.span)?;
+                Ok(Type::Int)
+            }
+            ExprKind::Call { callee, args } => self.call(e, callee, args, expected),
+            ExprKind::Method { recv, name, args } => self.method_call(e, recv, name, args, expected),
+        }
+    }
+
+    fn lookup_outer(&self, name: &str) -> bool {
+        // any scope except the innermost (closure params)
+        let n = self.scopes.len();
+        if n <= 1 {
+            return false;
+        }
+        self.scopes[..n - 1].iter().rev().any(|s| s.contains_key(name))
+    }
+
+    fn check_args(
+        &mut self,
+        params: &[Param],
+        args: &[Arg],
+        span: &crate::diag::Span,
+        fname: &str,
+        generic_map: &[(String, Type)],
+    ) -> BResult<Vec<Type>> {
+        // returns param types in order; validates count/named/defaults
+        let required = params.iter().filter(|p| p.default.is_none()).count();
+        if args.len() < required || args.len() > params.len() {
+            return Err(Diagnostic::new(span.clone(), "E3112",
+                format!("{} takes {} argument(s), found {}", fname, params.len(), args.len()))
+                .hint(format!("signature: {}({})", fname,
+                    params.iter().map(|p| format!("{}: {}", p.name.trim_start_matches("mut "),
+                        p.ty.as_ref().map(|t| t.display()).unwrap_or_else(|| "_".into())))
+                        .collect::<Vec<_>>().join(", "))));
+        }
+        let mut types = Vec::new();
+        for (i, p) in params.iter().enumerate() {
+            let pty = p.ty.clone().unwrap_or(Type::Unit);
+            let pty = subst_generics(&pty, &generic_map.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                &generic_map.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>());
+            types.push(pty.clone());
+            // find arg: positional i or named
+            let arg = args.get(i).filter(|a| a.name.is_none())
+                .or_else(|| args.iter().find(|a| a.name.as_deref() == Some(p.name.trim_start_matches("mut "))));
+            match arg {
+                Some(a) => {
+                    if let Some(n) = &a.name {
+                        if n != p.name.trim_start_matches("mut ") && args.get(i).map(|x| x.name.as_deref()) != Some(Some(n.as_str())) {
+                            // named arg in wrong position is fine if name matches some param
+                            if !params.iter().any(|pp| pp.name.trim_start_matches("mut ") == n) {
+                                return Err(Diagnostic::new(a.value.span.clone(), "E3113",
+                                    format!("{} has no parameter named '{}'", fname, n)));
+                            }
+                        }
+                    }
+                    let at = self.expr(&a.value, Some(&pty))?;
+                    self.unify(&pty, &at, &a.value.span, &format!("in argument '{}' of {}", p.name, fname))?;
+                }
+                None => {
+                    if let Some(d) = &p.default {
+                        let dt = self.expr(d, Some(&pty))?;
+                        self.unify(&pty, &dt, &d.span, "in default argument")?;
+                    } else if i < args.len() {
+                        // positional arg exists but named mismatch already handled
+                        let a = &args[i];
+                        let at = self.expr(&a.value, Some(&pty))?;
+                        self.unify(&pty, &at, &a.value.span, "in argument")?;
+                    }
+                }
+            }
+        }
+        Ok(types)
+    }
+
+    fn call(&mut self, e: &Expr, callee: &Expr, args: &[Arg], expected: Option<&Type>) -> BResult<Type> {
+        match &callee.kind {
+            ExprKind::Ident(name) => {
+                // macro expansion
+                if let Some(macro_name) = name.strip_suffix('!') {
+                    if let Some((params, body)) = self.macros.get(macro_name).cloned() {
+                        if args.len() != params.len() {
+                            return Err(Diagnostic::new(e.span.clone(), "E3114",
+                                format!("macro {}! takes {} argument(s), found {}", macro_name, params.len(), args.len())));
+                        }
+                        let mut expanded = body.clone();
+                        for (p, a) in params.iter().zip(args.iter()) {
+                            expanded = substitute_ident(expanded, p, &a.value);
+                        }
+                        // re-id expanded expr tree so annotations don't collide
+                        reid(&mut expanded);
+                        // store expansion for codegen via a side channel: encode in calls map is not enough;
+                        // we check it here and stash in ann via types; codegen re-expands using same macro table
+                        let t = self.expr(&expanded, expected)?;
+                        self.ann.expansions.insert(e.id, expanded);
+                        self.ann.calls.insert(e.id, Resolved::Builtin(format!("macro:{}", macro_name)));
+                        // stash expanded tree in a global-ish map keyed by expr id through types is hacky;
+                        // codegen receives macros from program and re-expands identically (deterministic ids differ,
+                        // but codegen walks its own expansion and uses type annotations by structure for primitives).
+                        // To keep annotations valid, also record expanded root type under original id.
+                        self.ann.types.insert(e.id, self.resolve(&t));
+                        return Ok(t);
+                    }
+                    return Err(Diagnostic::new(e.span.clone(), "E3114",
+                        format!("unknown macro {}!", macro_name)));
+                }
+                // struct constructor
+                if self.structs.contains_key(name) {
+                    return self.struct_ctor(e, name, args, expected);
+                }
+                // Some/Ok/Err
+                if matches!(name.as_str(), "Some" | "Ok" | "Err") {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(e.span.clone(), "E3112",
+                            format!("{} takes 1 argument", name)));
+                    }
+                    let inner = self.expr(&args[0].value, None)?;
+                    let (ty, tag, enum_name) = match name.as_str() {
+                        "Some" => (Type::OptionT(Box::new(inner)), 1, "Option"),
+                        "Ok" => {
+                            let err = match expected {
+                                Some(Type::ResultT(_, er)) => (**er).clone(),
+                                _ => self.fresh(),
+                            };
+                            (Type::ResultT(Box::new(inner), Box::new(err)), 1, "Result")
+                        }
+                        _ => {
+                            let ok = match expected {
+                                Some(Type::ResultT(o, _)) => (**o).clone(),
+                                _ => self.fresh(),
+                            };
+                            (Type::ResultT(Box::new(ok), Box::new(inner)), 0, "Result")
+                        }
+                    };
+                    self.ann.calls.insert(e.id, Resolved::VariantCtor(enum_name.into(), tag));
+                    return Ok(ty);
+                }
+                // user function
+                if let Some(f) = self.functions.get(name).cloned() {
+                    if f.module != self.current_module && !f.module.is_empty() && !f.is_pub {
+                        return Err(Diagnostic::new(e.span.clone(), "E3115",
+                            format!("fn {} is private to its module", name))
+                            .hint("mark it pub fn in its file"));
+                    }
+                    if f.attrs.iter().any(|a| a.name == "deprecated") {
+                        let msg = f.attrs.iter().find(|a| a.name == "deprecated")
+                            .and_then(|a| a.args.first()).cloned().unwrap_or_default();
+                        self.warnings.push(format!("{}:{}: {} is deprecated {}", e.span.file, e.span.line, name, msg));
+                    }
+                    let generic_map: Vec<(String, Type)> = f
+                        .generics
+                        .iter()
+                        .map(|(g, _)| (g.clone(), self.fresh()))
+                        .collect();
+                    let params: Vec<Param> = f.params.clone();
+                    self.check_args(&params, args, &e.span, name, &generic_map)?;
+                    // trait bounds
+                    for ((g, bounds), (_, gt)) in f.generics.iter().zip(generic_map.iter()) {
+                        let gt = self.resolve(gt);
+                        for b in bounds {
+                            let tname = type_name_of(&gt);
+                            if let Some(tn) = tname {
+                                if !self.trait_impls.contains(&(b.clone(), tn.clone()))
+                                    && !self.generic_params.contains(&tn)
+                                {
+                                    return Err(Diagnostic::new(e.span.clone(), "E3116",
+                                        format!("{} does not implement trait {} (required by {}: {})", tn, b, g, b)));
+                                }
+                            }
+                        }
+                    }
+                    let ret = subst_generics(
+                        &f.ret.clone().unwrap_or(Type::Unit),
+                        &generic_map.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                        &generic_map.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(),
+                    );
+                    self.ann.calls.insert(e.id, Resolved::Function(f.mangled()));
+                    return Ok(self.resolve(&ret));
+                }
+                // extern
+                if let Some(f) = self.externs.get(name).cloned() {
+                    self.require_unsafe(&e.span, &format!("calling extern fn {}", name))?;
+                    let params = f.params.clone();
+                    self.check_args(&params, args, &e.span, name, &[])?;
+                    self.ann.calls.insert(e.id, Resolved::Extern(name.clone()));
+                    return Ok(f.ret.clone().unwrap_or(Type::Unit));
+                }
+                // builtin
+                if let Some(ty) = self.builtin_call(e, name, args, expected)? {
+                    return Ok(ty);
+                }
+                // closure variable
+                if let Some(info) = self.lookup(name) {
+                    let ft = self.resolve(&info.ty);
+                    return self.closure_call(e, &ft, args);
+                }
+                Err(Diagnostic::new(e.span.clone(), "E3117", format!("unknown function '{}'", name))
+                    .hint("check the spelling, or define it with fn"))
+            }
+            ExprKind::Field(recv, field) => {
+                // Enum.Variant(...)
+                if let ExprKind::Ident(enum_name) = &recv.kind {
+                    if self.enums.contains_key(enum_name) {
+                        let ty = match expected {
+                            Some(t) => t.clone(),
+                            None => {
+                                let n = self.enums.get(enum_name).map(|i| i.generics.len()).unwrap_or(0);
+                                Type::Named(enum_name.clone(), (0..n).map(|_| self.fresh()).collect())
+                            }
+                        };
+                        let (payload, en, tag) = self.variant_payload(
+                            &[enum_name.clone(), field.clone()],
+                            &ty,
+                            &e.span,
+                        )?;
+                        if args.len() != payload.len() {
+                            return Err(Diagnostic::new(e.span.clone(), "E3112",
+                                format!("{}.{} takes {} value(s), found {}", enum_name, field, payload.len(), args.len())));
+                        }
+                        for (a, pt) in args.iter().zip(payload.iter()) {
+                            let at = self.expr(&a.value, Some(pt))?;
+                            self.unify(pt, &at, &a.value.span, "in variant value")?;
+                        }
+                        self.ann.calls.insert(e.id, Resolved::VariantCtor(en, tag));
+                        return Ok(ty);
+                    }
+                    // std module function via field call is parsed as Method, not here
+                }
+                // generic call through field value (closure in struct field etc.)
+                let ct = self.expr(callee, None)?;
+                self.closure_call(e, &ct, args)
+            }
+            _ => {
+                let ct = self.expr(callee, None)?;
+                self.closure_call(e, &ct, args)
+            }
+        }
+    }
+
+    fn closure_call(&mut self, e: &Expr, ft: &Type, args: &[Arg]) -> BResult<Type> {
+        match self.resolve(ft) {
+            Type::FnT(params, ret) => {
+                if args.len() != params.len() {
+                    return Err(Diagnostic::new(e.span.clone(), "E3112",
+                        format!("closure takes {} argument(s), found {}", params.len(), args.len())));
+                }
+                for (a, pt) in args.iter().zip(params.iter()) {
+                    let at = self.expr(&a.value, Some(pt))?;
+                    self.unify(pt, &at, &a.value.span, "in closure argument")?;
+                }
+                self.ann.calls.insert(e.id, Resolved::ClosureCall);
+                Ok(*ret)
+            }
+            other => Err(Diagnostic::new(e.span.clone(), "E3118",
+                format!("{} is not callable", other.display()))),
+        }
+    }
+
+    fn struct_ctor(&mut self, e: &Expr, name: &str, args: &[Arg], expected: Option<&Type>) -> BResult<Type> {
+        let info = self.structs.get(name).cloned().unwrap();
+        if info.module != self.current_module && !info.module.is_empty() && !info.pub_ {
+            return Err(Diagnostic::new(e.span.clone(), "E3115",
+                format!("struct {} is private to its module", name)));
+        }
+        let generic_args: Vec<Type> = match expected {
+            Some(Type::Named(n, a)) if n == name && a.len() == info.generics.len() => a.clone(),
+            _ => info.generics.iter().map(|_| self.fresh()).collect(),
+        };
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut has_update = false;
+        for a in args {
+            match &a.name {
+                Some(n) if n == ".." => {
+                    has_update = true;
+                    let bt = self.expr(&a.value, None)?;
+                    self.unify(
+                        &Type::Named(name.to_string(), generic_args.clone()),
+                        &bt,
+                        &a.value.span,
+                        "in struct update base",
+                    )?;
+                }
+                Some(n) => {
+                    let field = info.fields.iter().find(|(fname, _, _)| fname == n).ok_or_else(|| {
+                        Diagnostic::new(a.value.span.clone(), "E3119",
+                            format!("struct {} has no field '{}'", name, n))
+                            .hint(format!("fields are: {}", info.fields.iter().map(|f| f.0.clone()).collect::<Vec<_>>().join(", ")))
+                    })?;
+                    let fty = subst_generics(&field.1, &info.generics, &generic_args);
+                    let at = self.expr(&a.value, Some(&fty))?;
+                    self.unify(&fty, &at, &a.value.span, &format!("in field {}", n))?;
+                    seen.insert(n.clone());
+                }
+                None => {
+                    return Err(Diagnostic::new(a.value.span.clone(), "E3120",
+                        format!("struct {} fields must be named: {}(field=value)", name, name)));
+                }
+            }
+        }
+        if !has_update {
+            for (fname, _, _) in &info.fields {
+                if !seen.contains(fname) {
+                    return Err(Diagnostic::new(e.span.clone(), "E3121",
+                        format!("missing field '{}' in {}(...)", fname, name))
+                        .hint("give every field, or use ..base to copy the rest"));
+                }
+            }
+        }
+        self.ann.calls.insert(e.id, Resolved::StructCtor(name.to_string()));
+        Ok(Type::Named(name.to_string(), generic_args))
+    }
+
+    fn method_call(
+        &mut self,
+        e: &Expr,
+        recv: &Expr,
+        name: &str,
+        args: &[Arg],
+        expected: Option<&Type>,
+    ) -> BResult<Type> {
+        // Enum.Variant(...) is parsed as a method call
+        if let ExprKind::Ident(enum_name) = &recv.kind {
+            if self.enums.contains_key(enum_name) && self.lookup(enum_name).is_none() {
+                let ty = match expected {
+                    Some(t) => t.clone(),
+                    None => {
+                        let n = self.enums.get(enum_name).map(|i| i.generics.len()).unwrap_or(0);
+                        Type::Named(enum_name.clone(), (0..n).map(|_| self.fresh()).collect())
+                    }
+                };
+                let (payload, en, tag) =
+                    self.variant_payload(&[enum_name.clone(), name.to_string()], &ty, &e.span)?;
+                if args.len() != payload.len() {
+                    return Err(Diagnostic::new(e.span.clone(), "E3112",
+                        format!("{}.{} takes {} value(s), found {}", enum_name, name, payload.len(), args.len())));
+                }
+                for (a, pt) in args.iter().zip(payload.iter()) {
+                    let at = self.expr(&a.value, Some(pt))?;
+                    self.unify(pt, &at, &a.value.span, "in variant value")?;
+                }
+                self.ann.calls.insert(e.id, Resolved::VariantCtor(en, tag));
+                return Ok(ty);
+            }
+        }
+        // std module: math.max(...)
+        if let ExprKind::Ident(alias) = &recv.kind {
+            if let Some(module) = self.std_aliases.get(alias).cloned() {
+                let canon = format!("{}.{}", module, name);
+                return self.std_call(e, &canon, args, expected);
+            }
+            // module function: player.heal(...) where player is a local module name
+            if self.lookup(alias).is_none() {
+                if let Some(f) = self.functions.get(name).cloned() {
+                    if !f.module.is_empty() {
+                        if f.module != self.current_module && !f.is_pub {
+                            return Err(Diagnostic::new(e.span.clone(), "E3115",
+                                format!("fn {} is private to module {}", name, f.module))
+                                .hint("mark it pub fn in its file"));
+                        }
+                        // treat as plain function call
+                        let generic_map: Vec<(String, Type)> =
+                            f.generics.iter().map(|(g, _)| (g.clone(), self.fresh())).collect();
+                        self.check_args(&f.params.clone(), args, &e.span, name, &generic_map)?;
+                        self.ann.calls.insert(e.id, Resolved::Function(f.mangled()));
+                        let ret = subst_generics(
+                            &f.ret.clone().unwrap_or(Type::Unit),
+                            &generic_map.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                            &generic_map.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(),
+                        );
+                        return Ok(self.resolve(&ret));
+                    }
+                }
+            }
+        }
+        let rt = self.expr(recv, None)?;
+        let rt = self.resolve(&rt);
+        // impl method
+        let tname = type_name_of(&rt);
+        if let Some(tn) = &tname {
+            if let Some(m) = self.methods.get(&(tn.clone(), name.to_string())).cloned() {
+                // mut self check
+                let needs_mut = m.params.first().map(|p| p.name == "mut self").unwrap_or(false);
+                if needs_mut {
+                    self.check_mutable_root(recv, &e.span)?;
+                }
+                let generic_map: Vec<(String, Type)> = m
+                    .generics
+                    .iter()
+                    .map(|(g, _)| (g.clone(), self.fresh()))
+                    .collect();
+                let rest_params: Vec<Param> = m.params.iter().skip(1).cloned().collect();
+                self.check_args(&rest_params, args, &e.span, name, &generic_map)?;
+                let symbol = format!("bone_method_{}_{}", tn, name);
+                self.ann.calls.insert(e.id, Resolved::Method(symbol));
+                let ret = subst_generics(
+                    &m.ret.clone().unwrap_or(Type::Unit),
+                    &generic_map.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                    &generic_map.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(),
+                );
+                return Ok(self.resolve(&ret));
+            }
+        }
+        // builtin method by receiver type
+        if let Some(ty) = self.builtin_method(e, &rt, recv, name, args, expected)? {
+            return Ok(ty);
+        }
+        Err(Diagnostic::new(e.span.clone(), "E3122",
+            format!("{} has no method '{}'", rt.display(), name))
+            .hint("check the spelling, or define it in an impl block"))
+    }
+}
+
+pub fn type_name_of(t: &Type) -> Option<String> {
+    match t {
+        Type::Named(n, _) => Some(n.clone()),
+        Type::StringT => Some("String".into()),
+        Type::Int => Some("Int".into()),
+        Type::Float => Some("Float".into()),
+        Type::Bool => Some("Bool".into()),
+        Type::Char => Some("Char".into()),
+        Type::VecT(_) => Some("Vec".into()),
+        Type::MapT(_, _) => Some("Map".into()),
+        Type::OptionT(_) => Some("Option".into()),
+        Type::ResultT(_, _) => Some("Result".into()),
+        Type::Json => Some("Json".into()),
+        Type::Ref(inner, _) => type_name_of(inner),
+        _ => None,
+    }
+}
+
+pub fn collect_idents(e: &Expr, out: &mut HashSet<String>) {
+    match &e.kind {
+        ExprKind::Ident(n) => {
+            out.insert(n.clone());
+        }
+        ExprKind::Binary(a, _, b) => {
+            collect_idents(a, out);
+            collect_idents(b, out);
+        }
+        ExprKind::Unary(_, a) | ExprKind::Field(a, _) | ExprKind::Try(a) | ExprKind::Ref(a, _)
+        | ExprKind::Deref(a) | ExprKind::Cast(a, _) => collect_idents(a, out),
+        ExprKind::Call { callee, args } => {
+            collect_idents(callee, out);
+            for a in args {
+                collect_idents(&a.value, out);
+            }
+        }
+        ExprKind::Method { recv, args, .. } => {
+            collect_idents(recv, out);
+            for a in args {
+                collect_idents(&a.value, out);
+            }
+        }
+        ExprKind::Index(a, b) => {
+            collect_idents(a, out);
+            collect_idents(b, out);
+        }
+        ExprKind::VecLit(items) | ExprKind::TupleLit(items) => {
+            for i in items {
+                collect_idents(i, out);
+            }
+        }
+        ExprKind::MapLit(pairs) => {
+            for (k, v) in pairs {
+                collect_idents(k, out);
+                collect_idents(v, out);
+            }
+        }
+        ExprKind::StrLit(parts) => {
+            for p in parts {
+                if let StrPart::Expr(inner) = p {
+                    collect_idents(inner, out);
+                }
+            }
+        }
+        ExprKind::Ternary { value, cond, else_ } => {
+            collect_idents(value, out);
+            collect_idents(cond, out);
+            collect_idents(else_, out);
+        }
+        ExprKind::Range { lo, hi, .. } => {
+            collect_idents(lo, out);
+            collect_idents(hi, out);
+        }
+        _ => {}
+    }
+}
+
+pub fn substitute_ident(e: Expr, name: &str, replacement: &Expr) -> Expr {
+    let kind = match e.kind {
+        ExprKind::Ident(n) if n == name => return replacement.clone(),
+        ExprKind::Binary(a, op, b) => ExprKind::Binary(
+            Box::new(substitute_ident(*a, name, replacement)),
+            op,
+            Box::new(substitute_ident(*b, name, replacement)),
+        ),
+        ExprKind::Unary(op, a) => ExprKind::Unary(op, Box::new(substitute_ident(*a, name, replacement))),
+        ExprKind::Call { callee, args } => ExprKind::Call {
+            callee: Box::new(substitute_ident(*callee, name, replacement)),
+            args: args
+                .into_iter()
+                .map(|a| Arg { name: a.name, value: substitute_ident(a.value, name, replacement) })
+                .collect(),
+        },
+        ExprKind::Method { recv, name: m, args } => ExprKind::Method {
+            recv: Box::new(substitute_ident(*recv, name, replacement)),
+            name: m,
+            args: args
+                .into_iter()
+                .map(|a| Arg { name: a.name, value: substitute_ident(a.value, name, replacement) })
+                .collect(),
+        },
+        ExprKind::Field(a, f) => ExprKind::Field(Box::new(substitute_ident(*a, name, replacement)), f),
+        ExprKind::Index(a, b) => ExprKind::Index(
+            Box::new(substitute_ident(*a, name, replacement)),
+            Box::new(substitute_ident(*b, name, replacement)),
+        ),
+        other => other,
+    };
+    Expr { id: e.id, kind, span: e.span }
+}
+
+pub fn reid(e: &mut Expr) {
+    e.id = crate::ast::next_id();
+    match &mut e.kind {
+        ExprKind::Binary(a, _, b) => {
+            reid(a);
+            reid(b);
+        }
+        ExprKind::Unary(_, a) | ExprKind::Field(a, _) | ExprKind::Try(a) | ExprKind::Ref(a, _)
+        | ExprKind::Deref(a) | ExprKind::Cast(a, _) => reid(a),
+        ExprKind::Call { callee, args } => {
+            reid(callee);
+            for a in args {
+                reid(&mut a.value);
+            }
+        }
+        ExprKind::Method { recv, args, .. } => {
+            reid(recv);
+            for a in args {
+                reid(&mut a.value);
+            }
+        }
+        ExprKind::Index(a, b) => {
+            reid(a);
+            reid(b);
+        }
+        ExprKind::VecLit(items) | ExprKind::TupleLit(items) => {
+            for i in items {
+                reid(i);
+            }
+        }
+        ExprKind::MapLit(pairs) => {
+            for (k, v) in pairs {
+                reid(k);
+                reid(v);
+            }
+        }
+        ExprKind::StrLit(parts) => {
+            for p in parts {
+                if let StrPart::Expr(inner) = p {
+                    reid(inner);
+                }
+            }
+        }
+        ExprKind::Ternary { value, cond, else_ } => {
+            reid(value);
+            reid(cond);
+            reid(else_);
+        }
+        ExprKind::Range { lo, hi, .. } => {
+            reid(lo);
+            reid(hi);
+        }
+        ExprKind::Closure { body, .. } => reid(body),
+        _ => {}
+    }
+}
+
+pub fn std_constant_type(canon: &str) -> Option<Type> {
+    match canon {
+        "math.PI" | "math.E" | "math.TAU" => Some(Type::Float),
+        _ => None,
+    }
+}

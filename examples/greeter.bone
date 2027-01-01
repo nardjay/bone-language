@@ -1,0 +1,5 @@
+pub fn greet(name: String) -> String:
+    return "Hello, {name}!"
+
+pub fn double(x: Int) -> Int:
+    return x * 2

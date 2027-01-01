@@ -1,0 +1,17 @@
+// bone run calculator.bone -- 6 * 7
+fn main(args: Vec<String>) -> Int:
+    if args.len() != 3:
+        println("usage: calculator <a> <op> <b>")
+        return 1
+    let a = parse_int(args[0]).unwrap_or(0)
+    let b = parse_int(args[2]).unwrap_or(0)
+    let op = args[1]
+    let result = match op:
+        "+": a + b
+        "-": a - b
+        "*": a * b
+        "/": a / b
+        "%": a % b
+        _: 0
+    println("{a} {op} {b} = {result}")
+    return 0

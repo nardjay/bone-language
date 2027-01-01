@@ -1,0 +1,11 @@
+import std.file
+
+fn main(args: Vec<String>) -> Int:
+    let path = "bone_demo.txt"
+    file.write(path, "Bone writes files natively.\nSecond line.\n").unwrap()
+    let content = file.read(path).unwrap()
+    print(content)
+    println("exists: {file.exists(path)}")
+    file.delete(path).unwrap()
+    println("deleted, exists: {file.exists(path)}")
+    return 0

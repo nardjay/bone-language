@@ -1,0 +1,13 @@
+fn main():
+    let mut scores = [42, 7, 99, 13, 7, 56]
+    scores.sort()
+    println("sorted: {scores}")
+    let doubled = scores.map(|s| s * 2)
+    println("doubled: {doubled}")
+    let big = scores.filter(|s| s > 40)
+    println("big: {big}")
+    println("sum: {scores.sum()}")
+    let names = ["bone", "rust", "go", "zig"]
+    let mut sorted_names = names
+    sorted_names.sort()
+    println("names: {sorted_names}")

@@ -1,0 +1,5 @@
+import greeter
+
+fn main():
+    println(greeter.greet("Elon"))
+    println("double 21 = {greeter.double(21)}")

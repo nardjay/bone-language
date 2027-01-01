@@ -1,0 +1,23 @@
+[package]
+name = "bone"
+version = "1.0.0"
+edition = "2021"
+description = "Bone — a serious general-purpose programming language, direct to machine code"
+license = "MIT"
+
+[[bin]]
+name = "bone"
+path = "src/main.rs"
+
+[dependencies]
+cranelift-codegen = { version = "0.128", features = ["arm64"] }
+cranelift-module = "0.128"
+cranelift-object = "0.128"
+cranelift-frontend = "0.128"
+target-lexicon = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
