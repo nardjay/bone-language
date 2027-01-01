@@ -8,13 +8,14 @@ from the implementation (`src/codegen.rs`, `src/codegen_call.rs`,
 `runtime/bone_runtime.c`); `runtime/README.md` remains the per-function
 runtime reference.
 
-**Status: unstable alpha.** Bone is at `0.2.0-alpha`
+**Status: unstable alpha.** Bone is at `0.2.1-alpha`
 (`VERSION` in `src/main.rs`). There is **no ABI version marker** anywhere
 in the code — no `BONE_ABI_VERSION` constant, no version symbol in emitted
 objects, and no runtime check that the compiler object and the runtime
 object came from the same Bone version. The only version strings are the
-compiler's `bone 0.2.0-alpha` and a comment at the top of
-`runtime/bone_runtime.c`. See [ABI versioning](#abi-versioning) below.
+compiler's `bone 0.2.1-alpha` and a comment at the top of
+`runtime/bone_runtime.c` (that comment still reads v0.2.0-alpha at
+v0.2.1-alpha — cosmetic, not an ABI marker). See [ABI versioning](#abi-versioning) below.
 
 The normal build path makes mismatch unlikely in practice: the runtime C
 source is embedded in the compiler binary (`include_str!` in
@@ -340,7 +341,13 @@ Windows so Cranelift/MSVC-style objects link without the CRT.
   race (no borrow checker). The allocator, printing, stdin, and RNG
   are internally locked; the call-depth guard is per-thread via
   `bone_rt_depth_enter`/`bone_rt_depth_exit` (the old
-  `bone_call_depth` global symbol is gone in v0.2.0-alpha).
+  `bone_call_depth` global symbol is gone in v0.2.0-alpha). Since
+  v0.2.1-alpha the guard is elided in bodies whose recursion is
+  provably bounded, and remaining guarded bodies use an inline counter
+  while single-threaded, handing over to the per-thread runtime counter
+  when threads spawn; the 10,000-depth panic is unchanged. A
+  stack-pointer limit check was evaluated and is not feasible in
+  Cranelift today.
 
 ## Panic and exit codes
 

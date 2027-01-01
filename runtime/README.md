@@ -14,7 +14,7 @@ physical Windows/ARM64 hardware not verified; GitHub CI implemented
 locally only, not committed to GitHub, never executed there. See the
 verification matrix in `../README.md`.
 
-`test_main.c` is a smoke test (144 checks) that exercises most of the ABI.
+`test_main.c` is a smoke test (201 checks) that exercises most of the ABI.
 
 ## Building
 
@@ -67,7 +67,12 @@ The runtime also defines `memcpy`, `memmove`, `memset`, `memcmp`, and
 `strlen` under their exact names so compiler-generated calls resolve
 without libc, plus `__chkstk` (Windows stack probing) and `_fltused`
 (Windows/MSVC floating-point marker) so Cranelift/MSVC-style objects
-link cleanly.
+link cleanly. The memory functions are word-at-a-time (8/16/32-byte
+chunks, overlapping head/tail for small copies; `memmove` chunked in
+the safe direction when ranges overlap, `strlen` SWAR over aligned
+words) — all three targets are little-endian with unaligned access
+to normal memory, which the implementations rely on via
+`aligned(1), may_alias` word types.
 
 ## ABI
 
@@ -143,6 +148,11 @@ the allocator and RNG also initialise lazily, so init is idempotent.
 ### Allocator
 
 - `bone_rt_alloc(size)` — 16-byte aligned, zeroed, never returns null
+  (runtime-internal buffers that are fully written before any read —
+  string data, Vec items past `len`, Map slots guarded by the state
+  array, string-builder storage — use an unzeroed internal path, so
+  construction does not pay a memset plus a copy; the public
+  contract is unchanged)
   (out of memory prints `panic: out of memory` and exits 101).
   Two paths, split at 256 KiB (header included):
   - **Small** (< 256 KiB): bump allocation over 16 MiB OS chunks
@@ -168,7 +178,9 @@ the allocator and RNG also initialise lazily, so init is idempotent.
 ### Strings
 
 `bone_rt_str_from_cstr(const char*)`, `bone_rt_str_from_bytes(ptr, len)`,
-`bone_rt_str_len` (bytes), `bone_rt_str_concat`, `bone_rt_str_eq` (0/1),
+`bone_rt_str_len` (bytes), `bone_rt_str_concat`,
+`bone_rt_str_concat3(a, b, c)` (three parts, one allocation — for
+`"text{expr}text"` interpolation lowering), `bone_rt_str_eq` (0/1),
 `bone_rt_str_cmp` (-1/0/1, byte order), `bone_rt_str_data` (pointer to
 the NUL-terminated bytes), `bone_rt_str_upper` / `bone_rt_str_lower`
 (ASCII only; other bytes unchanged), `bone_rt_str_trim` (ASCII
@@ -190,6 +202,17 @@ Decisions worth knowing:
 - `bone_rt_str_split(s, sep)` — `"a,,b"` → `["a","","b"]`, `"a,"` →
   `["a",""]`, `""` → `[""]`. Empty `sep` splits into one string per
   codepoint (`""` → `[]`).
+- Allocation behaviour: `concat`/`concat3`/`join`/`replace`/`repeat`
+  each produce the result in a single exact-size allocation (join
+  and replace precompute the total length; repeat copies by
+  exponential doubling). Results are always fresh heap strings,
+  freeable with `bone_rt_free` — no aliasing of inputs and no
+  interned/static results, so ownership rules are unchanged.
+  (String literals are already static data emitted by codegen, so
+  there is nothing to intern runtime-side.) The internal string
+  builder (`RtStrBuf`, used by JSON stringify, file/stdin reads,
+  error messages) reserves room for the length header up front and
+  adopts its buffer as the result string instead of copying.
 
 ### Conversions
 
@@ -235,15 +258,27 @@ Decisions worth knowing:
 
 ### Vec
 
-`bone_rt_vec_new(cap_hint)`, `bone_rt_vec_push` (returns vec),
+`bone_rt_vec_new(cap_hint)`,
+`bone_rt_vec_with_capacity(capacity)` (len 0, room for at least
+`capacity` elements before reallocating; rounded up to the
+8/16/32/... growth sequence; `capacity <= 0` = empty vec, no items
+allocation), `bone_rt_vec_reserve(vec, capacity)` (ensure room for
+`capacity` elements **total**, not additional; no-op if already
+enough, never shrinks, returns vec), `bone_rt_vec_capacity(vec)`,
+`bone_rt_vec_push` (returns vec; inline fast path when
+`len < cap`, out-of-line doubling growth otherwise),
 `bone_rt_vec_pop` (assumes non-empty; empty panics),
 `bone_rt_vec_len`, `bone_rt_vec_get` / `bone_rt_vec_set` (bounds panic;
 set returns vec), `bone_rt_vec_contains_int`,
 `bone_rt_vec_contains_str`, `bone_rt_vec_index_of_int` (-1 if absent),
 `bone_rt_vec_reverse` (in place, returns vec),
 `bone_rt_vec_sort_int` / `bone_rt_vec_sort_float` /
-`bone_rt_vec_sort_str` (in place, returns vec; 3-way quicksort, not
-stable; float NaN sorts last, -0/+0 compare equal),
+`bone_rt_vec_sort_str` (in place, returns vec; introsort —
+insertion sort for runs ≤ 24, 3-way partition so duplicates
+collapse, median-of-three/ninther pivot, pattern-breaking swaps
+after badly unbalanced partitions, heapsort fallback past a
+2·log2(n) depth budget, comparison inlined per element kind;
+not stable; float NaN sorts last, -0/+0 compare equal),
 `bone_rt_vec_slice(vec, start, end)` (new vec, bounds panic),
 `bone_rt_vec_concat`, `bone_rt_vec_clear` (returns vec),
 `bone_rt_vec_remove(vec, idx)` (returns removed value),
@@ -252,12 +287,32 @@ stable; float NaN sorts last, -0/+0 compare equal),
 ### Map
 
 Open addressing with linear probing, grows at 70% slot pressure.
-`bone_rt_map_new(key_kind)`, `bone_rt_map_set` (returns map),
+`bone_rt_map_new(key_kind)`,
+`bone_rt_map_with_capacity(key_kind, capacity)` (pre-sized to hold
+at least `capacity` entries without rehashing; `capacity <= 0` =
+ordinary empty map), `bone_rt_map_reserve(map, capacity)` (ensure
+room for `capacity` entries **total**, not additional; never
+shrinks, drops tombstones when they alone would force a rehash,
+returns map), `bone_rt_map_capacity(map)` (entries the current
+table can hold before rehashing — the number `with_capacity` /
+`reserve` guarantee), `bone_rt_map_set` (returns map),
 `bone_rt_map_get(map, key, found_ptr)`, `bone_rt_map_has`,
 `bone_rt_map_remove` (0/1), `bone_rt_map_len`, `bone_rt_map_keys`,
 `bone_rt_map_values`, `bone_rt_map_clear` (returns map).
 Iteration order is hash order: **unspecified**, do not rely on it
 (JSON object stringification inherits this).
+
+String keys are hashed wyhash-style, word-at-a-time (short keys take
+one or two unaligned reads; 128-bit multiply-xor mixing), int keys
+with a splitmix64 finaliser. Per-slot hashes for string keys are cached in a
+runtime-private trailing array, so probing compares the hash before
+touching key bytes and rehashing never re-hashes (int keys skip the
+cache: comparing and re-hashing them is already cheap). **DoS note:** the
+hash seed is a fixed constant, so an attacker who knows the
+algorithm can craft colliding keys (hash flooding) and degrade a
+map toward linear scans — the previous FNV-1a had the same property.
+Do not key Bone maps with adversarial input until a per-process
+random seed lands.
 
 ### Files
 
@@ -350,16 +405,26 @@ clang --target=x86_64-unknown-linux-gnu -ffreestanding -nostdlib \
 ld.lld -static bone_runtime.o test_main.o -o bone_rt_test
 printf 'hello line\nrest\n' | BONE_RT_TEST_ENV=hello \
     BONE_RT_TEST_STDIN=1 ./bone_rt_test arg1 "arg 2"
-# checks: 144, failures: 0 / ALL PASS, exit 0
+# checks: 201, failures: 0 / ALL PASS, exit 0
 # (includes an RSS-drop check proving a freed 64 MiB block returns
 # to the OS; that one check is skipped where /proc is unavailable)
 ```
 
 `test_main.c` defines only `bone_main_args` (no `bone_main`), which
-also proves the weak-default linking. The runtime was additionally
-stress-checked outside the repo: 200k random double bit patterns
-round-trip through `float_to_string` + `parse_float` with zero
-mismatches, parse results match a reference implementation bit-for-bit
-on boundary cases (max double, min subnormal, halfway values), sort
-and map churn tests pass, and panic paths print the documented format
-with exit code 101.
+also proves the weak-default linking. The 201 checks include
+word-at-a-time memory functions at every size 0..200 and overlapping
+`memmove` shifts, sort patterns (random/duplicates/sorted/reverse/
+all-equal/organ-pipe/sawtooth) × sizes 0..50000 verified sorted and
+a permutation of the input, float NaN/inf placement, vec/map
+capacity+reserve semantics, and 20k long-prefix string-key churn.
+The runtime was additionally stress-checked outside the repo: 200k
+random double bit patterns round-trip through `float_to_string` +
+`parse_float` with zero mismatches, parse results match a reference
+implementation bit-for-bit on boundary cases (max double, min
+subnormal, halfway values), sort fuzzed against a reference sort
+(3000 arrays) and map fuzzed against a linear model (400k ops,
+int + string keys) with zero failures, and panic paths print the
+documented format with exit code 101. Under Wine the RSS-drop check
+fails on both old and new runtimes (Wine does not return the pages
+the way `/proc` reports them); the other 200 checks pass there, and
+all 201 pass natively and under QEMU aarch64.

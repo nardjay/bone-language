@@ -1,0 +1,273 @@
+{
+  "machine": {
+    "cpu": "AMD EPYC 9D25 126-Core Processor",
+    "cores_visible": 4,
+    "os": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "bone": "bone 0.2.0-alpha",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "clang": "Ubuntu clang version 23.1.8 (++20261201074025+07d1eed783f3-1~exp1~20261201194036.104)",
+    "go": "go version go1.22.2 linux/amd64",
+    "python": "Python 3.12.3"
+  },
+  "tasks": {
+    "fib": {
+      "bone": {
+        "median_s": 0.1429,
+        "min_s": 0.1398,
+        "runs": 10,
+        "output": "9227465",
+        "binary_bytes": 117656
+      },
+      "rust": {
+        "median_s": 0.0457,
+        "min_s": 0.0446,
+        "runs": 10,
+        "output": "9227465",
+        "binary_bytes": 4601264
+      },
+      "c": {
+        "median_s": 0.0428,
+        "min_s": 0.0421,
+        "runs": 10,
+        "output": "9227465",
+        "binary_bytes": 16088
+      },
+      "go": {
+        "median_s": 0.0798,
+        "min_s": 0.078,
+        "runs": 10,
+        "output": "9227465",
+        "binary_bytes": 1893722
+      },
+      "python": {
+        "median_s": 1.6032,
+        "min_s": 1.572,
+        "runs": 3,
+        "output": "9227465",
+        "binary_bytes": null
+      }
+    },
+    "loopsum": {
+      "bone": {
+        "median_s": 0.0622,
+        "min_s": 0.0602,
+        "runs": 10,
+        "output": "4999999950000000",
+        "binary_bytes": 117056
+      },
+      "rust": {
+        "median_s": 0.0014,
+        "min_s": 0.0012,
+        "runs": 10,
+        "output": "4999999950000000",
+        "binary_bytes": 4601096
+      },
+      "c": {
+        "median_s": 0.0012,
+        "min_s": 0.001,
+        "runs": 10,
+        "output": "4999999950000000",
+        "binary_bytes": 16056
+      },
+      "go": {
+        "median_s": 0.0591,
+        "min_s": 0.0581,
+        "runs": 10,
+        "output": "4999999950000000",
+        "binary_bytes": 1893713
+      },
+      "python": {
+        "median_s": 9.7231,
+        "min_s": 9.5617,
+        "runs": 3,
+        "output": "4999999950000000",
+        "binary_bytes": null
+      }
+    },
+    "sort": {
+      "bone": {
+        "median_s": 0.1711,
+        "min_s": 0.1674,
+        "runs": 10,
+        "output": "0 499912 999999",
+        "binary_bytes": 118248
+      },
+      "rust": {
+        "median_s": 0.0342,
+        "min_s": 0.0332,
+        "runs": 10,
+        "output": "0 499912 999999",
+        "binary_bytes": 4606360
+      },
+      "c": {
+        "median_s": 0.2275,
+        "min_s": 0.2213,
+        "runs": 10,
+        "output": "0 499912 999999",
+        "binary_bytes": 16184
+      },
+      "go": {
+        "median_s": 0.1732,
+        "min_s": 0.168,
+        "runs": 10,
+        "output": "0 499912 999999",
+        "binary_bytes": 1925679
+      },
+      "python": {
+        "median_s": 0.7899,
+        "min_s": 0.7744,
+        "runs": 10,
+        "output": "0 499912 999999",
+        "binary_bytes": null
+      }
+    },
+    "string": {
+      "bone": {
+        "median_s": 0.005,
+        "min_s": 0.0048,
+        "runs": 10,
+        "output": "999999",
+        "binary_bytes": 117176
+      },
+      "rust": {
+        "median_s": 0.005,
+        "min_s": 0.0045,
+        "runs": 10,
+        "output": "999999",
+        "binary_bytes": 4602032
+      },
+      "c": {
+        "median_s": 0.0012,
+        "min_s": 0.0009,
+        "runs": 10,
+        "output": "999999",
+        "binary_bytes": 16056
+      },
+      "go": {
+        "median_s": 0.0082,
+        "min_s": 0.0068,
+        "runs": 10,
+        "output": "999999",
+        "binary_bytes": 1903850
+      },
+      "python": {
+        "median_s": 0.0313,
+        "min_s": 0.0303,
+        "runs": 10,
+        "output": "999999",
+        "binary_bytes": null
+      }
+    },
+    "hashmap": {
+      "bone": {
+        "median_s": 0.3196,
+        "min_s": 0.3047,
+        "runs": 10,
+        "output": "124999750000",
+        "binary_bytes": 117464
+      },
+      "rust": {
+        "median_s": 0.4607,
+        "min_s": 0.4086,
+        "runs": 10,
+        "output": "124999750000",
+        "binary_bytes": 4627536
+      },
+      "c": {
+        "median_s": 0.2011,
+        "min_s": 0.1852,
+        "runs": 10,
+        "output": "124999750000",
+        "binary_bytes": 16248
+      },
+      "go": {
+        "median_s": 0.4478,
+        "min_s": 0.4252,
+        "runs": 10,
+        "output": "124999750000",
+        "binary_bytes": 1911503
+      },
+      "python": {
+        "median_s": 0.527,
+        "min_s": 0.4926,
+        "runs": 10,
+        "output": "124999750000",
+        "binary_bytes": null
+      }
+    },
+    "matmul": {
+      "bone": {
+        "median_s": 0.0689,
+        "min_s": 0.0674,
+        "runs": 10,
+        "output": "3036",
+        "binary_bytes": 118296
+      },
+      "rust": {
+        "median_s": 0.0156,
+        "min_s": 0.0136,
+        "runs": 10,
+        "output": "3036",
+        "binary_bytes": 4602008
+      },
+      "c": {
+        "median_s": 0.0136,
+        "min_s": 0.0132,
+        "runs": 10,
+        "output": "3036",
+        "binary_bytes": 16160
+      },
+      "go": {
+        "median_s": 0.0246,
+        "min_s": 0.0242,
+        "runs": 10,
+        "output": "3036",
+        "binary_bytes": 1894121
+      },
+      "python": {
+        "median_s": 3.1379,
+        "min_s": 3.0827,
+        "runs": 3,
+        "output": "3036",
+        "binary_bytes": null
+      }
+    },
+    "hello": {
+      "bone": {
+        "median_s": 0.0003,
+        "min_s": 0.0003,
+        "runs": 50,
+        "output": "hello",
+        "binary_bytes": 116792
+      },
+      "rust": {
+        "median_s": 0.0012,
+        "min_s": 0.0011,
+        "runs": 50,
+        "output": "hello",
+        "binary_bytes": 4600512
+      },
+      "c": {
+        "median_s": 0.0009,
+        "min_s": 0.0008,
+        "runs": 50,
+        "output": "hello",
+        "binary_bytes": 16056
+      },
+      "go": {
+        "median_s": 0.0017,
+        "min_s": 0.0015,
+        "runs": 50,
+        "output": "hello",
+        "binary_bytes": 1893825
+      },
+      "python": {
+        "median_s": 0.0256,
+        "min_s": 0.0246,
+        "runs": 50,
+        "output": "hello",
+        "binary_bytes": null
+      }
+    }
+  }
+}

@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::codegen::{const_val_to_expr, ClosureJob, Codegen, FnGen, LoopCtx, Val};
+use crate::codegen::{const_val_to_expr, len_of_ident, vec_len_stable, ClosureJob, Codegen, FnGen, LoopCtx, Val};
 use crate::diag::{BResult, Diagnostic};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{types, InstBuilder, MemFlags, UserFuncName};
@@ -26,6 +26,7 @@ impl Codegen {
             b.switch_to_block(entry);
             b.seal_block(entry);
             let params: Vec<Val> = b.block_params(entry).to_vec();
+            let counted = self.guarded.contains(&f.mangled());
             let mut gen = FnGen {
                 cg: self,
                 vars: Default::default(),
@@ -35,6 +36,11 @@ impl Codegen {
                 ret_ty: f.ret.clone().unwrap_or(Type::Unit),
                 span: f.span.clone(),
                 address_taken: address_taken.clone(),
+                counted,
+                facts: Vec::new(),
+                vec_bounds: Vec::new(),
+                inline_depth: 0,
+                inline_counter: 0,
             };
             gen.depth_enter(&mut b, &f.span)?;
             for (p, val) in f.params.iter().zip(params.iter()) {
@@ -79,6 +85,11 @@ impl Codegen {
                 ret_ty: Type::Int,
                 span: job.span.clone(),
                 address_taken: Default::default(),
+                counted: true,
+                facts: Vec::new(),
+                vec_bounds: Vec::new(),
+                inline_depth: 0,
+                inline_counter: 0,
             };
             gen.depth_enter(&mut b, &job.span)?;
             for (i, cap) in job.captures.iter().enumerate() {
@@ -259,6 +270,8 @@ fn collect_at_expr(e: &Expr, out: &mut HashSet<String>) {
 impl<'a> FnGen<'a> {
     pub fn block(&mut self, b: &mut FunctionBuilder, stmts: &[Stmt]) -> BResult<()> {
         self.push_scope();
+        let saved_facts = self.facts.len();
+        let saved_bounds = self.vec_bounds.len();
         for s in stmts {
             if self.terminated {
                 break;
@@ -266,6 +279,11 @@ impl<'a> FnGen<'a> {
             self.stmt(b, s)?;
         }
         self.pop_scope();
+        // Facts proven inside the block (lets, guard fallthrough)
+        // do not leak past it. Facts removed inside stay removed
+        // (conservative: checks come back, never wrongly elided).
+        self.facts.truncate(saved_facts);
+        self.vec_bounds.truncate(saved_bounds);
         Ok(())
     }
 
@@ -278,9 +296,13 @@ impl<'a> FnGen<'a> {
     pub fn stmt(&mut self, b: &mut FunctionBuilder, s: &Stmt) -> BResult<()> {
         match &s.kind {
             StmtKind::Let { pattern, value, .. } => {
+                let iv = self.interval(value);
                 let v = self.expr(b, value)?;
                 let ty = self.ty_of(value);
                 self.bind_pattern(b, pattern, v, &ty);
+                if let (PatternKind::Binding(name), Some(iv)) = (&pattern.kind, iv) {
+                    self.push_fact(name, iv.lo, iv.hi);
+                }
                 Ok(())
             }
             StmtKind::LetElse { pattern, value, else_block } => {
@@ -310,10 +332,18 @@ impl<'a> FnGen<'a> {
                         let cur = self.expr(b, target)?;
                         let rhs = self.expr(b, value)?;
                         let ty = self.ty_of(value);
-                        self.binary_op(b, op, cur, rhs, &ty, &s.span)?
+                        self.binary_op_ast(b, op, cur, rhs, &ty, &s.span, Some((target, value)))?
                     }
                     None => self.expr(b, value)?,
                 };
+                // The assignment invalidates proven facts about the
+                // target; a write through a pointer can alias
+                // anything, so it clears all facts.
+                match &target.kind {
+                    ExprKind::Ident(name) => self.remove_facts(name),
+                    ExprKind::Deref(_) => self.clear_facts(),
+                    _ => {}
+                }
                 self.assign(b, target, new_val)
             }
             StmtKind::If { cond, then, elifs, else_ } => {
@@ -322,7 +352,15 @@ impl<'a> FnGen<'a> {
                 for (c, body) in elifs {
                     branches.push((c, body));
                 }
-                for (c, body) in branches {
+                // Guard facts: branch bodies see their condition (and
+                // the negation of earlier conditions); the else /
+                // fallthrough path sees every negation. Negations
+                // survive past the if only when every branch
+                // terminated (e.g. `if n < 2: return n` proves
+                // n >= 2 afterwards, eliding the n-1/n-2 checks).
+                let saved_facts = self.facts.len();
+                let mut all_terminated = true;
+                for (c, body) in &branches {
                     let cv = self.expr(b, c)?;
                     let then_b = b.create_block();
                     let next_b = b.create_block();
@@ -330,17 +368,33 @@ impl<'a> FnGen<'a> {
                     b.switch_to_block(then_b);
                     b.seal_block(then_b);
                     self.terminated = false;
+                    let neg_len = self.facts.len();
+                    for f in self.cond_facts(c, true) {
+                        self.push_fact(&f.name, f.lo, f.hi);
+                    }
                     self.block(b, body)?;
+                    let branch_terminated = self.terminated;
+                    all_terminated &= branch_terminated;
+                    self.facts.truncate(neg_len);
                     self.jump_if_open(b, end);
                     b.switch_to_block(next_b);
                     b.seal_block(next_b);
                     self.terminated = false;
+                    for f in self.cond_facts(c, false) {
+                        self.push_fact(&f.name, f.lo, f.hi);
+                    }
                 }
                 if let Some(body) = else_ {
                     self.block(b, body)?;
                     self.jump_if_open(b, end);
+                    self.facts.truncate(saved_facts);
                 } else {
                     b.ins().jump(end, &[]);
+                    if !all_terminated {
+                        self.facts.truncate(saved_facts);
+                    }
+                    // else: keep the negation facts for the rest of
+                    // the enclosing block (block() truncates them).
                 }
                 b.switch_to_block(end);
                 b.seal_block(end);
@@ -381,6 +435,7 @@ impl<'a> FnGen<'a> {
                 Ok(())
             }
             StmtKind::While { cond, label, body } => {
+                self.invalidate_loop_facts(body);
                 let head = b.create_block();
                 let body_b = b.create_block();
                 let end = b.create_block();
@@ -393,7 +448,15 @@ impl<'a> FnGen<'a> {
                 b.seal_block(body_b);
                 self.terminated = false;
                 self.loops.push(LoopCtx { label: label.clone(), continue_block: head, break_block: end });
+                // The condition is re-checked every iteration, so its
+                // facts hold at the top of the body (assignments in
+                // the body invalidate them as usual).
+                let saved_facts = self.facts.len();
+                for f in self.cond_facts(cond, true) {
+                    self.push_fact(&f.name, f.lo, f.hi);
+                }
                 self.block(b, body)?;
+                self.facts.truncate(saved_facts);
                 self.loops.pop();
                 self.jump_if_open(b, head);
                 b.seal_block(head);
@@ -403,6 +466,7 @@ impl<'a> FnGen<'a> {
                 Ok(())
             }
             StmtKind::WhileLet { pattern, value, label, body } => {
+                self.invalidate_loop_facts(body);
                 let head = b.create_block();
                 let body_b = b.create_block();
                 let end = b.create_block();
@@ -436,6 +500,7 @@ impl<'a> FnGen<'a> {
             }
             StmtKind::For { pattern, iter, label, body } => self.for_stmt(b, pattern, iter, label, body, &s.span),
             StmtKind::Loop { label, body } => {
+                self.invalidate_loop_facts(body);
                 let head = b.create_block();
                 let end = b.create_block();
                 b.ins().jump(head, &[]);
@@ -594,12 +659,35 @@ impl<'a> FnGen<'a> {
             self.loops.last_mut().unwrap().continue_block = step;
             self.push_scope();
             self.bind_pattern(b, pattern, cur, &Type::Int);
+            self.invalidate_loop_facts(body);
+            // Induction facts: the index stays inside the range, so
+            // index arithmetic like i*n+j and (for 0..v.len() with a
+            // length-stable v) v[i] need no overflow/bounds checks.
+            let saved_facts = self.facts.len();
+            let saved_bounds = self.vec_bounds.len();
+            if let PatternKind::Binding(name) = &pattern.kind {
+                if let (Some(lo_iv), Some(hi_iv)) = (self.interval(lo), self.interval(hi)) {
+                    let top = if *inclusive { hi_iv.hi } else { hi_iv.hi - 1 };
+                    self.push_fact(name, lo_iv.lo, top);
+                }
+                if !*inclusive {
+                    if let (Some(vec_name), Some(lo_iv)) =
+                        (len_of_ident(hi, &self.cg.checked), self.interval(lo))
+                    {
+                        if lo_iv.lo >= 0 && vec_len_stable(body, &vec_name) {
+                            self.vec_bounds.push((name.clone(), vec_name));
+                        }
+                    }
+                }
+            }
             for st in body {
                 if self.terminated {
                     break;
                 }
                 self.stmt(b, st)?;
             }
+            self.facts.truncate(saved_facts);
+            self.vec_bounds.truncate(saved_bounds);
             self.pop_scope();
             self.loops.pop();
             self.jump_if_open(b, step);
@@ -621,7 +709,7 @@ impl<'a> FnGen<'a> {
         let coll = self.expr(b, iter)?;
         let (len_val, elem_ty) = match &iter_ty {
             Type::VecT(e) | Type::Slice(e) => {
-                let l = self.call_rt(b, "bone_rt_vec_len", &[coll])?;
+                let l = self.vec_len_inline(b, coll);
                 (l, (**e).clone())
             }
             Type::Array(e, n) => (self.const_i64(b, *n as i64), (**e).clone()),
@@ -630,7 +718,7 @@ impl<'a> FnGen<'a> {
                 // replace coll with keys vec: store in a var
                 let kv = b.declare_var(types::I64);
                 b.def_var(kv, keys);
-                let l = self.call_rt(b, "bone_rt_vec_len", &[keys])?;
+                let l = self.vec_len_inline(b, keys);
                 return self.for_indexed(b, pattern, kv, l, (**k).clone(), label, body, true);
             }
             Type::StringT => {
@@ -676,10 +764,11 @@ impl<'a> FnGen<'a> {
         self.terminated = false;
         let coll = b.use_var(coll_var);
         let cur = b.use_var(idx_var);
-        let elem = self.call_rt(b, "bone_rt_vec_get", &[coll, cur])?;
+        let elem = self.vec_get_inline(b, coll, cur, false)?;
         self.loops.push(LoopCtx { label: label.clone(), continue_block: step, break_block: end });
         self.push_scope();
         self.bind_pattern(b, pattern, elem, &elem_ty);
+        self.invalidate_loop_facts(body);
         for st in body {
             if self.terminated {
                 break;
@@ -735,7 +824,7 @@ impl<'a> FnGen<'a> {
         b.seal_block(after_split);
         self.terminated = false;
         let parts = b.use_var(parts_var);
-        let len = self.call_rt(b, "bone_rt_vec_len", &[parts])?;
+        let len = self.vec_len_inline(b, parts);
         let coll_var = b.declare_var(types::I64);
         b.def_var(coll_var, parts);
         let idx_var = b.declare_var(types::I64);
@@ -756,12 +845,13 @@ impl<'a> FnGen<'a> {
         self.terminated = false;
         let parts = b.use_var(coll_var);
         let cur = b.use_var(idx_var);
-        let piece = self.call_rt(b, "bone_rt_vec_get", &[parts, cur])?;
+        let piece = self.vec_get_inline(b, parts, cur, false)?;
         let zero2 = self.const_i64(b, 0);
         let ch = self.call_rt(b, "bone_rt_str_char_at", &[piece, zero2])?;
         self.loops.push(LoopCtx { label: label.clone(), continue_block: step, break_block: end });
         self.push_scope();
         self.bind_pattern(b, pattern, ch, &Type::Char);
+        self.invalidate_loop_facts(body);
         for st in body {
             if self.terminated {
                 break;
@@ -800,11 +890,12 @@ impl<'a> FnGen<'a> {
             }
             ExprKind::Index(recv, idx) => {
                 let rt = self.ty_of(recv);
+                let proven = self.index_proven(recv, idx);
                 let coll = self.expr(b, recv)?;
                 let i = self.expr(b, idx)?;
                 match rt {
                     Type::VecT(_) | Type::Slice(_) | Type::Array(_, _) => {
-                        self.call_rt(b, "bone_rt_vec_set", &[coll, i, val])?;
+                        self.vec_set_inline(b, coll, i, val, proven)?;
                     }
                     Type::MapT(_, _) => {
                         self.call_rt(b, "bone_rt_map_set", &[coll, i, val])?;

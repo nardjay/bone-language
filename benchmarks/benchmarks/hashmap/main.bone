@@ -1,0 +1,8 @@
+fn main():
+    let mut m: Map<String, Int> = {}
+    for i in 0..500000:
+        m.set("key{i}", i)
+    let mut sum = 0
+    for i in 0..500000:
+        sum = sum + m.get_or("key{i}", 0)
+    println(sum)

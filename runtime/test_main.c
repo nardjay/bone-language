@@ -28,6 +28,7 @@ int64_t bone_rt_str_from_cstr(const char *s);
 int64_t bone_rt_str_len(int64_t s);
 int64_t bone_rt_str_data(int64_t s);
 int64_t bone_rt_str_concat(int64_t a, int64_t b);
+int64_t bone_rt_str_concat3(int64_t a, int64_t b, int64_t c);
 int64_t bone_rt_str_eq(int64_t a, int64_t b);
 int64_t bone_rt_str_cmp(int64_t a, int64_t b);
 int64_t bone_rt_str_char_at(int64_t s, int64_t idx);
@@ -53,6 +54,9 @@ int64_t bone_rt_print_str(int64_t s);
 int64_t bone_rt_println_str(int64_t s);
 int64_t bone_rt_read_line(void);
 int64_t bone_rt_vec_new(int64_t cap_hint);
+int64_t bone_rt_vec_with_capacity(int64_t capacity);
+int64_t bone_rt_vec_reserve(int64_t vec, int64_t capacity);
+int64_t bone_rt_vec_capacity(int64_t vec);
 int64_t bone_rt_vec_push(int64_t vec, int64_t val);
 int64_t bone_rt_vec_pop(int64_t vec);
 int64_t bone_rt_vec_len(int64_t vec);
@@ -71,6 +75,9 @@ int64_t bone_rt_vec_clear(int64_t vec);
 int64_t bone_rt_vec_remove(int64_t vec, int64_t idx);
 int64_t bone_rt_vec_insert(int64_t vec, int64_t idx, int64_t val);
 int64_t bone_rt_map_new(int64_t key_kind);
+int64_t bone_rt_map_with_capacity(int64_t key_kind, int64_t capacity);
+int64_t bone_rt_map_reserve(int64_t map, int64_t capacity);
+int64_t bone_rt_map_capacity(int64_t map);
 int64_t bone_rt_map_set(int64_t map, int64_t key, int64_t val);
 int64_t bone_rt_map_get(int64_t map, int64_t key, int64_t found_ptr);
 int64_t bone_rt_map_has(int64_t map, int64_t key);
@@ -148,6 +155,12 @@ int64_t bone_rt_atomic_new(int64_t value);
 int64_t bone_rt_atomic_load(int64_t atomic);
 int64_t bone_rt_atomic_add(int64_t atomic, int64_t delta);
 int64_t bone_rt_atomic_cas(int64_t atomic, int64_t expected, int64_t value);
+/* The runtime's own word-at-a-time memory functions. */
+void *memcpy(void *dst, const void *src, size_t n);
+void *memmove(void *dst, const void *src, size_t n);
+void *memset(void *dst, int c, size_t n);
+int memcmp(const void *a, const void *b, size_t n);
+size_t strlen(const char *s);
 
 static int64_t S(const char *cstr) { return bone_rt_str_from_cstr(cstr); }
 static int64_t bits_of(double d) {
@@ -778,6 +791,372 @@ int64_t bone_main_args(int64_t args) {
               str_is(out, "ping"),
           "udp_recv loopback");
     bone_rt_net_udp_close(udp);
+
+
+    /* ---- memory functions (word-at-a-time paths, all sizes) ---- */
+    {
+        static unsigned char src[300], dst[300], ref[300];
+        int mem_ok = 1;
+        for (int i = 0; i < 300; i++) src[i] = (unsigned char)(i * 37 + 11);
+        for (int n = 0; n <= 200 && mem_ok; n++) {
+            for (int i = 0; i < 300; i++) dst[i] = 0xEE;
+            memcpy(dst, src, (size_t)n);
+            for (int i = 0; i < n; i++)
+                if (dst[i] != src[i]) mem_ok = 0;
+            if (n < 300 && dst[n] != 0xEE) mem_ok = 0; /* no overrun */
+            memset(dst, 0x5A, (size_t)n);
+            for (int i = 0; i < n; i++)
+                if (dst[i] != 0x5A) mem_ok = 0;
+            if (n < 300 && dst[n] != 0xEE) mem_ok = 0;
+        }
+        check(mem_ok, "memcpy/memset sizes 0..200 exact");
+        /* memmove overlap both directions, checked against a
+         * byte-loop reference on a separate copy. */
+        int move_ok = 1;
+        for (int shift = -40; shift <= 40 && move_ok; shift++) {
+            for (int n = 0; n <= 160 && move_ok; n++) {
+                for (int i = 0; i < 300; i++)
+                    dst[i] = ref[i] = (unsigned char)(i * 13 + 7);
+                memmove(dst + 60 + shift, dst + 60, (size_t)n);
+                if (shift > 0) {
+                    for (int i = n; i-- > 0;)
+                        ref[60 + shift + i] = ref[60 + i];
+                } else {
+                    for (int i = 0; i < n; i++)
+                        ref[60 + shift + i] = ref[60 + i];
+                }
+                for (int i = 0; i < 300; i++)
+                    if (dst[i] != ref[i]) move_ok = 0;
+            }
+        }
+        check(move_ok, "memmove overlap shifts -40..40 sizes 0..160");
+        int cmp_ok = memcmp("abc", "abc", 3) == 0 &&
+                     memcmp("abc", "abd", 3) < 0 &&
+                     memcmp("abd", "abc", 3) > 0 &&
+                     memcmp("abc", "abd", 2) == 0 &&
+                     memcmp("", "", 0) == 0;
+        /* Difference at every position of a 40-byte buffer. */
+        for (int pos = 0; pos < 40 && cmp_ok; pos++) {
+            for (int i = 0; i < 40; i++) src[i] = dst[i] = 'x';
+            dst[pos] = 'y';
+            if (memcmp(src, dst, 40) >= 0) cmp_ok = 0;
+            if (memcmp(dst, src, 40) <= 0) cmp_ok = 0;
+        }
+        check(cmp_ok, "memcmp sign at every position");
+        int len_ok = strlen("") == 0 && strlen("a") == 1;
+        for (int n = 0; n <= 130 && len_ok; n++) {
+            for (int i = 0; i < n; i++) src[i] = 'z';
+            src[n] = 0;
+            /* Vary the start alignment too. */
+            if (strlen((const char *)src) != (size_t)n) len_ok = 0;
+            src[n] = 'z';
+            src[n + 1] = 0;
+            if (strlen((const char *)src + 1) != (size_t)n) len_ok = 0;
+        }
+        check(len_ok, "strlen sizes/alignments 0..130");
+    }
+
+    /* ---- string allocation paths: concat3 / join / replace ---- */
+    check(str_is(bone_rt_str_concat3(S("key"), S("42"), S("!")),
+                 "key42!"),
+          "str_concat3");
+    check(str_is(bone_rt_str_concat3(S(""), S(""), S("")), ""),
+          "str_concat3 empty");
+    check(str_is(bone_rt_str_concat3(S("a"), S(""), S("c")), "ac"),
+          "str_concat3 empty middle");
+    {
+        int64_t empty_vec = bone_rt_vec_new(0);
+        check(str_is(bone_rt_str_join(empty_vec, S(",")), ""),
+              "str_join empty vec");
+        int64_t one = bone_rt_vec_new(0);
+        bone_rt_vec_push(one, S("solo"));
+        check(str_is(bone_rt_str_join(one, S(",")), "solo"),
+              "str_join single");
+        int64_t many = bone_rt_vec_new(0);
+        for (int i = 0; i < 5000; i++)
+            bone_rt_vec_push(many, S("abcd"));
+        int64_t joined = bone_rt_str_join(many, S("--"));
+        int join_ok = bone_rt_str_len(joined) == 5000 * 4 + 4999 * 2;
+        const char *jd = (const char *)(intptr_t)
+            bone_rt_str_data(joined);
+        join_ok = join_ok && jd[0] == 'a' && jd[4] == '-' &&
+                  jd[6] == 'a' &&
+                  jd[bone_rt_str_len(joined) - 1] == 'd';
+        check(join_ok, "str_join 5000 parts exact length/bytes");
+        check(bone_rt_str_len(bone_rt_str_join(many, S(""))) == 20000,
+              "str_join empty sep");
+        /* split/join round-trip on a long string. */
+        int64_t rt_parts = bone_rt_str_split(joined, S("--"));
+        check(bone_rt_vec_len(rt_parts) == 5000 &&
+                  bone_rt_str_eq(bone_rt_str_join(rt_parts, S("--")),
+                                 joined) == 1,
+              "split/join round-trip 5000 parts");
+    }
+    check(str_is(bone_rt_str_replace(S("aaa"), S("a"), S("bb")),
+                 "bbbbbb"),
+          "str_replace grow");
+    check(str_is(bone_rt_str_replace(S("abcabc"), S("abc"), S("x")),
+                 "xx"),
+          "str_replace shrink");
+    check(str_is(bone_rt_str_replace(S("hello"), S("z"), S("x")),
+                 "hello"),
+          "str_replace no occurrence");
+    check(str_is(bone_rt_str_replace(S("aaaa"), S("aa"), S("b")), "bb"),
+          "str_replace non-overlapping");
+    {
+        int64_t rep = bone_rt_str_repeat(S("abc"), 100000);
+        const char *rd = (const char *)(intptr_t)bone_rt_str_data(rep);
+        check(bone_rt_str_len(rep) == 300000 && rd[0] == 'a' &&
+                  rd[299999] == 'c' && rd[123456] == 'a',
+              "str_repeat doubling copy intact");
+    }
+
+    /* ---- vec capacity / reserve ---- */
+    {
+        int64_t cv = bone_rt_vec_with_capacity(1000);
+        check(bone_rt_vec_len(cv) == 0 &&
+                  bone_rt_vec_capacity(cv) >= 1000,
+              "vec_with_capacity reserves");
+        int64_t cap_before = bone_rt_vec_capacity(cv);
+        for (int i = 0; i < 1000; i++) bone_rt_vec_push(cv, i * 2);
+        check(bone_rt_vec_capacity(cv) == cap_before &&
+                  bone_rt_vec_get(cv, 999) == 1998,
+              "vec_with_capacity no regrow within capacity");
+        check(bone_rt_vec_reserve(cv, 5000) == cv &&
+                  bone_rt_vec_capacity(cv) >= 5000 &&
+                  bone_rt_vec_len(cv) == 1000 &&
+                  bone_rt_vec_get(cv, 0) == 0 &&
+                  bone_rt_vec_get(cv, 999) == 1998,
+              "vec_reserve grows and preserves");
+        int64_t cap_big = bone_rt_vec_capacity(cv);
+        bone_rt_vec_reserve(cv, 10);
+        check(bone_rt_vec_capacity(cv) == cap_big,
+              "vec_reserve never shrinks");
+        int64_t zv = bone_rt_vec_with_capacity(0);
+        bone_rt_vec_push(zv, 7);
+        int64_t nv = bone_rt_vec_with_capacity(-5);
+        bone_rt_vec_push(nv, 8);
+        check(bone_rt_vec_get(zv, 0) == 7 &&
+                  bone_rt_vec_get(nv, 0) == 8,
+              "vec_with_capacity zero/negative is empty vec");
+        /* Insert/remove across the memmove paths at scale. */
+        int64_t iv2 = bone_rt_vec_with_capacity(10000);
+        for (int i = 0; i < 10000; i++) bone_rt_vec_push(iv2, i);
+        bone_rt_vec_insert(iv2, 0, -1);
+        bone_rt_vec_insert(iv2, 5000, -2);
+        int ins_ok = bone_rt_vec_len(iv2) == 10002 &&
+                     bone_rt_vec_get(iv2, 0) == -1 &&
+                     bone_rt_vec_get(iv2, 1) == 0 &&
+                     bone_rt_vec_get(iv2, 5000) == -2 &&
+                     bone_rt_vec_get(iv2, 10001) == 9999;
+        check(ins_ok, "vec_insert memmove at scale");
+        check(bone_rt_vec_remove(iv2, 0) == -1 &&
+                  bone_rt_vec_remove(iv2, 4999) == -2 &&
+                  bone_rt_vec_len(iv2) == 10000 &&
+                  bone_rt_vec_get(iv2, 9999) == 9999,
+              "vec_remove memmove at scale");
+    }
+
+    /* ---- sort stress: patterns x sizes, sorted + permutation ---- */
+    {
+        static const int sizes[] = {0, 1, 2, 3, 17, 24, 25, 63, 100,
+                                    1000, 50000};
+        int sort_ok = 1;
+        for (unsigned si = 0;
+             si < sizeof(sizes) / sizeof(sizes[0]) && sort_ok; si++) {
+            for (int pattern = 0; pattern < 7 && sort_ok; pattern++) {
+                int n = sizes[si];
+                int64_t sv = bone_rt_vec_with_capacity(n);
+                uint64_t rng = 0x123456789ull + (uint64_t)n * 131 +
+                               (uint64_t)pattern;
+                uint64_t sum_before = 0, sq_before = 0;
+                for (int i = 0; i < n; i++) {
+                    rng ^= rng >> 12;
+                    rng ^= rng << 25;
+                    rng ^= rng >> 27;
+                    uint64_t r = rng * 2685821657736338717ull;
+                    int64_t val;
+                    switch (pattern) {
+                        case 0: val = (int64_t)(r >> 11); break;
+                        case 1: val = (int64_t)(r % 7) - 3; break;
+                        case 2: val = i; break;            /* sorted */
+                        case 3: val = n - i; break;        /* reverse */
+                        case 4: val = 42; break;           /* all equal */
+                        case 5: /* organ pipe */
+                            val = i <= n / 2 ? i : n - i;
+                            break;
+                        default: val = i % 97; break;      /* sawtooth */
+                    }
+                    bone_rt_vec_push(sv, val);
+                    sum_before += (uint64_t)val;
+                    sq_before += (uint64_t)val * (uint64_t)val;
+                }
+                bone_rt_vec_sort_int(sv);
+                uint64_t sum_after = 0, sq_after = 0;
+                for (int i = 0; i < n; i++) {
+                    int64_t val = bone_rt_vec_get(sv, i);
+                    if (i > 0 && bone_rt_vec_get(sv, i - 1) > val)
+                        sort_ok = 0;
+                    sum_after += (uint64_t)val;
+                    sq_after += (uint64_t)val * (uint64_t)val;
+                }
+                if (sum_before != sum_after || sq_before != sq_after)
+                    sort_ok = 0; /* not a permutation */
+            }
+        }
+        check(sort_ok,
+              "sort_int patterns x sizes sorted + permutation");
+        /* Extremes, including INT64_MIN/MAX. */
+        int64_t ev = bone_rt_vec_new(0);
+        bone_rt_vec_push(ev, INT64_MAX);
+        bone_rt_vec_push(ev, 0);
+        bone_rt_vec_push(ev, INT64_MIN);
+        bone_rt_vec_push(ev, -1);
+        bone_rt_vec_push(ev, 1);
+        bone_rt_vec_sort_int(ev);
+        check(bone_rt_vec_get(ev, 0) == INT64_MIN &&
+                  bone_rt_vec_get(ev, 4) == INT64_MAX,
+              "sort_int extremes");
+        /* Float sort: NaN last, infinities, -0/+0. */
+        int64_t fv = bone_rt_vec_new(0);
+        bone_rt_vec_push(fv, (int64_t)0x7ff8000000000000ull); /* NaN */
+        bone_rt_vec_push(fv, (int64_t)0x7ff0000000000000ull); /* +inf */
+        bone_rt_vec_push(fv, bits_of(-0.0));
+        bone_rt_vec_push(fv, bits_of(-1.5));
+        bone_rt_vec_push(fv, bits_of(2.5));
+        bone_rt_vec_push(fv, bits_of(0.0));
+        for (int i = 0; i < 200; i++)
+            bone_rt_vec_push(fv, bits_of((double)(200 - i) / 10.0));
+        bone_rt_vec_sort_float(fv);
+        double first = double_of(bone_rt_vec_get(fv, 0));
+        double last = double_of(
+            bone_rt_vec_get(fv, bone_rt_vec_len(fv) - 1));
+        double second_last = double_of(
+            bone_rt_vec_get(fv, bone_rt_vec_len(fv) - 2));
+        check(first == -1.5 && second_last > 1e308 && last != last,
+              "sort_float NaN last, inf before it");
+        /* String sort at scale, reverse-inserted keys. */
+        int64_t kv = bone_rt_vec_new(0);
+        for (int i = 2000; i-- > 0;)
+            bone_rt_vec_push(
+                kv, bone_rt_str_concat(S("key"),
+                                       bone_rt_int_to_string(i)));
+        bone_rt_vec_sort_str(kv);
+        int str_sort_ok = bone_rt_vec_len(kv) == 2000;
+        for (int i = 1; i < 2000 && str_sort_ok; i++)
+            if (bone_rt_str_cmp(bone_rt_vec_get(kv, i - 1),
+                                bone_rt_vec_get(kv, i)) > 0)
+                str_sort_ok = 0;
+        check(str_sort_ok, "sort_str 2000 keys ordered");
+    }
+
+    /* ---- map capacity / reserve / hash quality ---- */
+    {
+        int64_t cm = bone_rt_map_with_capacity(1, 5000);
+        check(bone_rt_map_len(cm) == 0 &&
+                  bone_rt_map_capacity(cm) >= 5000,
+              "map_with_capacity reserves");
+        int64_t cap_before = bone_rt_map_capacity(cm);
+        for (int i = 0; i < 5000; i++)
+            bone_rt_map_set(
+                cm, bone_rt_str_concat(S("key"),
+                                       bone_rt_int_to_string(i)),
+                i * 3);
+        int map_ok = bone_rt_map_len(cm) == 5000 &&
+                     bone_rt_map_capacity(cm) == cap_before;
+        for (int i = 0; i < 5000 && map_ok; i++) {
+            int64_t f2 = 0;
+            int64_t got = bone_rt_map_get(
+                cm, bone_rt_str_concat(S("key"),
+                                       bone_rt_int_to_string(i)),
+                (int64_t)(intptr_t)&f2);
+            if (!f2 || got != i * 3) map_ok = 0;
+        }
+        check(map_ok, "map_with_capacity 5000 string keys, no rehash");
+        check(bone_rt_map_reserve(cm, 20000) == cm &&
+                  bone_rt_map_capacity(cm) >= 20000 &&
+                  bone_rt_map_len(cm) == 5000,
+              "map_reserve grows");
+        int64_t f3 = 0;
+        check(bone_rt_map_get(cm, S("key4999"),
+                              (int64_t)(intptr_t)&f3) == 14997 &&
+                  f3 == 1,
+              "map_reserve preserves entries");
+        int64_t cap_big = bone_rt_map_capacity(cm);
+        bone_rt_map_reserve(cm, 10);
+        check(bone_rt_map_capacity(cm) == cap_big,
+              "map_reserve never shrinks");
+        int64_t zm = bone_rt_map_with_capacity(0, 0);
+        bone_rt_map_set(zm, 1, 10);
+        int64_t nm = bone_rt_map_with_capacity(0, -3);
+        bone_rt_map_set(nm, 2, 20);
+        check(bone_rt_map_get(zm, 1, 0) == 10 &&
+                  bone_rt_map_get(nm, 2, 0) == 20,
+              "map_with_capacity zero/negative is empty map");
+        /* Similar-prefix long keys, remove + reinsert churn. */
+        int64_t lm = bone_rt_map_new(1);
+        for (int i = 0; i < 20000; i++)
+            bone_rt_map_set(
+                lm,
+                bone_rt_str_concat(
+                    S("a-very-long-common-prefix-"),
+                    bone_rt_int_to_string(i)),
+                i);
+        int churn_ok = bone_rt_map_len(lm) == 20000;
+        for (int i = 0; i < 20000; i += 2)
+            bone_rt_map_remove(
+                lm, bone_rt_str_concat(
+                        S("a-very-long-common-prefix-"),
+                        bone_rt_int_to_string(i)));
+        churn_ok = churn_ok && bone_rt_map_len(lm) == 10000;
+        for (int i = 1; i < 20000 && churn_ok; i += 2) {
+            int64_t f4 = 0;
+            int64_t got = bone_rt_map_get(
+                lm,
+                bone_rt_str_concat(
+                    S("a-very-long-common-prefix-"),
+                    bone_rt_int_to_string(i)),
+                (int64_t)(intptr_t)&f4);
+            if (!f4 || got != i) churn_ok = 0;
+        }
+        for (int i = 0; i < 20000; i += 2)
+            bone_rt_map_set(
+                lm,
+                bone_rt_str_concat(
+                    S("a-very-long-common-prefix-"),
+                    bone_rt_int_to_string(i)),
+                -i);
+        churn_ok = churn_ok && bone_rt_map_len(lm) == 20000 &&
+                   bone_rt_map_get(
+                       lm, S("a-very-long-common-prefix-100"),
+                       0) == -100;
+        check(churn_ok, "map long-prefix keys churn 20000");
+        /* Int key extremes. */
+        int64_t im = bone_rt_map_with_capacity(0, 100);
+        bone_rt_map_set(im, INT64_MIN, 1);
+        bone_rt_map_set(im, INT64_MAX, 2);
+        bone_rt_map_set(im, -1, 3);
+        bone_rt_map_set(im, 0, 4);
+        check(bone_rt_map_get(im, INT64_MIN, 0) == 1 &&
+                  bone_rt_map_get(im, INT64_MAX, 0) == 2 &&
+                  bone_rt_map_get(im, -1, 0) == 3 &&
+                  bone_rt_map_get(im, 0, 0) == 4 &&
+                  bone_rt_map_len(im) == 4,
+              "map int key extremes");
+        /* Empty-string and 1..17-byte keys (every hash path). */
+        int64_t hm = bone_rt_map_new(1);
+        bone_rt_map_set(hm, S(""), 100);
+        int hash_ok = bone_rt_map_get(hm, S(""), 0) == 100;
+        for (int len = 1; len <= 40 && hash_ok; len++) {
+            int64_t k = bone_rt_str_repeat(S("x"), len);
+            bone_rt_map_set(hm, k, len);
+            if (bone_rt_map_get(hm, bone_rt_str_repeat(S("x"), len),
+                                0) != len)
+                hash_ok = 0;
+        }
+        check(hash_ok && bone_rt_map_len(hm) == 41,
+              "map string keys lengths 0..40");
+    }
 
     bone_rt_print_str(S("checks: "));
     bone_rt_print_str(bone_rt_int_to_string(g_checks));

@@ -990,6 +990,15 @@ impl Checker {
                 }
             }
         }
+        // Vec.with_capacity(n): associated constructor, no import
+        // needed (same canon as list.with_capacity).
+        if name == "with_capacity" {
+            if let ExprKind::Ident(alias) = &recv.kind {
+                if alias == "Vec" && self.lookup(alias).is_none() {
+                    return self.std_call(e, "list.with_capacity", args, expected);
+                }
+            }
+        }
         // Constructors parsed as method calls: Enum.Variant(...),
         // mod.Enum.Variant(...), mod.Point(...) struct literal.
         if let Some(mut segments) = flatten_path(recv) {

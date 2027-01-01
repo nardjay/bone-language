@@ -62,25 +62,26 @@ Note: the loader command in the workflow is `wine`, not `wine64`
 (Ubuntu's `wine64` package ships no `wine64` command). The local file
 already has this fix — paste it as-is, do not "correct" it back.
 
-## 3. Release v0.2.0 (alpha)
+## 3. Release v0.2.1 (alpha)
 
 Repo page → **Releases** (right sidebar) → **Draft a new release**.
-(If the earlier v0.1.0 release was never published, publish v0.2.0
-directly — v0.1.0-alpha remains documented in `CHANGELOG.md`.)
+(If earlier alpha releases were never published, publish v0.2.1
+directly — v0.1.0-alpha and v0.2.0-alpha remain documented in
+`CHANGELOG.md`.)
 
-- Tag: `v0.2.0` (choose **Create new tag: v0.2.0 on publish**)
+- Tag: `v0.2.1` (choose **Create new tag: v0.2.1 on publish**)
 - Target: `main`
 - Title:
 
   ```text
-  Bone v0.2.0 — alpha
+  Bone v0.2.1 — alpha
   ```
 
 - Check **Set as a pre-release**.
 - Description (paste exactly):
 
   ```markdown
-  Bone v0.2.0-alpha: an early-alpha, experimental general-purpose
+  Bone v0.2.1-alpha: an early-alpha, experimental general-purpose
   programming language aiming to be fast ("mabilis"), "madaya"
   (explicit low-level trick power), memory-safe by default with
   explicit unsafe escape hatches, and easy for humans and AI
@@ -90,12 +91,16 @@ directly — v0.1.0-alpha remains documented in `CHANGELOG.md`.)
   - Direct to native machine code: lexer → parser → type checker →
     Cranelift → linker → standalone executable. No VM, no interpreter,
     no transpiling.
-  - New: package manager (`bone.toml` + deterministic `bone.lock`,
+  - New in v0.2.1-alpha: optimization pass (optimized builds by
+    default, `--debug` for unoptimized; cheaper overflow/bounds/depth
+    checks with the same panics; Vec capacity APIs) and published
+    benchmarks in `benchmarks/` with methodology and caveats.
+  - Package manager (`bone.toml` + deterministic `bone.lock`,
     path + git dependencies, `bone init`/`bone add`) — no central
     registry yet.
-  - New: `std.net` — TCP/UDP, IPv4 DNS, plain HTTP get/post. No
+  - `std.net` — TCP/UDP, IPv4 DNS, plain HTTP get/post. No
     TLS/https yet; non-2xx is Err.
-  - New: `std.thread` — OS threads, channels, mutexes, atomics.
+  - `std.thread` — OS threads, channels, mutexes, atomics.
     Shared Vec/Map/String mutation across threads is a data race
     (no borrow checker yet). No async.
   - Targets: Linux x86_64 (static PIE, ASLR), Windows x86_64 `.exe`,
@@ -120,7 +125,7 @@ directly — v0.1.0-alpha remains documented in `CHANGELOG.md`.)
   The compiler binary is Linux x86_64.
   ```
 
-- Attach `Bone-v0.2.0-alpha.zip` if you have it (drag into the
+- Attach `Bone-v0.2.1-alpha.zip` if you have it (drag into the
   **Attach binaries** box), then **Publish release**.
 
 ## After these steps

@@ -48,10 +48,10 @@ false positives on programs it only partially understands.
 
 ```bash
 python3 selfhost/parity.py
-# parity: 141/141 comparisons passed across 47 files
+# parity: 150/150 comparisons passed across 47 files
 ```
 
-Scope, precisely: the Stage 1 frontend passes 141/141 comparisons
+Scope, precisely: the Stage 1 frontend passes 150/150 comparisons
 against Stage 0 across this documented test corpus (47 files). A
 finite comparison corpus does not establish complete compiler
 equivalence. The checker remains a documented subset (see "Checker

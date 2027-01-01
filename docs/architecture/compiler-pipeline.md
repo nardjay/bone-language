@@ -3,7 +3,7 @@
 How a `.bone` file becomes a native executable, which source file owns
 each stage, and where the self-hosted Stage 1 frontend, diagnostics,
 formatter, and audit command fit. Written from the implementation in
-`src/`, `runtime/`, and `selfhost/` at version `0.2.0-alpha`
+`src/`, `runtime/`, and `selfhost/` at version `0.2.1-alpha`
 (`VERSION` in `src/main.rs`). The binary contract between emitted code
 and the runtime is in [runtime-abi.md](runtime-abi.md).
 
@@ -195,8 +195,14 @@ Targets (`Target` in `src/codegen.rs`):
 | `arm64` | `aarch64-unknown-linux-gnu` | yes | `ld.lld -pie --no-dynamic-linker` | static PIE ELF |
 | `windows` | `x86_64-pc-windows-msvc` | no | `lld-link /entry:_start /subsystem:console` | PE `.exe` |
 
-`--release` sets Cranelift `opt_level=speed`; without it,
-`opt_level=none`. (The runtime C is always compiled `-O2`.) There is no
+Optimized is the default since v0.2.1-alpha: `bone build`/`run`/`test`
+use Cranelift `opt_level=speed` unless `--debug` is passed
+(`opt_level=none`); `--release` is still accepted, and the last of
+`--release`/`--debug` wins. Optimized mode also enables small
+single-expression function inlining. Overflow/bounds/call-depth checks
+are elided only where proven unnecessary (interval analysis,
+proven-in-range loop indices, provably bounded recursion) and otherwise
+still panic. (The runtime C is always compiled `-O2`.) There is no
 separate debug-info emission in either mode; the Linux link strips all
 symbols (`--strip-all`).
 
@@ -289,14 +295,14 @@ bypass the stages above except where noted.
 |---|---|
 | `bone new <name>` | none — writes `main.bone` + `bone.toml` scaffold |
 | `bone run <file> [-- args]` | full pipeline, Linux x86_64 host target only (other `--target` is an error), links to a temp executable, runs it with the args after `--`, propagates its exit code |
-| `bone build <file> [--target ...] [-o out] [--release] [--link-lib path]` | full pipeline to a named output (default: file stem, `.exe` on Windows) |
+| `bone build <file> [--target ...] [-o out] [--release\|--debug] [--link-lib path]` | full pipeline to a named output (default: file stem, `.exe` on Windows) |
 | `bone check <file> [--json]` | loader + lexer/parser + checker only; no codegen, no linking |
 | `bone test [file]` | full pipeline in test mode: entry shim calls each `#[test]` fn, prints `ok <name>` per test and a summary; a failing assert panics (exit 101) |
 | `bone audit <file>` | loader + checker, then lists `checked.unsafe_sites` plus every `extern` declaration, sorted by file:line. It reports sites; it does not judge them |
 | `bone fmt <file> [--check]` | **outside the pipeline**: `fmt::format_source` (`src/fmt.rs`) is a line-based text transform (indentation to 4 spaces, comma spacing outside strings/char literals/comments, sorted top import block, blank-line collapsing, final newline). It does not lex or parse, so it will happily format a file that does not compile; `--check` exits 1 if formatting would change the file |
 | `bone dump-tokens <file>` | lexer only, single file (no module loading), parity format from `src/dump.rs` |
 | `bone dump-ast <file>` | loader (so imports are included) + AST S-expression dump from `src/dump.rs` |
-| `bone --version` | prints `bone 0.2.0-alpha` |
+| `bone --version` | prints `bone 0.2.1-alpha` |
 
 `dump-tokens`/`dump-ast` exist for the self-host parity harness; they are
 not a stable public API.
@@ -322,7 +328,7 @@ and `selfhost/corpus/` (valid + invalid programs), comparing three ways
 per file: tokens (exact stdout + exit code; on error, diagnostic
 line/column and code), AST (same), and `check --json` (ok flag, exit
 code, and first diagnostic's line/column/code). The documented result is
-**141/141 comparisons passed across 47 files** (`selfhost/README.md`).
+**150/150 comparisons passed across 47 files** (`selfhost/README.md`).
 That is a finite-corpus result, not proof of equivalence: the Stage 1
 checker is a deliberate subset — types are canonical strings with an
 Unknown-permissive rule (only known-vs-known mismatches error), and

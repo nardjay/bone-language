@@ -22,6 +22,9 @@ impl<'a> FnGen<'a> {
                     .map(|f| f.params.clone())
                     .unwrap_or_default();
                 let ordered = ordered_arg_exprs(&params, args);
+                if let Some(result) = self.try_inline(b, &sym, &ordered, None) {
+                    return result;
+                }
                 let mut vals = Vec::new();
                 for a in ordered.iter() {
                     match a {
@@ -46,6 +49,10 @@ impl<'a> FnGen<'a> {
                 for a in args {
                     vals.push(self.expr(b, &a.value)?);
                 }
+                // Foreign code could spawn a thread or call back
+                // into Bone; switch the depth guard to the runtime
+                // per-thread counter first.
+                self.depth_sync_multithreaded(b)?;
                 let id = self.cg.declare(&sym, vals.len(), cranelift_module::Linkage::Import)?;
                 let fref = self.cg.module.declare_func_in_func(id, b.func);
                 let call = b.ins().call(fref, &vals);
@@ -193,6 +200,15 @@ impl<'a> FnGen<'a> {
                     params.clone()
                 };
                 let ordered = ordered_arg_exprs(&rest, args);
+                if is_method {
+                    let mut full: Vec<Option<Expr>> = vec![None];
+                    full.extend(ordered.iter().cloned());
+                    if let Some(result) = self.try_inline(b, &sym, &full, Some(recv_v)) {
+                        return result;
+                    }
+                } else if let Some(result) = self.try_inline(b, &sym, &ordered, None) {
+                    return result;
+                }
                 let mut vals: Vec<Val> = Vec::new();
                 if is_method {
                     vals.push(recv_v);
@@ -404,7 +420,7 @@ impl<'a> FnGen<'a> {
                 match ty {
                     Type::StringT => self.call_rt(b, "bone_rt_str_len", &[v]),
                     Type::MapT(_, _) => self.call_rt(b, "bone_rt_map_len", &[v]),
-                    _ => self.call_rt(b, "bone_rt_vec_len", &[v]),
+                    _ => Ok(self.vec_len_inline(b, v)),
                 }
             }
             "sqrt" | "math.sqrt" => {
@@ -514,7 +530,7 @@ impl<'a> FnGen<'a> {
                 b.seal_block(body_b);
                 self.terminated = false;
                 let cur = b.use_var(idx_var);
-                self.call_rt(b, "bone_rt_vec_push", &[vec, cur])?;
+                self.vec_push_inline(b, vec, cur)?;
                 let one = self.const_i64(b, 1);
                 let next = b.ins().iadd(cur, one);
                 b.def_var(idx_var, next);
@@ -582,6 +598,10 @@ impl<'a> FnGen<'a> {
                 let recv_ty = self.ty_of(&args[0].value);
                 let method = canon.trim_start_matches("list.");
                 self.method_builtin_gen(b, e, method, recv_v, &recv_ty, &args[1..])
+            }
+            "list.with_capacity" => {
+                let cap = self.expr(b, &args[0].value)?;
+                self.call_rt(b, "bone_rt_vec_with_capacity", &[cap])
             }
             "list.sort" | "list.reverse" => {
                 let recv_v = self.expr(b, &args[0].value)?;
@@ -731,7 +751,7 @@ impl<'a> FnGen<'a> {
             }
             "random.choice" => {
                 let vec = self.expr(b, &args[0].value)?;
-                let len = self.call_rt(b, "bone_rt_vec_len", &[vec])?;
+                let len = self.vec_len_inline(b, vec);
                 let zero = self.const_i64(b, 0);
                 let is_empty = self.icmp(b, IntCC::Equal, len, zero);
                 let result = b.declare_var(types::I64);
@@ -744,7 +764,7 @@ impl<'a> FnGen<'a> {
                 b.seal_block(pick_b);
                 self.terminated = false;
                 let idx = self.call_rt(b, "bone_rt_random_range", &[zero, len])?;
-                let val = self.call_rt(b, "bone_rt_vec_get", &[vec, idx])?;
+                let val = self.vec_get_inline(b, vec, idx, false)?;
                 let some = self.make_tagged(b, 1, Some(val))?;
                 b.def_var(result, some);
                 b.ins().jump(end, &[]);
@@ -755,7 +775,7 @@ impl<'a> FnGen<'a> {
             }
             "random.shuffle" => {
                 let vec = self.expr(b, &args[0].value)?;
-                let len = self.call_rt(b, "bone_rt_vec_len", &[vec])?;
+                let len = self.vec_len_inline(b, vec);
                 // Fisher-Yates from the end
                 let idx_var = b.declare_var(types::I64);
                 let one = self.const_i64(b, 1);
@@ -778,10 +798,10 @@ impl<'a> FnGen<'a> {
                 let one = self.const_i64(b, 1);
                 let hi = b.ins().iadd(cur, one);
                 let j = self.call_rt(b, "bone_rt_random_range", &[zero, hi])?;
-                let a = self.call_rt(b, "bone_rt_vec_get", &[vec, cur])?;
-                let bv = self.call_rt(b, "bone_rt_vec_get", &[vec, j])?;
-                self.call_rt(b, "bone_rt_vec_set", &[vec, cur, bv])?;
-                self.call_rt(b, "bone_rt_vec_set", &[vec, j, a])?;
+                let a = self.vec_get_inline(b, vec, cur, false)?;
+                let bv = self.vec_get_inline(b, vec, j, false)?;
+                self.vec_set_inline(b, vec, cur, bv, false)?;
+                self.vec_set_inline(b, vec, j, a, false)?;
                 let next = b.ins().isub(cur, one);
                 b.def_var(idx_var, next);
                 b.ins().jump(head, &[]);
@@ -841,6 +861,9 @@ impl<'a> FnGen<'a> {
             // ---- std.thread ----
             "thread.spawn" => {
                 let vals = self.arg_vals(b, args)?;
+                // Hand the inline depth counter to the runtime
+                // per-thread counter before another thread exists.
+                self.depth_sync_multithreaded(b)?;
                 self.call_rt(b, "bone_rt_thread_spawn", &vals)
             }
             "thread.join" => {
@@ -1074,7 +1097,7 @@ impl<'a> FnGen<'a> {
                 b.seal_block(after_split);
                 self.terminated = false;
                 let parts = b.use_var(parts_var);
-                let len = self.call_rt(b, "bone_rt_vec_len", &[parts])?;
+                let len = self.vec_len_inline(b, parts);
                 let cap = self.const_i64(b, 0);
                 let vec = self.call_rt(b, "bone_rt_vec_new", &[cap])?;
                 let idx_var = b.declare_var(types::I64);
@@ -1093,10 +1116,10 @@ impl<'a> FnGen<'a> {
                 b.seal_block(body_b);
                 self.terminated = false;
                 let cur = b.use_var(idx_var);
-                let piece = self.call_rt(b, "bone_rt_vec_get", &[parts, cur])?;
+                let piece = self.vec_get_inline(b, parts, cur, false)?;
                 let zero2 = self.const_i64(b, 0);
                 let ch = self.call_rt(b, "bone_rt_str_char_at", &[piece, zero2])?;
-                self.call_rt(b, "bone_rt_vec_push", &[vec, ch])?;
+                self.vec_push_inline(b, vec, ch)?;
                 let one = self.const_i64(b, 1);
                 let next = b.ins().iadd(cur, one);
                 b.def_var(idx_var, next);
@@ -1388,19 +1411,25 @@ impl<'a> FnGen<'a> {
     ) -> BResult<Val> {
         let span = e.span.clone();
         match method {
-            "len" => self.call_rt(b, "bone_rt_vec_len", &[recv_v]),
+            "len" => Ok(self.vec_len_inline(b, recv_v)),
             "is_empty" => {
-                let len = self.call_rt(b, "bone_rt_vec_len", &[recv_v])?;
+                let len = self.vec_len_inline(b, recv_v);
                 let zero = self.const_i64(b, 0);
                 Ok(self.icmp(b, IntCC::Equal, len, zero))
             }
             "push" => {
                 let vals = self.arg_vals(b, args)?;
-                self.call_rt(b, "bone_rt_vec_push", &[recv_v, vals[0]])?;
+                self.vec_push_inline(b, recv_v, vals[0])?;
                 Ok(self.const_i64(b, 0))
             }
+            "reserve" => {
+                let vals = self.arg_vals(b, args)?;
+                self.call_rt(b, "bone_rt_vec_reserve", &[recv_v, vals[0]])?;
+                Ok(self.const_i64(b, 0))
+            }
+            "capacity" => self.call_rt(b, "bone_rt_vec_capacity", &[recv_v]),
             "pop" => {
-                let len = self.call_rt(b, "bone_rt_vec_len", &[recv_v])?;
+                let len = self.vec_len_inline(b, recv_v);
                 let zero = self.const_i64(b, 0);
                 let is_empty = self.icmp(b, IntCC::Equal, len, zero);
                 let result = b.declare_var(types::I64);
@@ -1422,7 +1451,7 @@ impl<'a> FnGen<'a> {
                 Ok(b.use_var(result))
             }
             "first" | "last" => {
-                let len = self.call_rt(b, "bone_rt_vec_len", &[recv_v])?;
+                let len = self.vec_len_inline(b, recv_v);
                 let zero = self.const_i64(b, 0);
                 let is_empty = self.icmp(b, IntCC::Equal, len, zero);
                 let result = b.declare_var(types::I64);
@@ -1440,7 +1469,7 @@ impl<'a> FnGen<'a> {
                     let one = self.const_i64(b, 1);
                     b.ins().isub(len, one)
                 };
-                let val = self.call_rt(b, "bone_rt_vec_get", &[recv_v, idx])?;
+                let val = self.vec_get_inline(b, recv_v, idx, true)?;
                 let some = self.make_tagged(b, 1, Some(val))?;
                 b.def_var(result, some);
                 b.ins().jump(end, &[]);
@@ -1451,7 +1480,7 @@ impl<'a> FnGen<'a> {
             }
             "get" => {
                 let vals = self.arg_vals(b, args)?;
-                let len = self.call_rt(b, "bone_rt_vec_len", &[recv_v])?;
+                let len = self.vec_len_inline(b, recv_v);
                 let zero = self.const_i64(b, 0);
                 let below = self.icmp(b, IntCC::SignedLessThan, vals[0], zero);
                 let above = self.icmp(b, IntCC::SignedGreaterThanOrEqual, vals[0], len);
@@ -1465,7 +1494,7 @@ impl<'a> FnGen<'a> {
                 b.switch_to_block(get_b);
                 b.seal_block(get_b);
                 self.terminated = false;
-                let val = self.call_rt(b, "bone_rt_vec_get", &[recv_v, vals[0]])?;
+                let val = self.vec_get_inline(b, recv_v, vals[0], true)?;
                 let some = self.make_tagged(b, 1, Some(val))?;
                 b.def_var(result, some);
                 b.ins().jump(end, &[]);
@@ -1476,7 +1505,7 @@ impl<'a> FnGen<'a> {
             }
             "set" => {
                 let vals = self.arg_vals(b, args)?;
-                self.call_rt(b, "bone_rt_vec_set", &[recv_v, vals[0], vals[1]])?;
+                self.vec_set_inline(b, recv_v, vals[0], vals[1], false)?;
                 Ok(self.const_i64(b, 0))
             }
             "insert" => {
@@ -1540,7 +1569,7 @@ impl<'a> FnGen<'a> {
                 self.call_rt(b, "bone_rt_str_join", &[recv_v, vals[0]])
             }
             "sum" => {
-                let len = self.call_rt(b, "bone_rt_vec_len", &[recv_v])?;
+                let len = self.vec_len_inline(b, recv_v);
                 let acc_var = b.declare_var(types::I64);
                 let zero = if elem.is_float() {
                     self.const_i64(b, 0f64.to_bits() as i64)
@@ -1564,7 +1593,7 @@ impl<'a> FnGen<'a> {
                 b.seal_block(body_b);
                 self.terminated = false;
                 let cur = b.use_var(idx_var);
-                let val = self.call_rt(b, "bone_rt_vec_get", &[recv_v, cur])?;
+                let val = self.vec_get_inline(b, recv_v, cur, false)?;
                 let acc = b.use_var(acc_var);
                 let new_acc = self.binary_op_typed(b, "+", acc, val, elem, &span)?;
                 b.def_var(acc_var, new_acc);
@@ -1579,7 +1608,7 @@ impl<'a> FnGen<'a> {
                 Ok(b.use_var(acc_var))
             }
             "min" | "max" => {
-                let len = self.call_rt(b, "bone_rt_vec_len", &[recv_v])?;
+                let len = self.vec_len_inline(b, recv_v);
                 let zero = self.const_i64(b, 0);
                 let is_empty = self.icmp(b, IntCC::Equal, len, zero);
                 let result = b.declare_var(types::I64);
@@ -1591,7 +1620,7 @@ impl<'a> FnGen<'a> {
                 b.switch_to_block(go_b);
                 b.seal_block(go_b);
                 self.terminated = false;
-                let first = self.call_rt(b, "bone_rt_vec_get", &[recv_v, zero])?;
+                let first = self.vec_get_inline(b, recv_v, zero, false)?;
                 let best_var = b.declare_var(types::I64);
                 b.def_var(best_var, first);
                 let idx_var = b.declare_var(types::I64);
@@ -1610,7 +1639,7 @@ impl<'a> FnGen<'a> {
                 b.seal_block(body_b);
                 self.terminated = false;
                 let cur = b.use_var(idx_var);
-                let val = self.call_rt(b, "bone_rt_vec_get", &[recv_v, cur])?;
+                let val = self.vec_get_inline(b, recv_v, cur, false)?;
                 let best = b.use_var(best_var);
                 let op = if method == "min" { "<" } else { ">" };
                 let better = self.binary_op_typed(b, op, val, best, elem, &span)?;
@@ -1637,7 +1666,7 @@ impl<'a> FnGen<'a> {
                 self.vec_higher_order(b, e, method, recv_v, elem, args)
             }
             "enumerate" => {
-                let len = self.call_rt(b, "bone_rt_vec_len", &[recv_v])?;
+                let len = self.vec_len_inline(b, recv_v);
                 let cap = self.const_i64(b, 0);
                 let out = self.call_rt(b, "bone_rt_vec_new", &[cap])?;
                 let idx_var = b.declare_var(types::I64);
@@ -1656,11 +1685,11 @@ impl<'a> FnGen<'a> {
                 b.seal_block(body_b);
                 self.terminated = false;
                 let cur = b.use_var(idx_var);
-                let val = self.call_rt(b, "bone_rt_vec_get", &[recv_v, cur])?;
+                let val = self.vec_get_inline(b, recv_v, cur, false)?;
                 let tuple = self.alloc_slots(b, 2)?;
                 self.store_slot(b, tuple, 0, cur);
                 self.store_slot(b, tuple, 1, val);
-                self.call_rt(b, "bone_rt_vec_push", &[out, tuple])?;
+                self.vec_push_inline(b, out, tuple)?;
                 let one = self.const_i64(b, 1);
                 let next = b.ins().iadd(cur, one);
                 b.def_var(idx_var, next);
@@ -1681,7 +1710,7 @@ impl<'a> FnGen<'a> {
         Ok(self.icmp(b, IntCC::NotEqual, idx, neg_one))
     }
     fn vec_index_of_deep(&mut self, b: &mut FunctionBuilder, vec: Val, needle: Val, elem: &Type) -> BResult<Val> {
-        let len = self.call_rt(b, "bone_rt_vec_len", &[vec])?;
+        let len = self.vec_len_inline(b, vec);
         let result = b.declare_var(types::I64);
         let neg_one = self.const_i64(b, -1);
         b.def_var(result, neg_one);
@@ -1704,7 +1733,7 @@ impl<'a> FnGen<'a> {
         b.seal_block(body_b);
         self.terminated = false;
         let cur = b.use_var(idx_var);
-        let val = self.call_rt(b, "bone_rt_vec_get", &[vec, cur])?;
+        let val = self.vec_get_inline(b, vec, cur, false)?;
         let eq = self.equals_gen(b, val, needle, elem)?;
         let cur_result = b.use_var(result);
         let new_result = self.select(b, eq, cur, cur_result);
@@ -1729,7 +1758,7 @@ impl<'a> FnGen<'a> {
         _elem: &Type,
         args: &[Arg],
     ) -> BResult<Val> {
-        let len = self.call_rt(b, "bone_rt_vec_len", &[recv_v])?;
+        let len = self.vec_len_inline(b, recv_v);
         let (closure, init_val) = if method == "fold" {
             let init = self.expr(b, &args[0].value)?;
             let closure = self.expr(b, &args[1].value)?;
@@ -1797,11 +1826,11 @@ impl<'a> FnGen<'a> {
         b.seal_block(body_b);
         self.terminated = false;
         let cur = b.use_var(idx_var);
-        let val = self.call_rt(b, "bone_rt_vec_get", &[recv_v, cur])?;
+        let val = self.vec_get_inline(b, recv_v, cur, false)?;
         match method {
             "map" => {
                 let mapped = self.call_closure_val(b, closure, &[val])?;
-                self.call_rt(b, "bone_rt_vec_push", &[out_vec.unwrap(), mapped])?;
+                self.vec_push_inline(b, out_vec.unwrap(), mapped)?;
             }
             "filter" => {
                 let keep = self.call_closure_val(b, closure, &[val])?;
@@ -1811,7 +1840,7 @@ impl<'a> FnGen<'a> {
                 b.switch_to_block(push_b);
                 b.seal_block(push_b);
                 self.terminated = false;
-                self.call_rt(b, "bone_rt_vec_push", &[out_vec.unwrap(), val])?;
+                self.vec_push_inline(b, out_vec.unwrap(), val)?;
                 b.ins().jump(after, &[]);
                 b.switch_to_block(after);
                 b.seal_block(after);
@@ -1857,5 +1886,233 @@ impl<'a> FnGen<'a> {
             "map" | "filter" => Ok(out_vec.unwrap()),
             _ => Ok(b.use_var(acc_var)),
         }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Small-function inlining (release builds only).
+//
+// Eligible: a non-generic, non-recursive function whose body is a
+// single return/expression statement with a small expression tree
+// and no closures, `?`, match expressions, references, asm or
+// comptime. Arguments are evaluated exactly once into fresh locals
+// and parameters renamed to them, so side effects, evaluation
+// order and name resolution are preserved; the cloned expression
+// keeps its checker annotation ids, so types/call resolution/field
+// indices stay valid. Anything else is a normal call. Recursive
+// functions are never inlined (their depth guard must count every
+// frame), and nesting is capped so expansion stays bounded.
+// ---------------------------------------------------------------------
+
+const INLINE_MAX_NODES: usize = 32;
+const INLINE_MAX_DEPTH: usize = 4;
+const INLINE_MAX_PARAMS: usize = 6;
+
+fn inline_expr_ok(e: &Expr, checked: &crate::checker::Checked, budget: &mut usize) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    if let Some(Resolved::Builtin(canon)) = checked.ann.calls.get(&e.id) {
+        if canon == "ptr_of" || canon == "ptr_mut_of" {
+            return false;
+        }
+    }
+    match &e.kind {
+        ExprKind::Closure { .. }
+        | ExprKind::Try(_)
+        | ExprKind::MatchExpr { .. }
+        | ExprKind::Ref(_, _)
+        | ExprKind::Asm(_)
+        | ExprKind::Comptime(_)
+        | ExprKind::StructUpdate { .. } => false,
+        ExprKind::Binary(a, _, b) | ExprKind::Index(a, b) => {
+            inline_expr_ok(a, checked, budget) && inline_expr_ok(b, checked, budget)
+        }
+        ExprKind::Unary(_, a)
+        | ExprKind::Field(a, _)
+        | ExprKind::Deref(a)
+        | ExprKind::Cast(a, _) => inline_expr_ok(a, checked, budget),
+        ExprKind::Call { callee, args } => {
+            inline_expr_ok(callee, checked, budget)
+                && args.iter().all(|a| inline_expr_ok(&a.value, checked, budget))
+        }
+        ExprKind::Method { recv, args, .. } => {
+            inline_expr_ok(recv, checked, budget)
+                && args.iter().all(|a| inline_expr_ok(&a.value, checked, budget))
+        }
+        ExprKind::VecLit(items) | ExprKind::TupleLit(items) => {
+            items.iter().all(|i| inline_expr_ok(i, checked, budget))
+        }
+        ExprKind::MapLit(pairs) => pairs
+            .iter()
+            .all(|(k, v)| inline_expr_ok(k, checked, budget) && inline_expr_ok(v, checked, budget)),
+        ExprKind::StrLit(parts) => parts.iter().all(|p| match p {
+            StrPart::Text(_) => true,
+            StrPart::Expr(inner) => inline_expr_ok(inner, checked, budget),
+        }),
+        ExprKind::Ternary { value, cond, else_ } => {
+            inline_expr_ok(value, checked, budget)
+                && inline_expr_ok(cond, checked, budget)
+                && inline_expr_ok(else_, checked, budget)
+        }
+        ExprKind::Range { lo, hi, .. } => {
+            inline_expr_ok(lo, checked, budget) && inline_expr_ok(hi, checked, budget)
+        }
+        _ => true,
+    }
+}
+
+fn rename_idents(e: &mut Expr, map: &std::collections::HashMap<String, String>) {
+    match &mut e.kind {
+        ExprKind::Ident(name) => {
+            if let Some(fresh) = map.get(name) {
+                *name = fresh.clone();
+            }
+        }
+        ExprKind::Binary(a, _, b) | ExprKind::Index(a, b) => {
+            rename_idents(a, map);
+            rename_idents(b, map);
+        }
+        ExprKind::Unary(_, a)
+        | ExprKind::Field(a, _)
+        | ExprKind::Try(a)
+        | ExprKind::Ref(a, _)
+        | ExprKind::Deref(a)
+        | ExprKind::Cast(a, _) => rename_idents(a, map),
+        ExprKind::Call { callee, args } => {
+            rename_idents(callee, map);
+            for a in args {
+                rename_idents(&mut a.value, map);
+            }
+        }
+        ExprKind::Method { recv, args, .. } => {
+            rename_idents(recv, map);
+            for a in args {
+                rename_idents(&mut a.value, map);
+            }
+        }
+        ExprKind::VecLit(items) | ExprKind::TupleLit(items) => {
+            for i in items {
+                rename_idents(i, map);
+            }
+        }
+        ExprKind::MapLit(pairs) => {
+            for (k, v) in pairs {
+                rename_idents(k, map);
+                rename_idents(v, map);
+            }
+        }
+        ExprKind::StrLit(parts) => {
+            for p in parts {
+                if let StrPart::Expr(inner) = p {
+                    rename_idents(inner, map);
+                }
+            }
+        }
+        ExprKind::Ternary { value, cond, else_ } => {
+            rename_idents(value, map);
+            rename_idents(cond, map);
+            rename_idents(else_, map);
+        }
+        ExprKind::Range { lo, hi, .. } => {
+            rename_idents(lo, map);
+            rename_idents(hi, map);
+        }
+        _ => {}
+    }
+}
+
+impl<'a> FnGen<'a> {
+    /// Try to inline `sym`. Returns None (having evaluated nothing)
+    /// when the callee is not eligible; the caller then emits a
+    /// normal call. `pre_evaluated_first` supplies an already
+    /// evaluated receiver for method calls.
+    pub fn try_inline(
+        &mut self,
+        b: &mut FunctionBuilder,
+        sym: &str,
+        arg_exprs: &[Option<Expr>],
+        pre_evaluated_first: Option<Val>,
+    ) -> Option<BResult<Val>> {
+        if !self.cg.release || self.inline_depth >= INLINE_MAX_DEPTH {
+            return None;
+        }
+        if self.cg.cyclic.contains(sym) {
+            return None;
+        }
+        let f = self
+            .cg
+            .checked
+            .functions
+            .iter()
+            .find(|f| f.mangled() == sym)?
+            .clone();
+        if !f.generics.is_empty() || f.params.len() != arg_exprs.len() || f.params.len() > INLINE_MAX_PARAMS {
+            return None;
+        }
+        let body = f.body.as_ref()?;
+        if body.len() != 1 {
+            return None;
+        }
+        let result_expr: Option<Expr> = match &body[0].kind {
+            StmtKind::Return(Some(e)) | StmtKind::Expr(e) => Some(e.clone()),
+            StmtKind::Return(None) => None,
+            _ => return None,
+        };
+        if let Some(e) = &result_expr {
+            let mut budget = INLINE_MAX_NODES;
+            if !inline_expr_ok(e, &self.cg.checked, &mut budget) {
+                return None;
+            }
+        }
+        // Eligible: evaluate arguments once into fresh locals.
+        Some((|| {
+            self.inline_counter += 1;
+            let tag = self.inline_counter;
+            let saved_facts = self.facts.len();
+            let saved_bounds = self.vec_bounds.len();
+            self.push_scope();
+            let mut rename = std::collections::HashMap::new();
+            for (i, (param, arg)) in f.params.iter().zip(arg_exprs.iter()).enumerate() {
+                let pname = param.name.trim_start_matches("mut ").to_string();
+                let fresh = format!("__inline{}_{}", tag, pname);
+                let iv = arg.as_ref().and_then(|e| self.interval(e));
+                let val = if i == 0 {
+                    if let Some(v) = pre_evaluated_first {
+                        v
+                    } else {
+                        match arg {
+                            Some(e) => self.expr(b, e)?,
+                            None => self.const_i64(b, 0),
+                        }
+                    }
+                } else {
+                    match arg {
+                        Some(e) => self.expr(b, e)?,
+                        None => self.const_i64(b, 0),
+                    }
+                };
+                self.declare_local(b, &fresh, val, false);
+                if let Some(iv) = iv {
+                    self.push_fact(&fresh, iv.lo, iv.hi);
+                }
+                rename.insert(pname, fresh);
+            }
+            let result = match result_expr {
+                Some(mut e) => {
+                    rename_idents(&mut e, &rename);
+                    self.inline_depth += 1;
+                    let r = self.expr(b, &e);
+                    self.inline_depth -= 1;
+                    r?
+                }
+                None => self.const_i64(b, 0),
+            };
+            self.pop_scope();
+            self.facts.truncate(saved_facts);
+            self.vec_bounds.truncate(saved_bounds);
+            Ok(result)
+        })())
     }
 }

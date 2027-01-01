@@ -1,7 +1,7 @@
 # Bone — production roadmap
 
 What Bone still needs before anyone should call it production-ready.
-Current state: **v0.2.0-alpha** — early alpha, experimental; syntax,
+Current state: **v0.2.1-alpha** — early alpha, experimental; syntax,
 stdlib, and behavior may still change. This file is the honest gap
 list, not a schedule. Nothing here is promised for a specific version.
 
@@ -60,8 +60,11 @@ list, not a schedule. Nothing here is promised for a specific version.
   declared in `Cargo.toml` today). Currently users build from source.
 - Independent security audit and a sustained fuzzing campaign (local
   fuzz/robustness harnesses exist; see `../SECURITY.md`).
-- Published benchmarks with methodology, if performance claims are
-  ever made — none are claimed today.
+- Benchmarks are now published with methodology and caveats
+  (`../benchmarks/RESULTS.md`, v0.2.1-alpha); keep them current and
+  honest as the compiler changes, and rerun on idle hardware before
+  quoting. Broader/real-world workloads and other targets are still
+  unbenchmarked.
 
 ## Naming
 

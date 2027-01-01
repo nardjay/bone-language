@@ -72,7 +72,7 @@ bone init [name]           # same, in the current directory (refuses overwrite)
 bone add mathlib --path ../mathlib
 bone add netlib --git https://example.com/netlib --tag v0.3.0
 bone run                   # project in cwd (or: bone run <dir>, bone run main.bone)
-bone build [dir] [-o out] [--target windows|linux|arm64] [--release]
+bone build [dir] [-o out] [--target windows|linux|arm64] [--release|--debug]  # optimized by default
 bone check [dir] [--json]
 bone test [dir]
 ```

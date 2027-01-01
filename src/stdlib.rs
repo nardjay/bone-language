@@ -284,6 +284,13 @@ impl Checker {
                     }
                 }
             }
+            "list.with_capacity" => {
+                self.arg_tys(args, &[Type::Int], span, canon)?;
+                match expected {
+                    Some(t @ Type::VecT(_)) => t.clone(),
+                    _ => Type::VecT(Box::new(self.fresh())),
+                }
+            }
             "list.sort" | "list.reverse" => {
                 let tys = self.any_arg(args, 1, span, canon)?;
                 match &tys[0] {
@@ -784,6 +791,15 @@ impl Checker {
                         self.check_mutable_root(recv, span)?;
                         self.arg_tys(args, &[elem], span, name)?;
                         Type::Unit
+                    }
+                    "reserve" => {
+                        self.check_mutable_root(recv, span)?;
+                        self.arg_tys(args, &[Type::Int], span, name)?;
+                        Type::Unit
+                    }
+                    "capacity" => {
+                        self.arg_tys(args, &[], span, name)?;
+                        Type::Int
                     }
                     "pop" | "first" | "last" => {
                         if name == "pop" {

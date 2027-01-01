@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const RUNTIME_C: &str = include_str!("../runtime/bone_runtime.c");
-const VERSION: &str = "bone 0.2.0-alpha";
+const VERSION: &str = "bone 0.2.1-alpha";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,7 +35,7 @@ fn main() -> ExitCode {
 
 fn usage() -> String {
     format!(
-        "{}\nBone — a serious general-purpose programming language, direct to machine code.\n\nUSAGE:\n  bone new <name>                 create a new project (bone.toml + main.bone)\n  bone init [name]                create bone.toml + main.bone in this directory\n  bone add <name> --path <dir>    add a path dependency (resolves + locks)\n  bone add <name> --git <url> [--rev|--tag|--branch <ref>]\n  bone run [file.bone|dir] [--locked] [-- args]  compile and run (no arg: project in cwd)\n  bone build [file.bone|dir] [--target windows|linux|arm64] [-o out] [--release] [--locked]\n  bone check [file.bone|dir] [--json] [--locked]  type-check only\n  bone fmt <file.bone> [--check]  format (official style)\n  bone test [file.bone|dir] [--locked]  run #[test] functions\n  bone audit <file.bone>          list unsafe/asm/extern sites\n  bone dump-tokens <file.bone>    print lexer tokens (self-host parity)\n  bone dump-ast <file.bone>       print AST S-expression (self-host parity)\n  bone --version\n",
+        "{}\nBone — a serious general-purpose programming language, direct to machine code.\n\nUSAGE:\n  bone new <name>                 create a new project (bone.toml + main.bone)\n  bone init [name]                create bone.toml + main.bone in this directory\n  bone add <name> --path <dir>    add a path dependency (resolves + locks)\n  bone add <name> --git <url> [--rev|--tag|--branch <ref>]\n  bone run [file.bone|dir] [--release|--debug] [--locked] [-- args]  compile and run, optimized by default (no arg: project in cwd)\n  bone build [file.bone|dir] [--target windows|linux|arm64] [-o out] [--release|--debug] [--locked]  optimized by default; --debug = unoptimized\n  bone check [file.bone|dir] [--json] [--locked]  type-check only\n  bone fmt <file.bone> [--check]  format (official style)\n  bone test [file.bone|dir] [--release|--debug] [--locked]  run #[test] functions (optimized by default)\n  bone audit <file.bone>          list unsafe/asm/extern sites\n  bone dump-tokens <file.bone>    print lexer tokens (self-host parity)\n  bone dump-ast <file.bone>       print AST S-expression (self-host parity)\n  bone --version\n",
         VERSION
     )
 }
@@ -161,7 +161,11 @@ fn parse_build_opts(args: &[String]) -> Result<(BuildOpts, Vec<String>), Diagnos
     let mut file: Option<PathBuf> = None;
     let mut target = Target::LinuxX64;
     let mut output = None;
-    let mut release = false;
+    // Optimized by default: `bone build`/`run`/`test` use Cranelift
+    // opt_level=speed unless --debug asks for opt_level=none.
+    // --release is still accepted (and wins/loses by position, like
+    // --debug: the last of the two on the command line decides).
+    let mut release = true;
     let mut locked = false;
     let mut link_libs = Vec::new();
     let mut rest = Vec::new();

@@ -1,6 +1,6 @@
 # Contributing to Bone
 
-Bone is **v0.2.0-alpha**: an early-alpha, experimental compiler. Expect
+Bone is **v0.2.1-alpha**: an early-alpha, experimental compiler. Expect
 syntax, stdlib, and behavior to change. Contributions are welcome, but
 please keep changes small, tested, and honestly documented — this
 project's rule is *audit, fix, recheck*, and never claim more than the
@@ -15,9 +15,9 @@ additionally `lld-link` + `llvm-dlltool` for `--target windows`.
 ```sh
 cargo build --release        # produces target/release/bone
 cp target/release/bone ./bone
-./bone --version             # bone 0.2.0-alpha
+./bone --version             # bone 0.2.1-alpha
 
-cargo test                   # full compiler test suite
+cargo test                   # full compiler test suite (201 tests at v0.2.1-alpha)
 ./bone run examples/player.bone
 python3 selfhost/parity.py   # Stage 0 vs Stage 1 frontend parity harness
 ```

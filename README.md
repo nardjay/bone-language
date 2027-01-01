@@ -5,11 +5,16 @@ in the spirit of Rust, built to compile **directly to native machine
 code** — no bytecode, no VM, no interpreter, no transpiling to another
 language.
 
-> **Status: Bone v0.2.0-alpha, early alpha.** New in v0.2.0-alpha: a
-> package manager (`bone.toml` + `bone.lock`, path and git dependencies
-> — no central registry yet), `std.net` (TCP/UDP/DNS/plain HTTP — no
-> TLS/https yet), and `std.thread` (OS threads, channels, mutexes,
-> atomics — no async). Bone is a young,
+> **Status: Bone v0.2.1-alpha, early alpha.** New in v0.2.1-alpha: an
+> optimization pass (optimized builds by default — `--debug` for
+> unoptimized — plus faster overflow/bounds/depth checks, inline Vec
+> access, small-function inlining, and runtime sort/string/map speedups;
+> safety checks unchanged) and published, reproducible benchmarks in
+> [`benchmarks/`](benchmarks/RESULTS.md). v0.2.0-alpha added a package
+> manager (`bone.toml` + `bone.lock`, path and git dependencies — no
+> central registry yet), `std.net` (TCP/UDP/DNS/plain HTTP — no TLS/https
+> yet), and `std.thread` (OS threads, channels, mutexes, atomics — no
+> async). Bone is a young,
 > experimental compiler project — not production-ready. Syntax, stdlib,
 > and behavior may still change, and some headline features are
 > documented subsets (see [Known limitations](#known-limitations) and
@@ -21,7 +26,12 @@ Bone's goals keep their Filipino names, with the precise English meaning
 next to each:
 
 - **Mabilis (fast)** — AOT native code, small static executables
-  (~50–60 KB), no garbage-collector pauses.
+  (hello-world measured at 116,792 bytes on Linux x86_64; see
+  [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)), no
+  garbage-collector pauses. Published benchmarks there show Bone fastest
+  at startup and ahead of Rust/Go/Python on the hashmap task, roughly
+  tied with Go on sort/loopsum, and still behind Rust/C on fib/matmul —
+  read the caveats before quoting.
 - **Madaya (low-level trick power)** — power when you ask for it, always
   visible in the code: `unsafe:` blocks, raw pointers, pointer
   arithmetic, bit operations, `#[repr(C)]` / `#[packed]` layout,
@@ -85,7 +95,7 @@ From the repository root:
 ```sh
 cargo build --release      # produces target/release/bone
 cp target/release/bone ./bone
-./bone --version           # bone 0.2.0-alpha
+./bone --version           # bone 0.2.1-alpha
 ```
 
 Invoke it as `./bone` from the repo root, or use the full path
@@ -126,7 +136,7 @@ bone init                  # same scaffold, in the current directory
 bone add mylib --path ../mylib          # add a path dependency
 bone add other --git https://example.com/other.git --tag v0.1.0
 
-bone build main.bone --target linux     # Linux x86_64 executable
+bone build main.bone --target linux     # Linux x86_64 executable (optimized by default; --debug = unoptimized)
 bone build main.bone --target windows   # cross-compile a Windows .exe
 bone build main.bone --target arm64     # Linux ARM64 executable
 bone check main.bone       # type-check only
@@ -201,6 +211,32 @@ fn main():
 Full API tables: `LANGUAGE.md` §9. Runnable demos:
 `examples/http_server.bone`, `examples/http_client.bone`,
 `examples/threads.bone`.
+
+## Benchmarks
+
+Reproducible benchmarks vs Rust, C, Go, and Python live in
+[`benchmarks/`](benchmarks/RESULTS.md) (sources, `run.py`, raw
+`results.json`, methodology, and caveats). Headline, median ms on an idle
+shared VM (lower is better; process startup included):
+
+| Task | Bone | Rust | C | Go | Python |
+|---|---:|---:|---:|---:|---:|
+| fib | 142.9 | 45.7 | 42.8 | 79.8 | 1603.2 |
+| loopsum | 62.2 | 1.4 | 1.2 | 59.1 | 9723.1 |
+| sort | 171.1 | 34.2 | 227.5 | 173.2 | 789.9 |
+| string | 5.0 | 5.0 | 1.2 | 8.2 | 31.3 |
+| hashmap | 319.6 | 460.7 | 201.1 | 447.8 | 527.0 |
+| matmul | 68.9 | 15.6 | 13.6 | 24.6 | 3137.9 |
+| hello | 0.3 | 1.2 | 0.9 | 1.7 | 25.6 |
+
+Honest reading: fastest startup, hashmap ahead of Rust/Go/Python, sort
+ahead of C and tied with Go, string tied with Rust — and fib/matmul/sort
+still well behind Rust/C (Cranelift has no LLVM-style vectorizer or
+closed-form loop optimization, and Bone keeps overflow/bounds/depth
+checks). loopsum Rust/C is a closed-form result, not like-for-like work.
+Full caveats, binary sizes, and the pre-optimization run (measured under
+concurrent load, so absolute before/after times are not directly
+comparable) are in `benchmarks/RESULTS.md`.
 
 ## Architecture
 
@@ -279,7 +315,10 @@ with `bone run examples/player.bone`.
   `bone.lock`, path/git dependencies (no central registry yet).
 - [`docs/production-roadmap.md`](docs/production-roadmap.md) — what
   production still needs (TLS, registry, async, LSP, Stage 2, CI).
-- [`CHANGELOG.md`](CHANGELOG.md) — release notes (v0.2.0-alpha current;
+- [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) — published
+  benchmarks vs Rust/C/Go/Python with methodology and caveats
+  (sources + `run.py` in `benchmarks/`).
+- [`CHANGELOG.md`](CHANGELOG.md) — release notes (v0.2.1-alpha current;
   v0.1.0 alpha relabel kept as history).
 - [`REVIEW-FIXES.md`](REVIEW-FIXES.md) — audit/review fix trail.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — how to build, test, and
@@ -316,7 +355,7 @@ Honest alpha limits (full list in `FEATURES.md` / `LANGUAGE.md` §11):
 Stage 0 (this release): compiler written in Rust. Stage 1 (done,
 frontend): lexer, parser, AST, diagnostics, module loader, and a core
 type checker written in Bone under `selfhost/`. The Stage 1 frontend
-passes **141/141 comparisons against Stage 0 across the documented test
+passes **150/150 comparisons against Stage 0 across the documented test
 corpus (47 files)** — a finite corpus, so this does not establish
 complete compiler equivalence; the checker remains a documented subset
 and is **not yet a replacement for the complete Stage 0 compiler**

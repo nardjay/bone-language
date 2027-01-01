@@ -2,6 +2,48 @@
 
 All notable changes to Bone are documented here.
 
+## v0.2.1-alpha
+
+Optimization pass + published benchmarks. No language or safety-semantics
+changes: every overflow/bounds/division/cast/shift/call-depth panic still
+fires exactly where it is not provably impossible.
+
+- **Optimized by default**: `bone build` / `run` / `test` now use
+  Cranelift `opt_level=speed` unless `--debug` is passed
+  (`opt_level=none`); `--release` is still accepted (last of
+  `--release`/`--debug` on the command line wins).
+- **Cheaper safety checks, same guarantees**: overflow checks branch
+  directly on the overflow flag and are elided only where interval
+  analysis proves no overflow; Vec `get`/`set`/`push` have inline fast
+  paths with bounds checks elided only for proven-in-range loop indices;
+  the call-depth guard is elided for provably bounded recursion and its
+  counter inlined otherwise (a stack-pointer limit check is not feasible
+  in Cranelift today — documented, not faked). Small single-expression
+  functions are inlined in optimized builds.
+- **Capacity APIs**: `Vec.with_capacity(n)` / `list.with_capacity(n)`,
+  `vec.reserve(n)`, `vec.capacity()`; runtime map reserve/with-capacity
+  support added (not yet exposed as a Map method).
+- **Runtime speedups**: introsort with inline comparison + insertion
+  sort for small runs; single-allocation string join/replace/concat;
+  wyhash-style map hashing with cached hashes (**fixed seed — fast, not
+  hash-flooding/DoS resistant** like Rust's SipHash); word-at-a-time
+  memory copy/set.
+- **Published benchmarks** in `benchmarks/` (sources vs Rust/C/Go/Python,
+  `run.py`, raw `results.json`, methodology + caveats in
+  `benchmarks/RESULTS.md`). Idle-machine medians: Bone fastest at
+  startup (hello 0.3 ms) and ahead of Rust/Go/Python on hashmap
+  (319.6 ms), tied with Go on sort and Rust on string, still behind
+  Rust/C on fib (142.9 ms) and matmul (68.9 ms). The pre-optimization
+  run was measured under concurrent load, so absolute before/after
+  times are not directly comparable — stated in RESULTS.md. Hello-world
+  binary measured at 116,792 bytes (docs previously said ~50–60 KB from
+  the pre-v0.2 runtime; corrected).
+- Version bumped to 0.2.1 (`Cargo.toml`/`Cargo.lock`) /
+  `bone 0.2.1-alpha` (CLI); README/FEATURES/LANGUAGE, docs, and the
+  website updated (including a benchmark section). 201 tests pass;
+  Stage 1 parity 150/150. Platform verification unchanged (Linux x86_64
+  native; Windows Wine-only; ARM64 QEMU-only; GitHub CI not run).
+
 ## v0.2.0-alpha
 
 Package manager, networking, and threads — the three headline

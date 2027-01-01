@@ -1,4 +1,4 @@
-# Bone v0.2.0 (alpha) — Feature / Status List
+# Bone v0.2.1 (alpha) — Feature / Status List
 
 Honest status of every spec item. Nothing is faked: a feature is either
 implemented and tested, a real documented subset, or listed as not-yet.
@@ -15,11 +15,13 @@ implemented and tested, a real documented subset, or listed as not-yet.
   checksums, cache git deps in `~/.cache/bone`, import as
   `import depname.module`. No central registry yet — version-only
   dependencies error honestly (see `docs/package-manager.md`)
-- `bone run` — compile to native code and run (host Linux x86_64), `-- args`
+- `bone run` — compile to native code and run (host Linux x86_64), `-- args`;
+  optimized by default since v0.2.1-alpha (`--debug` = unoptimized
+  `opt_level=none`, `--release` still accepted; same for `build`/`test`)
 - `bone build --target linux|windows|arm64` — cross-compile native executables
 - `bone check` / `bone check --json` — type-check, machine-readable diagnostics
 - `bone fmt` / `bone fmt --check` — deterministic formatter, idempotent
-- `bone test` — runs `#[test]` functions natively
+- `bone test` — runs `#[test]` functions natively (optimized by default)
 - `bone audit` — lists unsafe/asm/extern/pointer sites with file:line
 
 ### Language
@@ -37,7 +39,9 @@ implemented and tested, a real documented subset, or listed as not-yet.
   range patterns, match expressions
 - Traits with default methods, static dispatch
 - `Option` / `Result` + `?`, `if let`, `while let`, `let ... else:`
-- Vec / Map / tuple / fixed array `[T; N]` literals and methods
+- Vec / Map / tuple / fixed array `[T; N]` literals and methods, including
+  `Vec.with_capacity(n)` / `list.with_capacity(n)`, `vec.reserve(n)`,
+  `vec.capacity()` (runtime also supports map reserve/with-capacity)
 - Modules: `import greeter`, `import game.player`, `pub` visibility enforced,
   circular import detection
 - Control flow: if/elif/else, while, loop, for (range/vec/map/string/array),
@@ -45,7 +49,13 @@ implemented and tested, a real documented subset, or listed as not-yet.
 - Operators: arithmetic, comparison (no chaining), `and`/`or`/`not` + `&&`/`||`/`!`,
   bit ops, shifts, ranges `0..10` / `0..=10`
 - Safety checks at runtime: integer overflow, division by zero, index bounds,
-  shift range, cast range — all panic with message + file:line, exit 101
+  shift range, cast range — all panic with message + file:line, exit 101.
+  Checks are elided only where the compiler proves they cannot fire
+  (interval analysis for overflow, proven-in-range loop indices for
+  bounds, provably bounded recursion for the depth guard); every
+  unproven check still panics. Overflow checks branch on the overflow
+  flag; Vec get/set/push have inline fast paths; small
+  single-expression functions are inlined in optimized builds
 - Errors: file:line:column, error code, message, fix-it hint
 
 ### Madaya (low-level, always visible)
@@ -85,7 +95,7 @@ implemented and tested, a real documented subset, or listed as not-yet.
 
 ## Real subsets (documented limits)
 
-- `asm!` — only `asm!("nop")` in v0.2.0-alpha, on all targets. Any other asm is a
+- `asm!` — only `asm!("nop")` in v0.2.1-alpha, on all targets. Any other asm is a
   clear compile error, never faked.
 - `comptime` — const values and in-function `let x = comptime:` blocks with
   let-lines + a final value. Const evaluator covers literals, consts,
@@ -124,12 +134,21 @@ implemented and tested, a real documented subset, or listed as not-yet.
   no separate capability declaration system yet.
 - Recursion depth guard: call depth limit 10000 with a clean panic (exit
   101). Depth-based, not byte-based — very large frames reduce headroom.
+  Elided only for provably bounded recursion; a stack-pointer limit check
+  is not feasible in Cranelift today (documented, not faked).
+- Map hashing is wyhash-style with cached hashes and a **fixed seed**:
+  fast, but **not** hash-flooding (DoS) resistant like Rust's SipHash.
+  Do not expose Bone maps to attacker-controlled keys expecting DoS
+  resistance.
+- Published benchmarks: `benchmarks/RESULTS.md` (vs Rust/C/Go/Python,
+  with caveats). Bone leads on startup/hashmap, trails Rust/C on
+  fib/matmul/sort — no blanket "fastest" claim.
 - Pointer-pointer subtraction: cast to Int for pointer difference in this alpha.
 
-## Not yet (roadmap, not in v0.2.0-alpha)
+## Not yet (roadmap, not in v0.2.1-alpha)
 
 - Self-hosting Stage 2–3 — Stage 1 frontend (lexer/parser/checker in
-  Bone, `selfhost/`) passes 141/141 comparisons against Stage 0 across
+  Bone, `selfhost/`) passes 150/150 comparisons against Stage 0 across
   the documented test corpus (47 files); that finite corpus does not
   establish complete compiler equivalence, and the checker remains a
   documented subset, not yet a replacement for the complete Stage 0

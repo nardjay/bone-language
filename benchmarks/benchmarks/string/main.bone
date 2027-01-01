@@ -1,0 +1,6 @@
+fn main():
+    let mut parts: Vec<String> = []
+    for i in 0..200000:
+        parts.push("bone")
+    let s = parts.join("-")
+    println(s.len())

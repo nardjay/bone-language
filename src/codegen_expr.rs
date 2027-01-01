@@ -86,7 +86,7 @@ impl<'a> FnGen<'a> {
                 let lt = self.ty_of(a);
                 let lv = self.expr(b, a)?;
                 let rv = self.expr(b, rhs)?;
-                self.binary_op_typed(b, op, lv, rv, &lt, &e.span)
+                self.binary_op_ast(b, op, lv, rv, &lt, &e.span, Some((a, rhs)))
             }
             ExprKind::Unary(op, inner) => {
                 let ty = self.ty_of(inner);
@@ -102,6 +102,9 @@ impl<'a> FnGen<'a> {
                             let f = b.ins().bitcast(types::F64, MemFlags::new(), v);
                             let neg = b.ins().fneg(f);
                             Ok(b.ins().bitcast(types::I64, MemFlags::new(), neg))
+                        } else if self.interval(inner).map(|iv| iv.lo > i64::MIN as i128).unwrap_or(false) {
+                            let zero = self.const_i64(b, 0);
+                            Ok(b.ins().isub(zero, v))
                         } else {
                             let zero = self.const_i64(b, 0);
                             let (r, ov) = b.ins().ssub_overflow(zero, v);
@@ -149,7 +152,7 @@ impl<'a> FnGen<'a> {
                 let vec = self.call_rt(b, "bone_rt_vec_new", &[cap])?;
                 for item in items {
                     let v = self.expr(b, item)?;
-                    self.call_rt(b, "bone_rt_vec_push", &[vec, v])?;
+                    self.vec_push_inline(b, vec, v)?;
                 }
                 Ok(vec)
             }
@@ -218,8 +221,9 @@ impl<'a> FnGen<'a> {
                             }
                             return self.call_rt(b, "bone_rt_vec_slice", &[coll, lo_v, hi_v]);
                         }
+                        let proven = self.index_proven(recv, idx);
                         let i = self.expr(b, idx)?;
-                        self.call_rt(b, "bone_rt_vec_get", &[coll, i])
+                        self.vec_get_inline(b, coll, i, proven)
                     }
                     Type::StringT => {
                         if let ExprKind::Range { lo, hi, inclusive } = &idx.kind {
@@ -273,7 +277,7 @@ impl<'a> FnGen<'a> {
                 b.seal_block(body_b);
                 self.terminated = false;
                 let cur = b.use_var(idx_var);
-                self.call_rt(b, "bone_rt_vec_push", &[vec, cur])?;
+                self.vec_push_inline(b, vec, cur)?;
                 let one = self.const_i64(b, 1);
                 let next = b.ins().iadd(cur, one);
                 b.def_var(idx_var, next);
@@ -575,18 +579,6 @@ impl<'a> FnGen<'a> {
         Ok(v)
     }
 
-    pub fn binary_op(
-        &mut self,
-        b: &mut FunctionBuilder,
-        op: &str,
-        lv: Val,
-        rv: Val,
-        ty: &Type,
-        span: &crate::diag::Span,
-    ) -> BResult<Val> {
-        self.binary_op_typed(b, op, lv, rv, ty, span)
-    }
-
     pub fn binary_op_typed(
         &mut self,
         b: &mut FunctionBuilder,
@@ -596,6 +588,29 @@ impl<'a> FnGen<'a> {
         lt: &Type,
         span: &crate::diag::Span,
     ) -> BResult<Val> {
+        self.binary_op_ast(b, op, lv, rv, lt, span, None)
+    }
+
+    /// Binary operation with optional operand ASTs. When interval
+    /// analysis proves an overflow/division/shift check cannot
+    /// fire, the check is elided; otherwise the checked form (with
+    /// its panic message, file:line, exit 101) is emitted exactly
+    /// as before. A trap_if would be shorter but loses all three.
+    #[allow(clippy::too_many_arguments)]
+    pub fn binary_op_ast(
+        &mut self,
+        b: &mut FunctionBuilder,
+        op: &str,
+        lv: Val,
+        rv: Val,
+        lt: &Type,
+        span: &crate::diag::Span,
+        ast: Option<(&Expr, &Expr)>,
+    ) -> BResult<Val> {
+        let intervals = ast.and_then(|(a, c)| match (self.interval(a), self.interval(c)) {
+            (Some(x), Some(y)) => Some((x, y)),
+            _ => None,
+        });
         match op {
             "==" | "!=" => {
                 let eq = self.equals_gen(b, lv, rv, lt)?;
@@ -680,7 +695,29 @@ impl<'a> FnGen<'a> {
                     };
                     return Ok(b.ins().bitcast(types::I64, MemFlags::new(), r));
                 }
+                // Result interval, when both operands are proven.
+                let result_iv = intervals.and_then(|(x, y)| match op {
+                    "+" => crate::codegen::Interval::new(x.lo + y.lo, x.hi + y.hi),
+                    "-" => crate::codegen::Interval::new(x.lo - y.hi, x.hi - y.lo),
+                    "*" => {
+                        const LIM: i128 = 1 << 62;
+                        if x.lo < -LIM || x.hi > LIM || y.lo < -LIM || y.hi > LIM {
+                            None
+                        } else {
+                            let ps = [x.lo * y.lo, x.lo * y.hi, x.hi * y.lo, x.hi * y.hi];
+                            crate::codegen::Interval::new(
+                                *ps.iter().min().unwrap(),
+                                *ps.iter().max().unwrap(),
+                            )
+                        }
+                    }
+                    _ => None,
+                });
+                let proven_safe = result_iv.map(|iv| iv.fits_i64()).unwrap_or(false);
                 match op {
+                    "+" if proven_safe => Ok(b.ins().iadd(lv, rv)),
+                    "-" if proven_safe => Ok(b.ins().isub(lv, rv)),
+                    "*" if proven_safe => Ok(b.ins().imul(lv, rv)),
                     "+" => {
                         let (r, ov) = b.ins().sadd_overflow(lv, rv);
                         self.panic_if(b, ov, "integer overflow in +", span)?;
@@ -697,16 +734,25 @@ impl<'a> FnGen<'a> {
                         Ok(r)
                     }
                     "/" | "%" => {
-                        let zero = self.const_i64(b, 0);
-                        let is_zero = self.icmp(b, IntCC::Equal, rv, zero);
-                        self.panic_if(b, is_zero, "division by zero", span)?;
-                        // INT_MIN / -1 overflow
-                        let min = self.const_i64(b, i64::MIN);
-                        let neg_one = self.const_i64(b, -1);
-                        let a_min = self.icmp(b, IntCC::Equal, lv, min);
-                        let b_neg = self.icmp(b, IntCC::Equal, rv, neg_one);
-                        let bad = b.ins().band(a_min, b_neg);
-                        self.panic_if(b, bad, "integer overflow in division", span)?;
+                        let divisor_nonzero =
+                            intervals.map(|(_, y)| y.lo > 0 || y.hi < 0).unwrap_or(false);
+                        if !divisor_nonzero {
+                            let zero = self.const_i64(b, 0);
+                            let is_zero = self.icmp(b, IntCC::Equal, rv, zero);
+                            self.panic_if(b, is_zero, "division by zero", span)?;
+                        }
+                        // INT_MIN / -1 overflow, unless proven away.
+                        let no_min_div = intervals
+                            .map(|(x, y)| x.lo > i64::MIN as i128 || y.lo > -1 || y.hi < -1)
+                            .unwrap_or(false);
+                        if !no_min_div {
+                            let min = self.const_i64(b, i64::MIN);
+                            let neg_one = self.const_i64(b, -1);
+                            let a_min = self.icmp(b, IntCC::Equal, lv, min);
+                            let b_neg = self.icmp(b, IntCC::Equal, rv, neg_one);
+                            let bad = b.ins().band(a_min, b_neg);
+                            self.panic_if(b, bad, "integer overflow in division", span)?;
+                        }
                         if op == "/" {
                             Ok(b.ins().sdiv(lv, rv))
                         } else {
@@ -717,12 +763,17 @@ impl<'a> FnGen<'a> {
                 }
             }
             "<<" | ">>" => {
-                let zero = self.const_i64(b, 0);
-                let max = self.const_i64(b, 63);
-                let below = self.icmp(b, IntCC::SignedLessThan, rv, zero);
-                let above = self.icmp(b, IntCC::SignedGreaterThan, rv, max);
-                let bad = b.ins().bor(below, above);
-                self.panic_if(b, bad, "shift amount out of range 0..63", span)?;
+                let shift_proven = intervals
+                    .map(|(_, y)| y.lo >= 0 && y.hi <= 63)
+                    .unwrap_or(false);
+                if !shift_proven {
+                    let zero = self.const_i64(b, 0);
+                    let max = self.const_i64(b, 63);
+                    let below = self.icmp(b, IntCC::SignedLessThan, rv, zero);
+                    let above = self.icmp(b, IntCC::SignedGreaterThan, rv, max);
+                    let bad = b.ins().bor(below, above);
+                    self.panic_if(b, bad, "shift amount out of range 0..63", span)?;
+                }
                 if op == "<<" {
                     Ok(b.ins().ishl(lv, rv))
                 } else {
@@ -749,8 +800,8 @@ impl<'a> FnGen<'a> {
                 let result = b.declare_var(types::I64);
                 let one = self.const_i64(b, 1);
                 b.def_var(result, one);
-                let llen = self.call_rt(b, "bone_rt_vec_len", &[lv])?;
-                let rlen = self.call_rt(b, "bone_rt_vec_len", &[rv])?;
+                let llen = self.vec_len_inline(b, lv);
+                let rlen = self.vec_len_inline(b, rv);
                 let same_len = self.icmp(b, IntCC::Equal, llen, rlen);
                 b.def_var(result, same_len);
                 let idx_var = b.declare_var(types::I64);
@@ -771,8 +822,8 @@ impl<'a> FnGen<'a> {
                 b.seal_block(body_b);
                 self.terminated = false;
                 let cur = b.use_var(idx_var);
-                let le = self.call_rt(b, "bone_rt_vec_get", &[lv, cur])?;
-                let re = self.call_rt(b, "bone_rt_vec_get", &[rv, cur])?;
+                let le = self.vec_get_inline(b, lv, cur, false)?;
+                let re = self.vec_get_inline(b, rv, cur, false)?;
                 let eq = self.equals_gen(b, le, re, &elem)?;
                 b.def_var(result, eq);
                 let one = self.const_i64(b, 1);
@@ -918,7 +969,7 @@ impl<'a> FnGen<'a> {
                 b.seal_block(body_b);
                 self.terminated = false;
                 let cur = b.use_var(idx_var);
-                let key = self.call_rt(b, "bone_rt_vec_get", &[keys, cur])?;
+                let key = self.vec_get_inline(b, keys, cur, false)?;
                 let (lval, _) = self.call_rt_found(b, "bone_rt_map_get", &[lv, key])?;
                 let (rval, found) = self.call_rt_found(b, "bone_rt_map_get", &[rv, key])?;
                 let eq = self.equals_gen(b, lval, rval, &vty)?;
@@ -951,7 +1002,7 @@ impl<'a> FnGen<'a> {
             Type::VecT(elem) | Type::Slice(elem) | Type::Array(elem, _) => {
                 let elem = (**elem).clone();
                 let mut acc = self.string_ptr(b, "[")?;
-                let len = self.call_rt(b, "bone_rt_vec_len", &[v])?;
+                let len = self.vec_len_inline(b, v);
                 let idx_var = b.declare_var(types::I64);
                 let zero = self.const_i64(b, 0);
                 b.def_var(idx_var, zero);
@@ -987,7 +1038,7 @@ impl<'a> FnGen<'a> {
                 b.seal_block(after_sep);
                 self.terminated = false;
                 let cur = b.use_var(idx_var);
-                let elem_v = self.call_rt(b, "bone_rt_vec_get", &[v, cur])?;
+                let elem_v = self.vec_get_inline(b, v, cur, false)?;
                 let elem_s = self.to_string_gen(b, elem_v, &elem)?;
                 let cur_acc = b.use_var(acc_var);
                 let joined = self.call_rt(b, "bone_rt_str_concat", &[cur_acc, elem_s])?;
@@ -1007,7 +1058,7 @@ impl<'a> FnGen<'a> {
             Type::MapT(k, val) => {
                 let (k, val) = ((**k).clone(), (**val).clone());
                 let keys = self.call_rt(b, "bone_rt_map_keys", &[v])?;
-                let len = self.call_rt(b, "bone_rt_vec_len", &[keys])?;
+                let len = self.vec_len_inline(b, keys);
                 let acc_var = b.declare_var(types::I64);
                 let open = self.string_ptr(b, "{")?;
                 b.def_var(acc_var, open);
@@ -1043,7 +1094,7 @@ impl<'a> FnGen<'a> {
                 b.seal_block(after_sep);
                 self.terminated = false;
                 let cur = b.use_var(idx_var);
-                let key = self.call_rt(b, "bone_rt_vec_get", &[keys, cur])?;
+                let key = self.vec_get_inline(b, keys, cur, false)?;
                 let key_s = self.to_string_gen(b, key, &k)?;
                 let (val_v, _) = self.call_rt_found(b, "bone_rt_map_get", &[v, key])?;
                 let val_s = self.to_string_gen(b, val_v, &val)?;

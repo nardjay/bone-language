@@ -1,5 +1,5 @@
 /*
- * Bone language native runtime (v0.1.0-alpha)
+ * Bone language native runtime (v0.2.0-alpha)
  * ====================================
  *
  * Freestanding C, no libc. Compiled once per target and linked directly
@@ -94,6 +94,14 @@ typedef struct BoneMap {
      * by pointer. state[i]: 0 = empty, 1 = occupied, 2 = tombstone. */
     unsigned char *state;
     int64_t        used;  /* occupied + tombstone slots (private) */
+    uint64_t      *hashes; /* cached key hash per slot (private);
+                            * only meaningful where state[i] == 1.
+                            * Allocated for String keys only (int
+                            * keys compare and re-hash cheaply, so
+                            * the cache would be pure traffic).
+                            * Lets probing skip key compares on a
+                            * hash mismatch and rehashing skip
+                            * re-hashing every key. */
 } BoneMap;
 
 /* JSON node kinds */
@@ -141,6 +149,7 @@ int64_t  bone_rt_str_from_cstr(const char *s);
 int64_t  bone_rt_str_from_bytes(int64_t ptr, int64_t len);
 int64_t  bone_rt_str_len(int64_t s);
 int64_t  bone_rt_str_concat(int64_t a, int64_t b);
+int64_t  bone_rt_str_concat3(int64_t a, int64_t b, int64_t c);
 int64_t  bone_rt_str_eq(int64_t a, int64_t b);
 int64_t  bone_rt_str_cmp(int64_t a, int64_t b);
 int64_t  bone_rt_str_data(int64_t s);
@@ -172,6 +181,9 @@ int64_t  bone_rt_read_line(void);
 int64_t  bone_rt_read_all_stdin(void);
 
 int64_t  bone_rt_vec_new(int64_t cap_hint);
+int64_t  bone_rt_vec_with_capacity(int64_t capacity);
+int64_t  bone_rt_vec_reserve(int64_t vec, int64_t capacity);
+int64_t  bone_rt_vec_capacity(int64_t vec);
 int64_t  bone_rt_vec_push(int64_t vec, int64_t val);
 int64_t  bone_rt_vec_pop(int64_t vec);
 int64_t  bone_rt_vec_len(int64_t vec);
@@ -191,6 +203,9 @@ int64_t  bone_rt_vec_remove(int64_t vec, int64_t idx);
 int64_t  bone_rt_vec_insert(int64_t vec, int64_t idx, int64_t val);
 
 int64_t  bone_rt_map_new(int64_t key_kind);
+int64_t  bone_rt_map_with_capacity(int64_t key_kind, int64_t capacity);
+int64_t  bone_rt_map_reserve(int64_t map, int64_t capacity);
+int64_t  bone_rt_map_capacity(int64_t map);
 int64_t  bone_rt_map_set(int64_t map, int64_t key, int64_t val);
 int64_t  bone_rt_map_get(int64_t map, int64_t key, int64_t found_ptr);
 int64_t  bone_rt_map_has(int64_t map, int64_t key);
@@ -922,7 +937,13 @@ static void    *g_free_list; /* block headers, aux = next */
 
 static int64_t rt_align16(int64_t n) { return (n + 15) & ~(int64_t)15; }
 
-static int64_t rt_alloc_inner(int64_t size) {
+/* zero != 0: payload returned zeroed (the public bone_rt_alloc
+ * contract). zero == 0: payload contents are unspecified; only for
+ * runtime-internal buffers that are fully written before any read
+ * (string data, Vec items past len, Map key/val/hash slots guarded
+ * by the state array, RtStrBuf storage). Skipping the memset halves
+ * the memory traffic of string/vec/map construction. */
+static int64_t rt_alloc_inner(int64_t size, int zero) {
     if (size < 0) bone_rt_panic_cstr("allocation size is negative");
     if (size > (int64_t)1 << 62) bone_rt_panic_cstr("allocation too large");
     int64_t need = rt_align16(size + RT_HDR_SIZE);
@@ -943,7 +964,7 @@ static int64_t rt_alloc_inner(int64_t size) {
         hdr[0] = map_size | RT_LARGE_FLAG;
         hdr[1] = 0;
         char *payload = (char *)mem + RT_HDR_SIZE;
-        memset(payload, 0, (size_t)size);
+        if (zero) memset(payload, 0, (size_t)size);
         return (int64_t)(intptr_t)payload;
     }
 
@@ -967,7 +988,7 @@ static int64_t rt_alloc_inner(int64_t size) {
             }
             hdr[1] = 0; /* aux is only meaningful on the free list */
             char *payload = (char *)hdr + RT_HDR_SIZE;
-            memset(payload, 0, (size_t)size);
+            if (zero) memset(payload, 0, (size_t)size);
             return (int64_t)(intptr_t)payload;
         }
         link = (void **)&hdr[1];
@@ -996,9 +1017,9 @@ static int64_t rt_alloc_inner(int64_t size) {
     hdr[0] = need;
     hdr[1] = 0;
     char *payload = (char *)hdr + RT_HDR_SIZE;
-    /* Fresh chunk memory is already zero from the OS, but memset
-     * anyway: cheap insurance and keeps one code path. */
-    memset(payload, 0, (size_t)size);
+    /* Fresh chunk memory is already zero from the OS; the memset
+     * above (zero path only) is cheap insurance for reused space. */
+    if (zero) memset(payload, 0, (size_t)size);
     return (int64_t)(intptr_t)payload;
 }
 
@@ -1024,7 +1045,16 @@ static int64_t rt_free_inner(int64_t ptr) {
  * correct (documented trade-off). */
 int64_t bone_rt_alloc(int64_t size) {
     rt_lock(&g_alloc_lock);
-    int64_t out = rt_alloc_inner(size);
+    int64_t out = rt_alloc_inner(size, 1);
+    rt_unlock(&g_alloc_lock);
+    return out;
+}
+/* Internal unzeroed allocation; see rt_alloc_inner. Never exposed
+ * to Bone code: every caller writes the whole buffer (or guards
+ * reads with a length/state array) before reading it. */
+static int64_t rt_alloc_raw(int64_t size) {
+    rt_lock(&g_alloc_lock);
+    int64_t out = rt_alloc_inner(size, 0);
     rt_unlock(&g_alloc_lock);
     return out;
 }
@@ -1036,56 +1066,208 @@ int64_t bone_rt_free(int64_t ptr) {
     return out;
 }
 
-/* Allocate `count` int64 slots, zeroed. */
-static int64_t *rt_alloc_slots(int64_t count) {
+/* Allocate `count` int64 slots, UNINITIALISED (raw). Callers must
+ * write every slot before reading it, or guard reads with a
+ * length/state array (Vec len, Map state). */
+static int64_t *rt_alloc_slots_raw(int64_t count) {
     if (count < 0 || count > ((int64_t)1 << 59))
         bone_rt_panic_cstr("allocation too large");
-    return (int64_t *)(intptr_t)bone_rt_alloc(count * 8);
+    return (int64_t *)(intptr_t)rt_alloc_raw(count * 8);
 }
 
 /* ------------------------------------------------------------------ */
 /* Memory functions (exact libc names, no libc)                        */
 /* ------------------------------------------------------------------ */
-/* Volatile pointers stop the compiler from recognising these loops
- * and replacing them with calls to themselves. */
+/* Word-at-a-time implementations. All three targets (x86_64 and
+ * aarch64, Linux and Windows) are little-endian and tolerate
+ * unaligned loads/stores to normal memory; the aligned(1) may_alias
+ * typedefs tell the compiler exactly that, so no alignment is
+ * assumed and no strict-aliasing rule is broken. The loops are over
+ * 8/16-byte words, which the compiler does not idiom-recognise into
+ * calls to these very functions (verified in the disassembly).
+ * Small copies use the overlapping head/tail trick: load the first
+ * and last word(s) first, then store both, so every byte is covered
+ * with no byte loop and no read/write outside [0, n). */
+
+typedef uint64_t __attribute__((aligned(1), may_alias)) RtU64;
+typedef uint32_t __attribute__((aligned(1), may_alias)) RtU32;
+typedef uint16_t __attribute__((aligned(1), may_alias)) RtU16;
+
+static uint64_t rt_load64(const void *p) { return *(const RtU64 *)p; }
+static void rt_store64(void *p, uint64_t v) { *(RtU64 *)p = v; }
 
 void *memcpy(void *dst, const void *src, size_t n) {
-    volatile unsigned char *d = (volatile unsigned char *)dst;
-    const volatile unsigned char *s = (const volatile unsigned char *)src;
-    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    if (n >= 16) {
+        size_t i = 0;
+        if (n >= 32) {
+            size_t end = n - 32;
+            while (i <= end) {
+                uint64_t a = rt_load64(s + i), b = rt_load64(s + i + 8);
+                uint64_t c = rt_load64(s + i + 16),
+                         e = rt_load64(s + i + 24);
+                rt_store64(d + i, a);
+                rt_store64(d + i + 8, b);
+                rt_store64(d + i + 16, c);
+                rt_store64(d + i + 24, e);
+                i += 32;
+            }
+        }
+        if (i == 0) { /* n in [16, 32): head + overlapping tail */
+            uint64_t h0 = rt_load64(s), h1 = rt_load64(s + 8);
+            uint64_t a = rt_load64(s + n - 16), b = rt_load64(s + n - 8);
+            rt_store64(d, h0);
+            rt_store64(d + 8, h1);
+            rt_store64(d + n - 16, a);
+            rt_store64(d + n - 8, b);
+        } else {
+            /* Last 32 bytes: the loop covered [0, i) with
+             * i > n - 32, so this overlapping tail closes the gap.
+             * Same source bytes where it overlaps: harmless. */
+            uint64_t a = rt_load64(s + n - 32), b = rt_load64(s + n - 24);
+            uint64_t c = rt_load64(s + n - 16), e = rt_load64(s + n - 8);
+            rt_store64(d + n - 32, a);
+            rt_store64(d + n - 24, b);
+            rt_store64(d + n - 16, c);
+            rt_store64(d + n - 8, e);
+        }
+    } else if (n >= 8) {
+        uint64_t a = rt_load64(s), b = rt_load64(s + n - 8);
+        rt_store64(d, a);
+        rt_store64(d + n - 8, b);
+    } else if (n >= 4) {
+        uint32_t a = *(const RtU32 *)s, b = *(const RtU32 *)(s + n - 4);
+        *(RtU32 *)d = a;
+        *(RtU32 *)(d + n - 4) = b;
+    } else if (n >= 2) {
+        uint16_t a = *(const RtU16 *)s, b = *(const RtU16 *)(s + n - 2);
+        *(RtU16 *)d = a;
+        *(RtU16 *)(d + n - 2) = b;
+        if (n == 3) d[2] = s[2];
+    } else if (n == 1) {
+        d[0] = s[0];
+    }
     return dst;
 }
 
 void *memmove(void *dst, const void *src, size_t n) {
-    volatile unsigned char *d = (volatile unsigned char *)dst;
-    const volatile unsigned char *s = (const volatile unsigned char *)src;
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    if (d == s || n == 0) return dst;
+    if (d >= s + n || s >= d + n) return memcpy(dst, src, n);
     if (d < s) {
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-    } else {
-        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+        /* Overlapping, dst below src: copy forwards in 16-byte
+         * chunks, each fully loaded before it is stored. (memcpy's
+         * overlapping head/tail trick is NOT safe here: the head
+         * store would clobber source bytes the tail load needs.)
+         * Stores stay strictly behind the load frontier because
+         * d < s: chunk i is stored to [d+i, d+i+16), which ends
+         * before the next chunk's source starts at s+i+16.
+         * The <16-byte remainder is copied byte-wise forwards. */
+        size_t i = 0;
+        while (i + 16 <= n) {
+            uint64_t a = rt_load64(s + i), b = rt_load64(s + i + 8);
+            rt_store64(d + i, a);
+            rt_store64(d + i + 8, b);
+            i += 16;
+        }
+        for (; i < n; i++) d[i] = s[i];
+        return dst;
+    }
+    /* Overlapping, dst above src: copy backwards in 16-byte chunks.
+     * Each chunk is fully loaded before it is stored, and chunks go
+     * high-to-low, so no source byte is overwritten before it is
+     * read. The <16-byte head remainder is copied last, byte-wise
+     * backwards for the same reason. */
+    size_t i = n;
+    while (i >= 16) {
+        i -= 16;
+        uint64_t a = rt_load64(s + i), b = rt_load64(s + i + 8);
+        rt_store64(d + i, a);
+        rt_store64(d + i + 8, b);
+    }
+    while (i > 0) {
+        i--;
+        d[i] = s[i];
     }
     return dst;
 }
 
 void *memset(void *dst, int c, size_t n) {
-    volatile unsigned char *d = (volatile unsigned char *)dst;
-    for (size_t i = 0; i < n; i++) d[i] = (unsigned char)c;
+    unsigned char *d = (unsigned char *)dst;
+    uint64_t w = (uint64_t)(unsigned char)c;
+    w |= w << 8;
+    w |= w << 16;
+    w |= w << 32;
+    if (n >= 16) {
+        size_t i = 0;
+        if (n >= 32) {
+            size_t end = n - 32;
+            while (i <= end) {
+                rt_store64(d + i, w);
+                rt_store64(d + i + 8, w);
+                rt_store64(d + i + 16, w);
+                rt_store64(d + i + 24, w);
+                i += 32;
+            }
+        }
+        if (i == 0) { /* n in [16, 32) */
+            rt_store64(d, w);
+            rt_store64(d + 8, w);
+            rt_store64(d + n - 16, w);
+            rt_store64(d + n - 8, w);
+        } else { /* overlapping last-32 tail, as in memcpy */
+            rt_store64(d + n - 32, w);
+            rt_store64(d + n - 24, w);
+            rt_store64(d + n - 16, w);
+            rt_store64(d + n - 8, w);
+        }
+    } else if (n >= 8) {
+        rt_store64(d, w);
+        rt_store64(d + n - 8, w);
+    } else {
+        for (size_t i = 0; i < n; i++) d[i] = (unsigned char)c;
+    }
     return dst;
 }
 
 int memcmp(const void *a, const void *b, size_t n) {
     const unsigned char *x = (const unsigned char *)a;
     const unsigned char *y = (const unsigned char *)b;
-    for (size_t i = 0; i < n; i++) {
-        if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    size_t i = 0;
+    while (i + 8 <= n) {
+        if (rt_load64(x + i) != rt_load64(y + i)) {
+            /* First differing byte is inside this word. */
+            for (size_t j = i; j < i + 8; j++)
+                if (x[j] != y[j]) return x[j] < y[j] ? -1 : 1;
+        }
+        i += 8;
     }
+    for (; i < n; i++)
+        if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
     return 0;
 }
 
 size_t strlen(const char *s) {
-    size_t n = 0;
-    while (s[n]) n++;
-    return n;
+    const unsigned char *p = (const unsigned char *)s;
+    /* Byte-scan to an 8-byte boundary first: aligned word loads
+     * never cross a page, so the SWAR scan below cannot fault on a
+     * string that ends at a page edge. */
+    while (((uintptr_t)p & 7) != 0) {
+        if (*p == 0) return (size_t)(p - (const unsigned char *)s);
+        p++;
+    }
+    for (;;) {
+        uint64_t w = rt_load64(p);
+        /* Classic zero-byte detection. */
+        if (((w - 0x0101010101010101ull) & ~w &
+             0x8080808080808080ull) != 0) {
+            while (*p) p++;
+            return (size_t)(p - (const unsigned char *)s);
+        }
+        p += 8;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1098,7 +1280,9 @@ size_t strlen(const char *s) {
 static BoneString *rt_str_new(int64_t len) {
     if (len < 0 || len > ((int64_t)1 << 62))
         bone_rt_panic_cstr("string too large");
-    BoneString *s = (BoneString *)(intptr_t)bone_rt_alloc(8 + len + 1);
+    /* Raw: len, the caller's data bytes and the NUL cover the whole
+     * allocation; every rt_str_new caller writes all len bytes. */
+    BoneString *s = (BoneString *)(intptr_t)rt_alloc_raw(8 + len + 1);
     s->len = len;
     s->data[len] = '\0';
     return s;
@@ -1110,11 +1294,11 @@ static int64_t rt_str_slot(BoneString *s) { return (int64_t)(intptr_t)s; }
 
 int64_t bone_rt_str_from_bytes(int64_t ptr, int64_t len) {
     if (len < 0) bone_rt_panic_cstr("string length is negative");
+    if (len > 0 && !ptr)
+        bone_rt_panic_cstr("string data pointer is null");
     BoneString *s = rt_str_new(len);
-    if (len > 0) {
-        if (!ptr) bone_rt_panic_cstr("string data pointer is null");
+    if (len > 0)
         memcpy(s->data, (const void *)(intptr_t)ptr, (size_t)len);
-    }
     return rt_str_slot(s);
 }
 
@@ -1133,12 +1317,38 @@ int64_t bone_rt_str_data(int64_t s) {
     return (int64_t)(intptr_t)rt_as_str(s)->data;
 }
 
+/* Single-allocation concatenation: exactly one rt_str_new, each
+ * part memcpy'd once, no intermediate strings. The result is a
+ * fresh heap string (freeable with bone_rt_free) even when a part
+ * is empty -- no aliasing of the inputs, whose ownership the
+ * caller keeps. */
 int64_t bone_rt_str_concat(int64_t a, int64_t b) {
     BoneString *x = rt_as_str(a), *y = rt_as_str(b);
     int64_t xl = x ? x->len : 0, yl = y ? y->len : 0;
+    if (xl > ((int64_t)1 << 62) - yl)
+        bone_rt_panic_cstr("string too large");
     BoneString *s = rt_str_new(xl + yl);
     if (xl) memcpy(s->data, x->data, (size_t)xl);
     if (yl) memcpy(s->data + xl, y->data, (size_t)yl);
+    return rt_str_slot(s);
+}
+
+/* Three-part concatenation in one allocation. String interpolation
+ * of the common shape "text{expr}text" lowers to concat chains in
+ * codegen today (two allocations + an intermediate copy); codegen
+ * can emit this instead for three pieces. Same ownership contract
+ * as bone_rt_str_concat. */
+int64_t bone_rt_str_concat3(int64_t a, int64_t b, int64_t c) {
+    BoneString *x = rt_as_str(a), *y = rt_as_str(b), *z = rt_as_str(c);
+    int64_t xl = x ? x->len : 0, yl = y ? y->len : 0,
+            zl = z ? z->len : 0;
+    if (xl > ((int64_t)1 << 62) - yl || xl + yl > ((int64_t)1 << 62) - zl)
+        bone_rt_panic_cstr("string too large");
+    BoneString *s = rt_str_new(xl + yl + zl);
+    char *w = s->data;
+    if (xl) { memcpy(w, x->data, (size_t)xl); w += xl; }
+    if (yl) { memcpy(w, y->data, (size_t)yl); w += yl; }
+    if (zl) memcpy(w, z->data, (size_t)zl);
     return rt_str_slot(s);
 }
 
@@ -1253,11 +1463,13 @@ static int64_t rt_str_case(int64_t s, int upper) {
     BoneString *str = rt_as_str(s);
     int64_t len = str ? str->len : 0;
     BoneString *out = rt_str_new(len);
+    char lo = upper ? 'a' : 'A';
+    int delta = upper ? ('A' - 'a') : ('a' - 'A');
     for (int64_t i = 0; i < len; i++) {
-        char c = str->data[i];
-        if (upper && c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
-        if (!upper && c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        out->data[i] = c;
+        unsigned char c = (unsigned char)str->data[i];
+        /* Branchless ASCII range test (wraps for bytes below lo). */
+        int in_range = (unsigned)(c - (unsigned char)lo) < 26u;
+        out->data[i] = (char)(c + (in_range ? delta : 0));
     }
     return rt_str_slot(out);
 }
@@ -1313,26 +1525,52 @@ int64_t bone_rt_str_ends_with(int64_t s, int64_t suffix) {
            memcmp(x->data + (xl - pl), p->data, (size_t)pl) == 0;
 }
 
-/* Growable byte buffer used to build strings of unknown final size. */
+/* Growable byte buffer used to build strings of unknown final size.
+ *
+ * Layout trick: the allocation is cap + 9 bytes; `buf` points 8
+ * bytes in, leaving room for a BoneString length header in front of
+ * the data. rt_sb_finish therefore ADOPTS the buffer as the result
+ * string (writes the length, appends the NUL) instead of allocating
+ * a second string and copying -- one allocation total for the
+ * common no-growth case, and the result is an ordinary heap string
+ * freeable with bone_rt_free. Consequences every user must respect:
+ *   - never bone_rt_free(sb.buf) directly; call rt_sb_dispose(&sb)
+ *     (it frees buf - 8, the real allocation base);
+ *   - buf[0..len) is the data, cap is the usable data capacity
+ *     (the allocation has one spare byte past cap for the NUL). */
 typedef struct RtStrBuf {
-    char   *buf;
+    char   *buf; /* data area; allocation base is buf - 8 */
     int64_t len;
     int64_t cap;
 } RtStrBuf;
 
+static void rt_sb_dispose(RtStrBuf *sb) {
+    if (sb->buf) bone_rt_free((int64_t)(intptr_t)(sb->buf - 8));
+    sb->buf = 0;
+    sb->len = sb->cap = 0;
+}
+
 static void rt_sb_reserve(RtStrBuf *sb, int64_t extra) {
+    if (extra < 0 || sb->len > ((int64_t)1 << 62) - extra)
+        bone_rt_panic_cstr("string too large");
     if (sb->len + extra <= sb->cap) return;
+    int64_t need = sb->len + extra;
     int64_t cap = sb->cap ? sb->cap : 64;
-    while (cap < sb->len + extra) {
+    while (cap < need) {
         if (cap > ((int64_t)1 << 61))
             bone_rt_panic_cstr("string too large");
         cap *= 2;
     }
-    char *nb = (char *)(intptr_t)bone_rt_alloc(cap);
+    /* Raw: only [0, len) is ever read, and it is written first. */
+    char *base = (char *)(intptr_t)rt_alloc_raw(cap + 9);
+    char *nb = base + 8;
     if (sb->len) memcpy(nb, sb->buf, (size_t)sb->len);
-    if (sb->buf) bone_rt_free((int64_t)(intptr_t)sb->buf);
+    rt_sb_dispose(sb);
     sb->buf = nb;
     sb->cap = cap;
+    /* len was reset by dispose; restore it (reserve never drops
+     * the bytes already buffered). */
+    sb->len = need - extra;
 }
 static void rt_sb_putn(RtStrBuf *sb, const char *data, int64_t n) {
     if (n <= 0) return;
@@ -1347,37 +1585,71 @@ static void rt_sb_put_cstr(RtStrBuf *sb, const char *s) {
 static void rt_sb_put_str(RtStrBuf *sb, BoneString *s) {
     if (s) rt_sb_putn(sb, s->data, s->len);
 }
+/* Adopt the buffer as a BoneString: no copy, no second allocation.
+ * The spare byte past cap guarantees room for the NUL even when
+ * len == cap. */
 static int64_t rt_sb_finish(RtStrBuf *sb) {
-    int64_t out = bone_rt_str_from_bytes((int64_t)(intptr_t)sb->buf,
-                                         sb->len);
-    if (sb->buf) bone_rt_free((int64_t)(intptr_t)sb->buf);
+    if (!sb->buf) return bone_rt_str_from_cstr("");
+    BoneString *s = (BoneString *)(intptr_t)(sb->buf - 8);
+    s->len = sb->len;
+    s->data[sb->len] = '\0';
     sb->buf = 0;
     sb->len = sb->cap = 0;
-    return out;
+    return rt_str_slot(s);
 }
 
 /* Non-overlapping, left-to-right replacement. An empty `from`
- * returns a copy of s unchanged. */
+ * returns a copy of s unchanged. Two passes (count, then fill) so
+ * the result is a single exact-size allocation with no growth
+ * copies; the search itself is the same naive scan as before. */
 int64_t bone_rt_str_replace(int64_t s, int64_t from, int64_t to) {
     BoneString *str = rt_as_str(s);
     BoneString *f = rt_as_str(from);
     BoneString *t = rt_as_str(to);
     int64_t len = str ? str->len : 0;
     int64_t fl = f ? f->len : 0;
+    int64_t tl = t ? t->len : 0;
     if (fl == 0)
         return bone_rt_str_from_bytes(
             (int64_t)(intptr_t)(str ? str->data : ""), len);
-    RtStrBuf sb = {0, 0, 0};
-    int64_t pos = 0;
+    int64_t count = 0, pos = 0;
     for (;;) {
         int64_t hit = rt_str_find(str, f, pos);
         if (hit < 0) break;
-        rt_sb_putn(&sb, str->data + pos, hit - pos);
-        rt_sb_put_str(&sb, t);
+        count++;
         pos = hit + fl;
     }
-    if (pos < len) rt_sb_putn(&sb, str->data + pos, len - pos);
-    return rt_sb_finish(&sb);
+    if (count == 0)
+        return bone_rt_str_from_bytes(
+            (int64_t)(intptr_t)(str ? str->data : ""), len);
+    /* total = len + count * (tl - fl), overflow-checked. */
+    int64_t total;
+    if (tl > fl) {
+        int64_t grow = tl - fl;
+        if (count > (((int64_t)1 << 62) - len) / grow)
+            bone_rt_panic_cstr("string too large");
+        total = len + count * grow;
+    } else {
+        total = len - count * (fl - tl);
+    }
+    BoneString *out = rt_str_new(total);
+    char *w = out->data;
+    pos = 0;
+    for (;;) {
+        int64_t hit = rt_str_find(str, f, pos);
+        if (hit < 0) break;
+        if (hit > pos) {
+            memcpy(w, str->data + pos, (size_t)(hit - pos));
+            w += hit - pos;
+        }
+        if (tl) {
+            memcpy(w, t->data, (size_t)tl);
+            w += tl;
+        }
+        pos = hit + fl;
+    }
+    if (pos < len) memcpy(w, str->data + pos, (size_t)(len - pos));
+    return rt_str_slot(out);
 }
 
 int64_t bone_rt_str_repeat(int64_t s, int64_t n) {
@@ -1388,8 +1660,17 @@ int64_t bone_rt_str_repeat(int64_t s, int64_t n) {
     if (n > ((int64_t)1 << 62) / len)
         bone_rt_panic_cstr("string too large");
     BoneString *out = rt_str_new(len * n);
-    for (int64_t i = 0; i < n; i++)
-        memcpy(out->data + i * len, str->data, (size_t)len);
+    memcpy(out->data, str->data, (size_t)len);
+    /* Exponential doubling: each memcpy copies everything written
+     * so far, so a short pattern repeated many times costs
+     * O(log n) memcpy calls instead of n. */
+    int64_t filled = len, total = len * n;
+    while (filled < total) {
+        int64_t chunk = filled < total - filled ? filled
+                                                 : total - filled;
+        memcpy(out->data + filled, out->data, (size_t)chunk);
+        filled += chunk;
+    }
     return rt_str_slot(out);
 }
 
@@ -1401,19 +1682,26 @@ int64_t bone_rt_str_repeat(int64_t s, int64_t n) {
 
 static BoneVec *rt_as_vec(int64_t v) { return (BoneVec *)(intptr_t)v; }
 
-static void rt_vec_reserve(BoneVec *vec, int64_t need_cap) {
-    if (need_cap <= vec->cap) return;
+/* Growth slow path, kept out of line so the push/insert fast paths
+ * stay a single compare-and-store. Doubling from 8: amortised O(1)
+ * push, at most ~2x capacity slack. The new items array is raw
+ * (uninitialised past len; every read is bounded by len). */
+__attribute__((noinline, cold))
+static void rt_vec_grow(BoneVec *vec, int64_t need_cap) {
     int64_t cap = vec->cap ? vec->cap : 8;
     while (cap < need_cap) {
         if (cap > ((int64_t)1 << 58))
             bone_rt_panic_cstr("vec too large");
         cap *= 2;
     }
-    int64_t *items = rt_alloc_slots(cap);
+    int64_t *items = rt_alloc_slots_raw(cap);
     if (vec->len) memcpy(items, vec->items, (size_t)vec->len * 8);
     if (vec->items) bone_rt_free((int64_t)(intptr_t)vec->items);
     vec->items = items;
     vec->cap = cap;
+}
+static void rt_vec_reserve(BoneVec *vec, int64_t need_cap) {
+    if (need_cap > vec->cap) rt_vec_grow(vec, need_cap);
 }
 
 int64_t bone_rt_vec_new(int64_t cap_hint) {
@@ -1425,13 +1713,41 @@ int64_t bone_rt_vec_new(int64_t cap_hint) {
     return (int64_t)(intptr_t)vec;
 }
 
+/* Vec with room for at least `capacity` elements before the first
+ * reallocation (capacity is rounded up to the growth sequence
+ * 8, 16, 32, ...; capacity <= 0 gives an empty vec with no items
+ * allocation, exactly like bone_rt_vec_new(0)). Length is 0.
+ * Signature for codegen/stdlib wiring:
+ *   int64_t bone_rt_vec_with_capacity(int64_t capacity); */
+int64_t bone_rt_vec_with_capacity(int64_t capacity) {
+    return bone_rt_vec_new(capacity);
+}
+
+/* Ensure room for at least `capacity` elements TOTAL (not
+ * additional): a no-op when capacity <= current capacity, never
+ * shrinks. Returns the vec. Length and contents are preserved.
+ *   int64_t bone_rt_vec_reserve(int64_t vec, int64_t capacity); */
+int64_t bone_rt_vec_reserve(int64_t vec, int64_t capacity) {
+    rt_vec_reserve(rt_as_vec(vec), capacity);
+    return vec;
+}
+
+/* Current element capacity (0 for a null vec). */
+int64_t bone_rt_vec_capacity(int64_t vec) {
+    return vec ? rt_as_vec(vec)->cap : 0;
+}
+
 int64_t bone_rt_vec_len(int64_t vec) {
     return vec ? rt_as_vec(vec)->len : 0;
 }
 
 int64_t bone_rt_vec_push(int64_t vec, int64_t val) {
     BoneVec *v = rt_as_vec(vec);
-    rt_vec_reserve(v, v->len + 1);
+    if (v->len < v->cap) { /* fast path: no call, one store */
+        v->items[v->len++] = val;
+        return vec;
+    }
+    rt_vec_grow(v, v->len + 1);
     v->items[v->len++] = val;
     return vec;
 }
@@ -1502,11 +1818,14 @@ int64_t bone_rt_vec_slice(int64_t vec, int64_t start, int64_t end) {
 
 int64_t bone_rt_vec_concat(int64_t a, int64_t b) {
     BoneVec *x = rt_as_vec(a), *y = rt_as_vec(b);
-    int64_t out = bone_rt_vec_new(x->len + y->len);
+    int64_t xl = x ? x->len : 0, yl = y ? y->len : 0;
+    if (xl > ((int64_t)1 << 58) - yl)
+        bone_rt_panic_cstr("vec too large");
+    int64_t out = bone_rt_vec_new(xl + yl);
     BoneVec *o = rt_as_vec(out);
-    o->len = x->len + y->len;
-    if (x->len) memcpy(o->items, x->items, (size_t)x->len * 8);
-    if (y->len) memcpy(o->items + x->len, y->items, (size_t)y->len * 8);
+    o->len = xl + yl;
+    if (xl) memcpy(o->items, x->items, (size_t)xl * 8);
+    if (yl) memcpy(o->items + xl, y->items, (size_t)yl * 8);
     return out;
 }
 
@@ -1514,8 +1833,9 @@ int64_t bone_rt_vec_remove(int64_t vec, int64_t idx) {
     BoneVec *v = rt_as_vec(vec);
     if (idx < 0 || idx >= v->len) rt_panic_index(idx, v->len);
     int64_t val = v->items[idx];
-    for (int64_t i = idx; i + 1 < v->len; i++)
-        v->items[i] = v->items[i + 1];
+    if (idx + 1 < v->len)
+        memmove(v->items + idx, v->items + idx + 1,
+                (size_t)(v->len - idx - 1) * 8);
     v->len--;
     return val;
 }
@@ -1525,76 +1845,213 @@ int64_t bone_rt_vec_insert(int64_t vec, int64_t idx, int64_t val) {
     BoneVec *v = rt_as_vec(vec);
     if (idx < 0 || idx > v->len) rt_panic_index(idx, v->len);
     rt_vec_reserve(v, v->len + 1);
-    for (int64_t i = v->len; i > idx; i--)
-        v->items[i] = v->items[i - 1];
+    if (idx < v->len)
+        memmove(v->items + idx + 1, v->items + idx,
+                (size_t)(v->len - idx) * 8);
     v->items[idx] = val;
     v->len++;
     return vec;
 }
 
-/* Quicksort, median-of-three pivot, recursing into the smaller side
- * so stack depth stays O(log n). Not stable. `kind` selects the
- * element comparison: 0 int, 1 float bits, 2 string. */
-static int rt_vec_cmp_elem(int kind, int64_t a, int64_t b) {
-    if (kind == 0) return a < b ? -1 : (a > b ? 1 : 0);
-    if (kind == 2) return (int)bone_rt_str_cmp(a, b);
+/* ------------------------------------------------------------------ */
+/* Sort: introsort with pdqsort-style ingredients                      */
+/* ------------------------------------------------------------------ */
+/* General-purpose sort, no input special-casing:
+ *   - insertion sort for runs of <= 24 (also the finishing pass for
+ *     every small partition, which is where most partitions end up);
+ *   - 3-way (Dutch flag) partition, so duplicate-heavy and all-equal
+ *     inputs collapse in one pass instead of degrading;
+ *   - median-of-three pivot, ninther (median of three medians) for
+ *     runs >= 128, which defeats sorted/reverse/organ-pipe patterns;
+ *   - pattern-breaking swaps after a badly unbalanced partition
+ *     (pdqsort's defence against killer sequences), plus an
+ *     introsort depth budget of 2*floor(log2 n) partitions after
+ *     which the remaining run is heapsorted -- worst case O(n log n)
+ *     time and O(log n) stack (recurse into the smaller side only);
+ *   - the comparison is inlined per element kind via the macro
+ *     below: the int path is two compares in the partition loop,
+ *     with no function call and no kind branch per element.
+ * Not stable. Float: NaN sorts last, -0/+0 compare equal. */
+
+static int rt_cmp_i64(int64_t a, int64_t b) {
+    return (a > b) - (a < b);
+}
+static int rt_cmp_f64bits(int64_t a, int64_t b) {
     double x = rt_bits_to_double(a), y = rt_bits_to_double(b);
     int xn = rt_is_nan(x), yn = rt_is_nan(y);
     if (xn && yn) return 0;
     if (xn) return 1;   /* NaN sorts last */
     if (yn) return -1;
-    return x < y ? -1 : (x > y ? 1 : 0);
+    return (x > y) - (x < y);
+}
+static int rt_cmp_str(int64_t a, int64_t b) {
+    return (int)bone_rt_str_cmp(a, b);
+}
+static uint64_t rt_splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
 }
 
-static void rt_vec_sort_range(int64_t *items, int64_t lo, int64_t hi,
-                              int kind) {
-    /* 3-way (Dutch flag) partition: duplicates collapse in one pass,
-     * so all-equal arrays stay O(n). */
-    while (hi - lo > 1) {
-        int64_t mid = lo + (hi - lo) / 2;
-        /* Median of three as the pivot value. */
-        int64_t a = items[lo], b = items[mid], c = items[hi - 1];
-        int64_t pivot;
-        if (rt_vec_cmp_elem(kind, a, b) < 0)
-            pivot = rt_vec_cmp_elem(kind, b, c) < 0 ? b
-                    : (rt_vec_cmp_elem(kind, a, c) < 0 ? c : a);
-        else
-            pivot = rt_vec_cmp_elem(kind, a, c) < 0 ? a
-                    : (rt_vec_cmp_elem(kind, b, c) < 0 ? c : b);
-        int64_t lt = lo, i = lo, gt = hi;
-        while (i < gt) {
-            int cmp = rt_vec_cmp_elem(kind, items[i], pivot);
-            if (cmp < 0) {
-                int64_t t = items[lt]; items[lt] = items[i];
-                items[i] = t;
-                lt++; i++;
-            } else if (cmp > 0) {
-                gt--;
-                int64_t t = items[i]; items[i] = items[gt];
-                items[gt] = t;
-            } else {
-                i++;
-            }
-        }
-        /* Recurse into the smaller side, loop on the larger. */
-        if (lt - lo < hi - gt) {
-            rt_vec_sort_range(items, lo, lt, kind);
-            lo = gt;
-        } else {
-            rt_vec_sort_range(items, gt, hi, kind);
-            hi = lt;
-        }
-    }
+#define RT_SORT_INSERTION_MAX 24
+
+#define RT_DEFINE_SORT(NAME, CMP)                                          \
+static void NAME##_insertion(int64_t *items, int64_t lo, int64_t hi) {     \
+    for (int64_t i = lo + 1; i < hi; i++) {                               \
+        int64_t val = items[i];                                            \
+        int64_t j = i;                                                     \
+        while (j > lo && CMP(items[j - 1], val) > 0) {                     \
+            items[j] = items[j - 1];                                       \
+            j--;                                                           \
+        }                                                                  \
+        items[j] = val;                                                    \
+    }                                                                      \
+}                                                                          \
+static void NAME##_sift(int64_t *items, int64_t lo, int64_t root,          \
+                        int64_t n) {                                       \
+    for (;;) {                                                             \
+        int64_t child = root * 2 + 1;                                      \
+        if (child >= n) return;                                            \
+        if (child + 1 < n &&                                               \
+            CMP(items[lo + child], items[lo + child + 1]) < 0)             \
+            child++;                                                       \
+        if (CMP(items[lo + root], items[lo + child]) >= 0) return;         \
+        int64_t t = items[lo + root];                                      \
+        items[lo + root] = items[lo + child];                              \
+        items[lo + child] = t;                                             \
+        root = child;                                                      \
+    }                                                                      \
+}                                                                          \
+static void NAME##_heapsort(int64_t *items, int64_t lo, int64_t hi) {      \
+    int64_t n = hi - lo;                                                   \
+    for (int64_t i = n / 2; i-- > 0;) NAME##_sift(items, lo, i, n);        \
+    for (int64_t end = n; end-- > 1;) {                                    \
+        int64_t t = items[lo];                                             \
+        items[lo] = items[lo + end];                                       \
+        items[lo + end] = t;                                               \
+        NAME##_sift(items, lo, 0, end);                                    \
+    }                                                                      \
+}                                                                          \
+static int64_t NAME##_median3(int64_t a, int64_t b, int64_t c) {           \
+    if (CMP(a, b) < 0)                                                     \
+        return CMP(b, c) < 0 ? b : (CMP(a, c) < 0 ? c : a);                \
+    return CMP(a, c) < 0 ? a : (CMP(b, c) < 0 ? c : b);                    \
+}                                                                          \
+static int64_t NAME##_pivot(int64_t *items, int64_t lo, int64_t hi) {      \
+    int64_t len = hi - lo;                                                 \
+    int64_t mid = lo + len / 2;                                            \
+    if (len >= 128) { /* ninther: median of three medians */               \
+        int64_t step = len / 8;                                            \
+        int64_t m1 = NAME##_median3(items[lo], items[lo + step],           \
+                                    items[lo + 2 * step]);                 \
+        int64_t m2 = NAME##_median3(items[mid - step], items[mid],         \
+                                    items[mid + step]);                    \
+        int64_t m3 = NAME##_median3(items[hi - 1 - 2 * step],              \
+                                    items[hi - 1 - step], items[hi - 1]);  \
+        return NAME##_median3(m1, m2, m3);                                 \
+    }                                                                      \
+    return NAME##_median3(items[lo], items[mid], items[hi - 1]);           \
+}                                                                          \
+static void NAME##_pattern_break(int64_t *items, int64_t lo, int64_t hi,   \
+                                 uint64_t seed) {                          \
+    /* Swap a few elements near the middle with pseudo-random ones:       \
+     * destroys the structure a killer sequence relies on. The seed       \
+     * is derived from the range, so sorting stays deterministic. */      \
+    int64_t len = hi - lo;                                                 \
+    if (len < 8) return;                                                   \
+    uint64_t r = rt_splitmix64(seed ^ (uint64_t)len);                      \
+    for (int k = 0; k < 3; k++) {                                          \
+        int64_t a = lo + len / 2 - 1 + k;                                  \
+        int64_t b = lo + (int64_t)(r % (uint64_t)len);                     \
+        r = rt_splitmix64(r);                                              \
+        int64_t t = items[a];                                              \
+        items[a] = items[b];                                               \
+        items[b] = t;                                                      \
+    }                                                                      \
+}                                                                          \
+static void NAME##_range(int64_t *items, int64_t lo, int64_t hi,           \
+                         int depth) {                                      \
+    while (hi - lo > RT_SORT_INSERTION_MAX) {                              \
+        if (depth <= 0) { /* introsort budget spent */                     \
+            NAME##_heapsort(items, lo, hi);                                \
+            return;                                                        \
+        }                                                                  \
+        depth--;                                                           \
+        int64_t len = hi - lo;                                             \
+        int64_t pivot = NAME##_pivot(items, lo, hi);                       \
+        int64_t lt = lo, i = lo, gt = hi;                                  \
+        while (i < gt) {                                                   \
+            int cmp = CMP(items[i], pivot);                                \
+            if (cmp < 0) {                                                 \
+                if (lt != i) {                                             \
+                    int64_t t = items[lt];                                 \
+                    items[lt] = items[i];                                  \
+                    items[i] = t;                                          \
+                }                                                          \
+                lt++;                                                      \
+                i++;                                                       \
+            } else if (cmp > 0) {                                          \
+                gt--;                                                      \
+                int64_t t = items[i];                                      \
+                items[i] = items[gt];                                      \
+                items[gt] = t;                                             \
+            } else {                                                       \
+                i++;                                                       \
+            }                                                              \
+        }                                                                  \
+        int64_t left = lt - lo, right = hi - gt;                           \
+        int64_t larger = left > right ? left : right;                      \
+        /* Badly unbalanced (and not just a big equal block, which        \
+         * makes `larger` small): spend extra depth budget and break      \
+         * the pattern in the side we continue with. */                    \
+        int bad = larger > len - (len >> 3);                               \
+        if (left < right) {                                                \
+            NAME##_range(items, lo, lt, depth);                            \
+            lo = gt;                                                       \
+        } else {                                                           \
+            NAME##_range(items, gt, hi, depth);                            \
+            hi = lt;                                                       \
+        }                                                                  \
+        if (bad) {                                                         \
+            depth--;                                                       \
+            NAME##_pattern_break(items, lo, hi,                            \
+                                 (uint64_t)lo * 0x9e3779b97f4a7c15ull ^    \
+                                     (uint64_t)hi ^ (uint64_t)depth);      \
+        }                                                                  \
+    }                                                                      \
+    NAME##_insertion(items, lo, hi);                                       \
+}                                                                          \
+static void NAME##_sort(int64_t *items, int64_t n) {                       \
+    if (n <= RT_SORT_INSERTION_MAX) {                                      \
+        if (n > 1) NAME##_insertion(items, 0, n);                          \
+        return;                                                            \
+    }                                                                      \
+    int bits = 0;                                                          \
+    uint64_t m = (uint64_t)n;                                              \
+    while (m >>= 1) bits++;                                                \
+    NAME##_range(items, 0, n, 2 * bits);                                   \
 }
 
-static int64_t rt_vec_sort(int64_t vec, int kind) {
+RT_DEFINE_SORT(rt_sort_int, rt_cmp_i64)
+RT_DEFINE_SORT(rt_sort_float, rt_cmp_f64bits)
+RT_DEFINE_SORT(rt_sort_str, rt_cmp_str)
+
+int64_t bone_rt_vec_sort_int(int64_t vec) {
     BoneVec *v = rt_as_vec(vec);
-    if (v->len > 1) rt_vec_sort_range(v->items, 0, v->len, kind);
+    if (v->len > 1) rt_sort_int_sort(v->items, v->len);
     return vec;
 }
-int64_t bone_rt_vec_sort_int(int64_t vec)   { return rt_vec_sort(vec, 0); }
-int64_t bone_rt_vec_sort_float(int64_t vec) { return rt_vec_sort(vec, 1); }
-int64_t bone_rt_vec_sort_str(int64_t vec)   { return rt_vec_sort(vec, 2); }
+int64_t bone_rt_vec_sort_float(int64_t vec) {
+    BoneVec *v = rt_as_vec(vec);
+    if (v->len > 1) rt_sort_float_sort(v->items, v->len);
+    return vec;
+}
+int64_t bone_rt_vec_sort_str(int64_t vec) {
+    BoneVec *v = rt_as_vec(vec);
+    if (v->len > 1) rt_sort_str_sort(v->items, v->len);
+    return vec;
+}
 
 /* ------------------------------------------------------------------ */
 /* String split / join (need Vec)                                      */
@@ -1609,7 +2066,17 @@ int64_t bone_rt_str_split(int64_t s, int64_t sep) {
     BoneString *sp = rt_as_str(sep);
     int64_t len = str ? str->len : 0;
     int64_t sl = sp ? sp->len : 0;
-    int64_t out = bone_rt_vec_new(8);
+    /* Size the result vec from an upper-bound estimate (capped, so
+     * a rare separator in a huge string does not over-allocate);
+     * push growth handles the rest. */
+    int64_t est;
+    if (sl == 0) {
+        est = len < 256 ? len : 256;
+    } else {
+        est = len / (sl + 1) + 1;
+        if (est > 1024) est = 1024;
+    }
+    int64_t out = bone_rt_vec_new(est);
     if (sl == 0) {
         int64_t pos = 0;
         while (pos < len) {
@@ -1634,16 +2101,39 @@ int64_t bone_rt_str_split(int64_t s, int64_t sep) {
     return out;
 }
 
-/* Join a Vec<String> with sep between elements. */
+/* Join a Vec<String> with sep between elements. Single allocation:
+ * the total length is precomputed (overflow-checked), then every
+ * part and separator is memcpy'd exactly once into the result.
+ * Null vec/sep/elements count as empty. */
 int64_t bone_rt_str_join(int64_t vec, int64_t sep) {
     BoneVec *v = rt_as_vec(vec);
     BoneString *sp = rt_as_str(sep);
-    RtStrBuf sb = {0, 0, 0};
-    for (int64_t i = 0; i < v->len; i++) {
-        if (i > 0) rt_sb_put_str(&sb, sp);
-        rt_sb_put_str(&sb, rt_as_str(v->items[i]));
+    int64_t n = v ? v->len : 0;
+    int64_t sl = sp ? sp->len : 0;
+    int64_t total = 0;
+    for (int64_t i = 0; i < n; i++) {
+        BoneString *part = rt_as_str(v->items[i]);
+        int64_t pl = part ? part->len : 0;
+        int64_t add = pl + (i > 0 ? sl : 0);
+        if (total > ((int64_t)1 << 62) - add)
+            bone_rt_panic_cstr("string too large");
+        total += add;
     }
-    return rt_sb_finish(&sb);
+    BoneString *out = rt_str_new(total);
+    char *w = out->data;
+    for (int64_t i = 0; i < n; i++) {
+        if (i > 0 && sl) {
+            memcpy(w, sp->data, (size_t)sl);
+            w += sl;
+        }
+        BoneString *part = rt_as_str(v->items[i]);
+        int64_t pl = part ? part->len : 0;
+        if (pl) {
+            memcpy(w, part->data, (size_t)pl);
+            w += pl;
+        }
+    }
+    return rt_str_slot(out);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1653,28 +2143,76 @@ int64_t bone_rt_str_join(int64_t vec, int64_t sep) {
  * key_kind 1: keys are String pointers, compared by content and
  *             hashed by content; the map keeps the first-inserted
  *             key pointer. Iteration order (keys/values) is hash
- *             order: unspecified, do not rely on it. */
+ *             order: unspecified, do not rely on it.
+ *
+ * Hashing: wyhash-style word-at-a-time for strings (8-byte chunks,
+ * 128-bit multiply-xor mixing; short keys -- the common case -- take
+ * one or two unaligned reads), splitmix64 finaliser for int keys.
+ * The seed is a fixed constant, so an attacker who knows the
+ * algorithm can craft colliding keys (hash flooding) and degrade a
+ * map to linear scans; the previous FNV-1a had the same property.
+ * Do not use Bone maps with adversarial keys until a per-process
+ * random seed lands (documented limitation, README). Cached per-
+ * slot hashes (BoneMap.hashes) mean probing usually compares only
+ * the hash, and rehashing never re-hashes a key. */
 
 static BoneMap *rt_as_map(int64_t v) { return (BoneMap *)(intptr_t)v; }
 
 static uint64_t rt_hash_i64(int64_t key) {
-    /* splitmix64 finaliser */
-    uint64_t x = (uint64_t)key + 0x9e3779b97f4a7c15ull;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
-    return x ^ (x >> 31);
+    return rt_splitmix64((uint64_t)key);
 }
+
+/* wyhash-style mixing: fold the two halves of a 128-bit product.
+ * __uint128_t multiplication is a single instruction sequence on
+ * both x86_64 (mul) and aarch64 (mul+umulh) with clang; no libcall
+ * (verified: no undefined symbols in the runtime object). */
+static uint64_t rt_wymix(uint64_t a, uint64_t b) {
+    __uint128_t r = (__uint128_t)a * (__uint128_t)b;
+    return (uint64_t)r ^ (uint64_t)(r >> 64);
+}
+static uint32_t rt_load32(const void *p) { return *(const RtU32 *)p; }
+
 static uint64_t rt_hash_str(BoneString *s) {
-    /* FNV-1a 64 over the bytes, length mixed in at the end. */
-    uint64_t h = 0xcbf29ce484222325ull;
-    int64_t len = s ? s->len : 0;
-    for (int64_t i = 0; i < len; i++) {
-        h ^= (unsigned char)s->data[i];
-        h *= 0x100000001b3ull;
+    static const uint64_t secret0 = 0xa0761d6478bd642full;
+    static const uint64_t secret1 = 0xe7037ed1a0b428dbull;
+    static const uint64_t secret2 = 0x8ebc6af09c88c6e3ull;
+    const unsigned char *p =
+        (const unsigned char *)(s ? s->data : "");
+    uint64_t len = (uint64_t)(s ? s->len : 0);
+    uint64_t seed = secret0 ^ (len * 0x9e3779b97f4a7c15ull);
+    if (len <= 16) {
+        uint64_t a, b;
+        if (len >= 4) {
+            /* First/last 4 bytes, plus a shifted pair so every byte
+             * of a 4..16-byte key influences the hash. All reads
+             * stay inside [0, len). */
+            uint64_t shift = (len >> 3) << 2;
+            a = ((uint64_t)rt_load32(p) << 32) |
+                rt_load32(p + shift);
+            b = ((uint64_t)rt_load32(p + len - 4) << 32) |
+                rt_load32(p + len - 4 - shift);
+        } else if (len > 0) {
+            a = ((uint64_t)p[0] << 16) |
+                ((uint64_t)p[len >> 1] << 8) | p[len - 1];
+            b = 0;
+        } else {
+            a = b = 0;
+        }
+        return rt_wymix(a ^ secret1, b ^ seed);
     }
-    h ^= (uint64_t)len + 0x9e3779b97f4a7c15ull;
-    h *= 0xbf58476d1ce4e5b9ull;
-    return h ^ (h >> 31);
+    uint64_t h = seed;
+    uint64_t rem = len;
+    const unsigned char *q = p;
+    while (rem > 16) {
+        h = rt_wymix(rt_load64(q) ^ secret1, rt_load64(q + 8) ^ h);
+        q += 16;
+        rem -= 16;
+    }
+    /* Overlapping tail: last 16 bytes (rem <= 16 here, len > 16,
+     * so both reads are in bounds). */
+    uint64_t a = rt_load64(p + len - 16);
+    uint64_t b = rt_load64(p + len - 8);
+    return rt_wymix(a ^ secret2, b ^ h);
 }
 static uint64_t rt_map_hash(BoneMap *m, int64_t key) {
     return m->key_kind == 1 ? rt_hash_str(rt_as_str(key))
@@ -1685,12 +2223,16 @@ static int rt_map_key_eq(BoneMap *m, int64_t a, int64_t b) {
     return a == b;
 }
 
-/* Find the slot for `key`. Returns the occupied slot if present, else
- * the slot where it would be inserted (first tombstone or empty).
- * Sets *found. Caller must guarantee cap > 0 and a free slot exists. */
-static int64_t rt_map_slot(BoneMap *m, int64_t key, int *found) {
+/* Find the slot for `key` (hash precomputed by the caller, once).
+ * Returns the occupied slot if present, else the slot where it
+ * would be inserted (first tombstone or empty). Sets *found.
+ * Caller must guarantee cap > 0 and a free slot exists. The cached
+ * hash is compared before the key itself, so probing past a
+ * collision almost never touches the key bytes. */
+static int64_t rt_map_slot(BoneMap *m, int64_t key, uint64_t hash,
+                           int *found) {
     uint64_t mask = (uint64_t)m->cap - 1; /* cap is a power of two */
-    uint64_t i = rt_map_hash(m, key) & mask;
+    uint64_t i = hash & mask;
     int64_t first_tombstone = -1;
     for (;;) {
         unsigned char st = m->state[i];
@@ -1700,7 +2242,8 @@ static int64_t rt_map_slot(BoneMap *m, int64_t key, int *found) {
         }
         if (st == 2) {
             if (first_tombstone < 0) first_tombstone = (int64_t)i;
-        } else if (rt_map_key_eq(m, m->keys[i], key)) {
+        } else if ((!m->hashes || m->hashes[i] == hash) &&
+                   rt_map_key_eq(m, m->keys[i], key)) {
             *found = 1;
             return (int64_t)i;
         }
@@ -1708,29 +2251,58 @@ static int64_t rt_map_slot(BoneMap *m, int64_t key, int *found) {
     }
 }
 
+/* Entries a table with `cap` slots can hold before the next insert
+ * triggers a rehash (growth fires at 70% slot pressure). */
+static int64_t rt_map_usable(int64_t cap) {
+    return cap > 0 ? (cap * 7 - 1) / 10 : 0;
+}
+/* Smallest slot count (power of two, at least 16) whose usable
+ * capacity covers `capacity` entries; 0 for capacity <= 0. */
+static int64_t rt_map_slots_for(int64_t capacity) {
+    if (capacity <= 0) return 0;
+    if (capacity > ((int64_t)1 << 57))
+        bone_rt_panic_cstr("map too large");
+    int64_t cap = 16;
+    while (rt_map_usable(cap) < capacity) cap *= 2;
+    return cap;
+}
+
 static void rt_map_rehash(BoneMap *m, int64_t new_cap) {
     int64_t *old_keys = m->keys, *old_vals = m->vals;
+    uint64_t *old_hashes = m->hashes;
     unsigned char *old_state = m->state;
     int64_t old_cap = m->cap;
-    m->keys = rt_alloc_slots(new_cap);
-    m->vals = rt_alloc_slots(new_cap);
+    /* keys/vals/hashes are raw: reads are guarded by state.
+     * state itself must start zeroed. */
+    m->keys = rt_alloc_slots_raw(new_cap);
+    m->vals = rt_alloc_slots_raw(new_cap);
+    m->hashes = m->key_kind == 1
+                    ? (uint64_t *)rt_alloc_slots_raw(new_cap)
+                    : 0;
     m->state = (unsigned char *)(intptr_t)bone_rt_alloc(new_cap);
     m->cap = new_cap;
     m->used = m->len; /* tombstones dropped */
+    uint64_t mask = (uint64_t)new_cap - 1;
     for (int64_t i = 0; i < old_cap; i++) {
         if (old_state[i] != 1) continue;
-        int found;
-        int64_t slot = rt_map_slot(m, old_keys[i], &found);
+        /* String keys: cached hash, no re-hashing. Int keys:
+         * splitmix is two multiplies, cheaper than the cache. */
+        uint64_t hash = old_hashes ? old_hashes[i]
+                                   : rt_hash_i64(old_keys[i]);
+        uint64_t slot = hash & mask;
+        while (m->state[slot] == 1) slot = (slot + 1) & mask;
         m->state[slot] = 1;
         m->keys[slot] = old_keys[i];
         m->vals[slot] = old_vals[i];
+        if (m->hashes) m->hashes[slot] = hash;
     }
     if (old_keys) bone_rt_free((int64_t)(intptr_t)old_keys);
     if (old_vals) bone_rt_free((int64_t)(intptr_t)old_vals);
+    if (old_hashes) bone_rt_free((int64_t)(intptr_t)old_hashes);
     if (old_state) bone_rt_free((int64_t)(intptr_t)old_state);
 }
 
-int64_t bone_rt_map_new(int64_t key_kind) {
+static BoneMap *rt_map_alloc(int64_t key_kind) {
     BoneMap *m = (BoneMap *)(intptr_t)bone_rt_alloc(sizeof(BoneMap));
     m->len = 0;
     m->cap = 0;
@@ -1739,7 +2311,50 @@ int64_t bone_rt_map_new(int64_t key_kind) {
     m->key_kind = key_kind;
     m->state = 0;
     m->used = 0;
+    m->hashes = 0;
+    return m;
+}
+
+int64_t bone_rt_map_new(int64_t key_kind) {
+    return (int64_t)(intptr_t)rt_map_alloc(key_kind);
+}
+
+/* Map pre-sized to hold at least `capacity` entries without
+ * rehashing (slot count is the smallest power of two, at least 16,
+ * whose 70%-pressure usable capacity covers `capacity`;
+ * capacity <= 0 gives an ordinary empty map with no table yet).
+ * key_kind is as in bone_rt_map_new: 0 int-like, 1 String.
+ * Signature for codegen/stdlib wiring:
+ *   int64_t bone_rt_map_with_capacity(int64_t key_kind,
+ *                                     int64_t capacity); */
+int64_t bone_rt_map_with_capacity(int64_t key_kind, int64_t capacity) {
+    BoneMap *m = rt_map_alloc(key_kind);
+    int64_t slots = rt_map_slots_for(capacity);
+    if (slots > 0) rt_map_rehash(m, slots);
     return (int64_t)(intptr_t)m;
+}
+
+/* Ensure the table can hold at least `capacity` entries TOTAL
+ * (not additional) without rehashing. Never shrinks; also drops
+ * tombstones when they alone would force the next rehash.
+ * Contents are preserved. Returns the map.
+ *   int64_t bone_rt_map_reserve(int64_t map, int64_t capacity); */
+int64_t bone_rt_map_reserve(int64_t map, int64_t capacity) {
+    BoneMap *m = rt_as_map(map);
+    int64_t slots = rt_map_slots_for(capacity);
+    if (slots > m->cap) {
+        rt_map_rehash(m, slots);
+    } else if (m->cap > 0 && m->used > rt_map_usable(m->cap)) {
+        rt_map_rehash(m, m->cap); /* tombstone cleanup */
+    }
+    return map;
+}
+
+/* Entries the current table can hold before rehashing (the usable
+ * capacity at 70% slot pressure; 0 for a null or table-less map).
+ * This is the number bone_rt_map_with_capacity/reserve guarantee. */
+int64_t bone_rt_map_capacity(int64_t map) {
+    return map ? rt_map_usable(rt_as_map(map)->cap) : 0;
 }
 
 int64_t bone_rt_map_len(int64_t map) {
@@ -1748,9 +2363,10 @@ int64_t bone_rt_map_len(int64_t map) {
 
 int64_t bone_rt_map_set(int64_t map, int64_t key, int64_t val) {
     BoneMap *m = rt_as_map(map);
+    uint64_t hash = rt_map_hash(m, key); /* hashed once, cached */
     if (m->cap == 0) rt_map_rehash(m, 16);
     int found;
-    int64_t slot = rt_map_slot(m, key, &found);
+    int64_t slot = rt_map_slot(m, key, hash, &found);
     if (found) {
         m->vals[slot] = val;
         return map;
@@ -1762,12 +2378,13 @@ int64_t bone_rt_map_set(int64_t map, int64_t key, int64_t val) {
         int64_t new_cap = (m->len + 1) * 10 >= m->cap * 7 ? m->cap * 2
                                                            : m->cap;
         rt_map_rehash(m, new_cap);
-        slot = rt_map_slot(m, key, &found);
+        slot = rt_map_slot(m, key, hash, &found);
     }
     if (m->state[slot] == 0) m->used++;
     m->state[slot] = 1;
     m->keys[slot] = key;
     m->vals[slot] = val;
+    if (m->hashes) m->hashes[slot] = hash;
     m->len++;
     return map;
 }
@@ -1777,7 +2394,7 @@ int64_t bone_rt_map_get(int64_t map, int64_t key, int64_t found_ptr) {
     int found = 0;
     int64_t val = 0;
     if (m->cap > 0) {
-        int64_t slot = rt_map_slot(m, key, &found);
+        int64_t slot = rt_map_slot(m, key, rt_map_hash(m, key), &found);
         if (found) val = m->vals[slot];
     }
     if (found_ptr) *(int64_t *)(intptr_t)found_ptr = found;
@@ -1794,9 +2411,9 @@ int64_t bone_rt_map_remove(int64_t map, int64_t key) {
     BoneMap *m = rt_as_map(map);
     if (m->cap == 0) return 0;
     int found;
-    int64_t slot = rt_map_slot(m, key, &found);
+    int64_t slot = rt_map_slot(m, key, rt_map_hash(m, key), &found);
     if (!found) return 0;
-    m->state[slot] = 2; /* tombstone */
+    m->state[slot] = 2; /* tombstone; cached hash now ignored */
     m->keys[slot] = 0;
     m->vals[slot] = 0;
     m->len--;
@@ -1806,15 +2423,21 @@ int64_t bone_rt_map_remove(int64_t map, int64_t key) {
 int64_t bone_rt_map_keys(int64_t map) {
     BoneMap *m = rt_as_map(map);
     int64_t out = bone_rt_vec_new(m->len);
+    BoneVec *o = rt_as_vec(out);
+    o->len = m->len; /* exact capacity: fill directly, no pushes */
+    int64_t w = 0;
     for (int64_t i = 0; i < m->cap; i++)
-        if (m->state[i] == 1) bone_rt_vec_push(out, m->keys[i]);
+        if (m->state[i] == 1) o->items[w++] = m->keys[i];
     return out;
 }
 int64_t bone_rt_map_values(int64_t map) {
     BoneMap *m = rt_as_map(map);
     int64_t out = bone_rt_vec_new(m->len);
+    BoneVec *o = rt_as_vec(out);
+    o->len = m->len;
+    int64_t w = 0;
     for (int64_t i = 0; i < m->cap; i++)
-        if (m->state[i] == 1) bone_rt_vec_push(out, m->vals[i]);
+        if (m->state[i] == 1) o->items[w++] = m->vals[i];
     return out;
 }
 
@@ -2595,7 +3218,7 @@ int64_t bone_rt_file_read(int64_t path, int64_t out_string_ptr) {
         if (n < 0) {
             if (n == -4) continue; /* EINTR */
             rt_os_close(fd);
-            if (sb.buf) bone_rt_free((int64_t)(intptr_t)sb.buf);
+            if (sb.buf) rt_sb_dispose(&sb);
             return 1;
         }
         if (n == 0) break;
@@ -2612,7 +3235,7 @@ int64_t bone_rt_file_read(int64_t path, int64_t out_string_ptr) {
         rt_dword done = 0;
         if (!ReadFile(h, sb.buf + sb.len, 8192, &done, 0)) {
             CloseHandle(h);
-            if (sb.buf) bone_rt_free((int64_t)(intptr_t)sb.buf);
+            if (sb.buf) rt_sb_dispose(&sb);
             return 1;
         }
         if (done == 0) break;
@@ -4771,9 +5394,7 @@ static int rt_parse_url(const char *url, int64_t len, const char *ctx,
 }
 
 static void rt_url_free(RtUrl *u) {
-    if (u->path.buf) bone_rt_free((int64_t)(intptr_t)u->path.buf);
-    u->path.buf = 0;
-    u->path.len = u->path.cap = 0;
+    rt_sb_dispose(&u->path);
 }
 
 /* Find the end of the header block: offset just past the blank line,
@@ -4961,13 +5582,13 @@ static int64_t rt_http_once(const char *method, RtUrl *url,
         if (n <= 0) {
             int64_t e = n < 0 ? rt_err_os(ctx, -n)
                               : rt_err_str(ctx, "connection closed");
-            if (req.buf) bone_rt_free((int64_t)(intptr_t)req.buf);
+            if (req.buf) rt_sb_dispose(&req);
             rt_os_close_socket(handle);
             return e;
         }
         sent += n;
     }
-    if (req.buf) bone_rt_free((int64_t)(intptr_t)req.buf);
+    if (req.buf) rt_sb_dispose(&req);
 
     /* Read until the body is complete by its framing, or EOF. */
     int64_t cap = (int64_t)64 * 1024 * 1024;
@@ -5125,7 +5746,7 @@ static int64_t rt_http_request(const char *method_in, int64_t url_slot,
                                        &response, &header_end);
         if (failure) {
             if (response.buf)
-                bone_rt_free((int64_t)(intptr_t)response.buf);
+                rt_sb_dispose(&response);
             rt_url_free(&url);
             return rt_err_out(out_ptr, failure);
         }
@@ -5139,7 +5760,7 @@ static int64_t rt_http_request(const char *method_in, int64_t url_slot,
             location_len > 0) {
             if (redirect >= 5) {
                 if (response.buf)
-                    bone_rt_free((int64_t)(intptr_t)response.buf);
+                    rt_sb_dispose(&response);
                 rt_url_free(&url);
                 return rt_err_out(
                     out_ptr, rt_err_str(ctx, "too many redirects (over 5)"));
@@ -5147,7 +5768,7 @@ static int64_t rt_http_request(const char *method_in, int64_t url_slot,
             int64_t next_url =
                 rt_http_redirect_url(&url, location, location_len);
             if (response.buf)
-                bone_rt_free((int64_t)(intptr_t)response.buf);
+                rt_sb_dispose(&response);
             rt_url_free(&url);
             current_url = next_url;
             /* 303 always becomes GET; 301/302 turn POST into GET
@@ -5178,7 +5799,7 @@ static int64_t rt_http_request(const char *method_in, int64_t url_slot,
             rt_sb_putn(&sb, response.buf + i, phrase_end - i);
             int64_t msg = rt_sb_finish(&sb);
             if (response.buf)
-                bone_rt_free((int64_t)(intptr_t)response.buf);
+                rt_sb_dispose(&response);
             rt_url_free(&url);
             return rt_err_out(out_ptr, msg);
         }
@@ -5197,9 +5818,9 @@ static int64_t rt_http_request(const char *method_in, int64_t url_slot,
             int done = rt_http_decode_chunked(raw_body, raw_len, &decoded);
             if (done != 1) {
                 if (decoded.buf)
-                    bone_rt_free((int64_t)(intptr_t)decoded.buf);
+                    rt_sb_dispose(&decoded);
                 if (response.buf)
-                    bone_rt_free((int64_t)(intptr_t)response.buf);
+                    rt_sb_dispose(&response);
                 rt_url_free(&url);
                 return rt_err_out(
                     out_ptr,
@@ -5218,7 +5839,7 @@ static int64_t rt_http_request(const char *method_in, int64_t url_slot,
             }
             if (!ok || want > raw_len) {
                 if (response.buf)
-                    bone_rt_free((int64_t)(intptr_t)response.buf);
+                    rt_sb_dispose(&response);
                 rt_url_free(&url);
                 return rt_err_out(
                     out_ptr,
@@ -5231,7 +5852,7 @@ static int64_t rt_http_request(const char *method_in, int64_t url_slot,
             result = bone_rt_str_from_bytes((int64_t)(intptr_t)raw_body,
                                             raw_len);
         }
-        if (response.buf) bone_rt_free((int64_t)(intptr_t)response.buf);
+        if (response.buf) rt_sb_dispose(&response);
         rt_url_free(&url);
         return rt_ok_out(out_ptr, result);
     }
@@ -5410,7 +6031,7 @@ static int64_t rt_json_parse_string(RtJsonParser *p) {
     }
     return rt_sb_finish(&sb);
 fail:
-    if (sb.buf) bone_rt_free((int64_t)(intptr_t)sb.buf);
+    if (sb.buf) rt_sb_dispose(&sb);
     return 0;
 }
 

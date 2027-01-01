@@ -1,4 +1,4 @@
-# The Bone Language — v0.2.0 (alpha)
+# The Bone Language — v0.2.1 (alpha)
 
 Every example in this file is runnable with `bone run file.bone` unless noted.
 Honest limits are at the end; see also `FEATURES.md`.
@@ -170,8 +170,21 @@ fn main():
 String `len()` is bytes; `char_count()`, `s[i]`, and iteration are
 codepoints. Vec methods include push/pop/first/last/get/set/insert/remove/
 contains/index_of/reverse/sort/slice/concat/clear/map/filter/find/any/all/
-fold/enumerate/join/sum/min/max/is_empty. Map methods: get/get_or/set/
-insert/has/remove/keys/values/clear/len/is_empty.
+fold/enumerate/join/sum/min/max/is_empty, plus `reserve(n)` and
+`capacity()`. Pre-size a Vec with `Vec.with_capacity(n)` (also
+`list.with_capacity(n)` after `import std.list`):
+
+```bone
+let mut v: Vec<Int> = Vec.with_capacity(128)
+v.push(1)
+println(v.capacity() >= 128)   // true
+v.reserve(256)
+println(v.capacity() >= 256)   // true
+```
+
+Map methods: get/get_or/set/insert/has/remove/keys/values/clear/len/
+is_empty. (The runtime also has map reserve/with-capacity support; it is
+not yet exposed as a Map method.)
 
 ## 7. Modules
 
@@ -407,7 +420,7 @@ fn test_add():
 
 Run with `bone test file.bone`.
 
-## 11. Honest limits (v0.2.0-alpha)
+## 11. Honest limits (v0.2.1-alpha)
 
 - `asm!` supports only `asm!("nop")`; other asm is a compile error.
 - `comptime` is a subset: consts + in-function blocks (lets + final value),
@@ -426,7 +439,15 @@ Run with `bone test file.bone`.
 - Closures capture by value. Map iteration order is hash order.
 - Memory: bump + free-list arena for small allocations (chunks kept until
   exit), dedicated OS mappings returned on free for allocations ≥256 KiB,
-  no GC. Recursion is depth-guarded (limit 10000, clean panic exit 101).
+  no GC. Recursion is depth-guarded (limit 10000, clean panic exit 101;
+  guard elided only where recursion is provably bounded).
+- Builds are optimized by default (`bone build`/`run`/`test`,
+  Cranelift `opt_level=speed`); `--debug` selects unoptimized codegen.
+  Overflow/bounds checks are elided only where proven unnecessary —
+  unproven checks still panic with file:line, exit 101.
+- Map hashing uses a fixed seed (wyhash-style, cached hashes): fast, but
+  not hash-flooding (DoS) resistant. Published benchmarks with caveats:
+  `benchmarks/RESULTS.md`.
 - Linux binaries are static PIEs with ASLR (NX/RELRO/BIND_NOW/stripped,
   self-relocating, no dynamic linker/libc); Windows
   binaries use NXCompat + ASLR flags. ARM64 target is Linux ARM64.
@@ -438,7 +459,7 @@ Run with `bone test file.bone`.
   `README.md` ("Platform support and verification").
 - Self-hosting: Stage 0 compiler is Rust; Stage 1 frontend (lexer,
   parser, checker) is written in Bone under `selfhost/` and passes
-  141/141 comparisons against Stage 0 across the documented test
+  150/150 comparisons against Stage 0 across the documented test
   corpus (47 files) — a finite corpus, not proof of complete compiler
   equivalence; the checker is a documented subset, not yet a
   replacement for the complete Stage 0 compiler (see
