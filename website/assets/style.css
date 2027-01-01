@@ -878,3 +878,9 @@ tbody tr:hover { background: var(--surface); }
   a { color: #000; }
   .code-block, pre, .table-wrap { border-color: #999; background: #fff; }
 }
+
+/* Mobile overflow guard: long code lines must scroll inside their
+   block, never widen the page (grid items default to min-width:auto). */
+html, body { overflow-x: hidden; }
+.hero-grid > *, .container, .code-block, .code-block pre { min-width: 0; }
+.site-header, .header-inner { width: 100%; }
