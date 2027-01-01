@@ -892,6 +892,6 @@ html, body { overflow-x: hidden; }
 }
 @media (min-width: 64rem) {
   .hero-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .feature-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .feature-grid--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 pre, .code-block, table { max-width: 100%; }
