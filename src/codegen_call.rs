@@ -295,7 +295,8 @@ impl<'a> FnGen<'a> {
                 let msg = self.expr(b, &args[0].value)?;
                 let file = self.string_ptr(b, &span.file)?;
                 let line = self.const_i64(b, span.line as i64);
-                self.call_rt(b, "bone_rt_panic", &[msg, file, line])?;
+                let col = self.const_i64(b, span.col as i64);
+                self.call_rt(b, "bone_rt_panic", &[msg, file, line, col])?;
                 b.ins().trap(cranelift_codegen::ir::TrapCode::user(1).unwrap());
                 self.terminated = true;
                 // unreachable value: need a value in a new block? trap terminates block;
@@ -360,7 +361,8 @@ impl<'a> FnGen<'a> {
                 self.terminated = false;
                 let file = self.string_ptr(b, &span.file)?;
                 let line = self.const_i64(b, span.line as i64);
-                self.call_rt(b, "bone_rt_panic", &[msg, file, line])?;
+                let col = self.const_i64(b, span.col as i64);
+                self.call_rt(b, "bone_rt_panic", &[msg, file, line, col])?;
                 b.ins().trap(cranelift_codegen::ir::TrapCode::user(1).unwrap());
                 b.switch_to_block(cont);
                 b.seal_block(cont);
@@ -1102,7 +1104,8 @@ impl<'a> FnGen<'a> {
             }
             (Type::StringT, "slice") => {
                 let vals = self.arg_vals(b, args)?;
-                self.call_rt(b, "bone_rt_str_slice", &[recv_v, vals[0], vals[1]])
+                let (file, line, col) = self.loc_vals(b, &span)?;
+                self.call_rt(b, "bone_rt_str_slice_loc", &[recv_v, vals[0], vals[1], file, line, col])
             }
             (Type::StringT, "chars") => {
                 let byte_len = self.call_rt(b, "bone_rt_str_len", &[recv_v])?;
@@ -1534,17 +1537,19 @@ impl<'a> FnGen<'a> {
             }
             "set" => {
                 let vals = self.arg_vals(b, args)?;
-                self.vec_set_inline(b, recv_v, vals[0], vals[1], false)?;
+                self.vec_set_inline_loc(b, recv_v, vals[0], vals[1], false, Some(&span))?;
                 Ok(self.const_i64(b, 0))
             }
             "insert" => {
                 let vals = self.arg_vals(b, args)?;
-                self.call_rt(b, "bone_rt_vec_insert", &[recv_v, vals[0], vals[1]])?;
+                let (file, line, col) = self.loc_vals(b, &span)?;
+                self.call_rt(b, "bone_rt_vec_insert_loc", &[recv_v, vals[0], vals[1], file, line, col])?;
                 Ok(self.const_i64(b, 0))
             }
             "remove" => {
                 let vals = self.arg_vals(b, args)?;
-                self.call_rt(b, "bone_rt_vec_remove", &[recv_v, vals[0]])
+                let (file, line, col) = self.loc_vals(b, &span)?;
+                self.call_rt(b, "bone_rt_vec_remove_loc", &[recv_v, vals[0], file, line, col])
             }
             "contains" => {
                 let vals = self.arg_vals(b, args)?;
@@ -1587,7 +1592,8 @@ impl<'a> FnGen<'a> {
             }
             "slice" => {
                 let vals = self.arg_vals(b, args)?;
-                self.call_rt(b, "bone_rt_vec_slice", &[recv_v, vals[0], vals[1]])
+                let (file, line, col) = self.loc_vals(b, &span)?;
+                self.call_rt(b, "bone_rt_vec_slice_loc", &[recv_v, vals[0], vals[1], file, line, col])
             }
             "concat" => {
                 let vals = self.arg_vals(b, args)?;

@@ -18,7 +18,8 @@
  * MAP_NORESERVE bump arena at startup (lazy pages, ~no physical
  * RAM), for both the compiler and compiled programs. A small
  * RLIMIT_AS (e.g. 512 MB) makes that mmap fail and the process
- * exits 101 silently. The cap is therefore 32 GiB: arena fits,
+ * exits 101 (now with a real out-of-memory message, v0.4.1).
+ * The cap is therefore 32 GiB: arena fits,
  * runaway reservations beyond it still fail. Physical memory is
  * bounded by the function memory limit + timeouts.
  *

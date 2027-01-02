@@ -23,6 +23,24 @@ import lexer
 import loader
 import std.file
 
+fn report_errors(errs: Vec<diag.Diag>, json: Bool) -> Int:
+    if json:
+        let mut parts: Vec<String> = []
+        for d in errs:
+            parts.push(diag.to_json(d))
+        println("\{\"ok\":false,\"diagnostics\":[" + parts.join(",") + "]\}")
+    else:
+        let mut i = 0
+        while i < errs.len():
+            if i > 0:
+                eprintln("")
+            eprintln(diag.display(errs[i]))
+            i += 1
+        if errs.len() > 1:
+            eprintln("")
+            eprintln("{errs.len()} errors found")
+    return 1
+
 fn report_error(d: diag.Diag, json: Bool) -> Int:
     if json:
         println("\{\"ok\":false,\"diagnostics\":[{diag.to_json(d)}]\}")
@@ -101,9 +119,14 @@ fn main(args: Vec<String>) -> Int:
     if mode == "ast":
         println(loaded.arena.dump(loaded.root))
         return 0
-    let d = checker.check(loaded.arena, loaded.root)
-    if not diag.is_ok(d):
-        return report_error(d, json)
+    if mode == "check":
+        let errs = checker.check_multi(loaded.arena, loaded.root)
+        if errs.len() > 0:
+            return report_errors(errs, json)
+    else:
+        let d = checker.check(loaded.arena, loaded.root)
+        if not diag.is_ok(d):
+            return report_error(d, json)
     if mode == "build" or mode == "test":
         let result = codegen.compile(loaded.arena, loaded.root, mode == "test")
         if not diag.is_ok(result.diag):

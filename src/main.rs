@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const RUNTIME_C: &str = include_str!("../runtime/bone_runtime.c");
-const VERSION: &str = "bone 0.4.0-alpha";
+const VERSION: &str = "bone 0.4.1-alpha";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -161,7 +161,7 @@ struct BuildOpts {
 
 fn parse_build_opts(args: &[String]) -> Result<(BuildOpts, Vec<String>), Diagnostic> {
     let mut file: Option<PathBuf> = None;
-    let mut target = Target::LinuxX64;
+    let mut target = Target::host();
     let mut output = None;
     // Optimized by default: `bone build`/`run`/`test` use Cranelift
     // opt_level=speed unless --debug asks for opt_level=none.
@@ -419,8 +419,8 @@ fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
 
 fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
     let (opts, rest) = parse_build_opts(args)?;
-    if opts.target != Target::LinuxX64 {
-        return Err(err("bone run only runs the host target (linux x86_64 here); use bone build --target for cross-compile"));
+    if opts.target != Target::host() {
+        return Err(err("bone run only runs the host target; use bone build --target for cross-compile"));
     }
     let tmp = std::env::temp_dir().join(format!("bone-run-{}", std::process::id()));
     compile_and_link(&opts, Mode::Normal, &tmp)?;
@@ -433,10 +433,13 @@ fn cmd_check(args: &[String]) -> Result<i32, Diagnostic> {
     let json = args.iter().any(|a| a == "--json");
     let locked = args.iter().any(|a| a == "--locked");
     let positional = args.iter().find(|a| !a.starts_with("--")).cloned();
-    let result = (|| -> Result<(String, Vec<String>), Diagnostic> {
-        let (file, loaded) = match &positional {
+    // Load/parse errors are single (the parser stops at the first);
+    // checker errors collect up to 10 independent diagnostics, the
+    // same collector the LSP uses.
+    let loaded_result = (|| -> Result<(String, loader::Loaded), Diagnostic> {
+        match &positional {
             Some(p) if Path::new(p).is_file() => {
-                (p.clone(), load_for_file(Path::new(p), locked)?)
+                Ok((p.clone(), load_for_file(Path::new(p), locked)?))
             }
             _ => {
                 let mut opts = BuildOpts {
@@ -451,32 +454,48 @@ fn cmd_check(args: &[String]) -> Result<i32, Diagnostic> {
                 };
                 resolve_project(&mut opts)?;
                 let loaded = loader::load_with_deps(&opts.file, &opts.root_deps, &opts.deps)?;
-                (opts.file.display().to_string(), loaded)
+                Ok((opts.file.display().to_string(), loaded))
             }
-        };
-        let checked = checker::check(&loaded.program)?;
-        Ok((file, checked.warnings))
-    })();
-    match result {
-        Ok((file, warnings)) => {
-            if json {
-                println!("{{\"ok\":true,\"diagnostics\":[]}}");
-            } else {
-                for w in &warnings {
-                    eprintln!("warning: {}", w);
-                }
-                println!("{}: ok", file);
-            }
-            Ok(0)
         }
+    })();
+    let (file, loaded) = match loaded_result {
+        Ok(pair) => pair,
         Err(d) => {
             if json {
                 println!("{{\"ok\":false,\"diagnostics\":[{}]}}", d.to_json());
-                Ok(1)
-            } else {
-                Err(d)
+                return Ok(1);
             }
+            return Err(d);
         }
+    };
+    let (errors, checked, _panicked) = lsp::check_collecting(&loaded.program, true);
+    if errors.is_empty() {
+        if json {
+            println!("{{\"ok\":true,\"diagnostics\":[]}}");
+        } else {
+            if let Some(checked) = &checked {
+                for w in &checked.warnings {
+                    eprintln!("warning: {}", w);
+                }
+            }
+            println!("{}: ok", file);
+        }
+        Ok(0)
+    } else if json {
+        let diags = errors.iter().map(|d| d.to_json()).collect::<Vec<_>>().join(",");
+        println!("{{\"ok\":false,\"diagnostics\":[{}]}}", diags);
+        Ok(1)
+    } else {
+        for (i, d) in errors.iter().enumerate() {
+            if i > 0 {
+                eprintln!();
+            }
+            eprintln!("{}", d);
+        }
+        if errors.len() > 1 {
+            eprintln!("\n{} errors found", errors.len());
+        }
+        Ok(1)
     }
 }
 

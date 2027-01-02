@@ -1040,8 +1040,19 @@ impl CG:
         let mut label = self.str_lit_label(s)
         self.em.lea_rip(0, label, 1)
 
+    // Set (file, line, col) into arg regs starting at position k
+    // (regs rdi,rsi,rdx,rcx,r8,r9) for *_loc runtime calls.
+    // Clobbers rax only; earlier arg regs are untouched.
+    pub fn set_loc_args(mut self, idx: Int, k: Int):
+        let regs = [7, 6, 2, 1, 8, 9]
+        let n = self.arena.nodes[idx]
+        self.lea_str(n.file)
+        self.mov_rr(regs[k], 0)
+        self.mov_imm(regs[k + 1], n.line)
+        self.mov_imm(regs[k + 2], n.col)
+
     pub fn panic_at(mut self, idx: Int, msg: String):
-        // call rt_panic(msg, file, line); never returns
+        // call rt_panic(msg, file, line, col); never returns
         let n = self.arena.nodes[idx]
         self.lea_str(msg)
         self.push_rax()
@@ -1049,6 +1060,7 @@ impl CG:
         self.push_rax()
         self.mov_imm(0, n.line)
         self.mov_rr(2, 0)
+        self.mov_imm(1, n.col)
         self.em.pop_reg(6)
         self.em.pop_reg(7)
         self.call_label("fn_rt_panic")
@@ -3187,10 +3199,11 @@ impl CG:
             self.mov_rr(2, 0)
             self.em.pop_reg(6)
             self.em.pop_reg(7)
+            self.set_loc_args(idx, 3)
             if rt == "String":
-                self.call_label("fn_rt_str_slice")
+                self.call_label("fn_rt_str_slice_loc")
             else:
-                self.call_label("fn_rt_vec_slice")
+                self.call_label("fn_rt_vec_slice_loc")
             return rt
         if rt == "String":
             self.gen_expr(recv, rt)
@@ -3198,7 +3211,8 @@ impl CG:
             self.gen_expr(index, "Int")
             self.mov_rr(6, 0)
             self.em.pop_reg(7)
-            self.call_label("fn_rt_str_char_at")
+            self.set_loc_args(idx, 2)
+            self.call_label("fn_rt_str_char_at_loc")
             return "Char"
         if cg_head(rt) == "Map":
             self.gen_expr(recv, rt)
@@ -3242,7 +3256,8 @@ impl CG:
         self.gen_expr(index, "Int")
         self.mov_rr(6, 0)
         self.em.pop_reg(7)
-        self.call_label("fn_rt_vec_get")
+        self.set_loc_args(idx, 2)
+        self.call_label("fn_rt_vec_get_loc")
         return cg_elem(rt)
 
     pub fn test_rax_rcx(mut self):
@@ -3304,7 +3319,8 @@ impl CG:
             self.em.pop_reg(0)
             self.mov_rr(7, 1)
             self.mov_rr(6, 2)
-            self.call_label("fn_rt_panic_index")
+            self.set_loc_args(idx, 2)
+            self.call_label("fn_rt_panic_index_loc")
             self.em.label(ok)
             self.em.pop_reg(0)
             self.load_mem(0, 0, 16)
@@ -4457,6 +4473,7 @@ impl CG:
             self.lea_str(n.file)
             self.push_rax()
             self.mov_imm(2, n.line)
+            self.mov_imm(1, n.col)
             self.em.pop_reg(6)
             self.em.pop_reg(7)
             self.call_label("fn_rt_panic")
@@ -4477,6 +4494,7 @@ impl CG:
             self.lea_str(n.file)
             self.push_rax()
             self.mov_imm(2, n.line)
+            self.mov_imm(1, n.col)
             self.em.pop_reg(6)
             self.em.pop_reg(7)
             self.call_label("fn_rt_panic")
@@ -4812,7 +4830,8 @@ impl CG:
             if f == "slice":
                 self.gen_args_pushed(args, ["String", "Int", "Int"])
                 self.finish_call_args(3)
-                self.call_label("fn_rt_str_slice")
+                self.set_loc_args(idx, 3)
+                self.call_label("fn_rt_str_slice_loc")
                 return "String"
             if f == "parse_int":
                 self.gen_expr(self.kid(args[0], 0), "String")
@@ -5332,7 +5351,8 @@ impl CG:
         if f == "slice":
             self.gen_args_pushed(args, ["", "Int", "Int"])
             self.finish_call_args(3)
-            self.call_label("fn_rt_vec_slice")
+            self.set_loc_args(idx, 3)
+            self.call_label("fn_rt_vec_slice_loc")
             return ret
         if f == "take":
             self.gen_expr(self.kid(args[0], 0), "")
@@ -5657,7 +5677,8 @@ impl CG:
             self.mov_rr(2, 0)
             self.em.pop_reg(6)
             self.em.pop_reg(7)
-            self.call_label("fn_rt_str_slice")
+            self.set_loc_args(idx, 3)
+            self.call_label("fn_rt_str_slice_loc")
             return "String"
         if name == "repeat":
             self.gen_expr(recv, "String")
@@ -5687,7 +5708,8 @@ impl CG:
             self.gen_expr(self.kid(args[0], 0), "Int")
             self.mov_rr(6, 0)
             self.em.pop_reg(7)
-            self.call_label("fn_rt_str_char_at")
+            self.set_loc_args(idx, 2)
+            self.call_label("fn_rt_str_char_at_loc")
             return "Char"
         self.fail(idx, "String method '" + name + "' unsupported in Stage 2 backend")
         self.mov_imm(0, 0)
@@ -5736,7 +5758,8 @@ impl CG:
             self.mov_rr(2, 0)
             self.em.pop_reg(6)
             self.em.pop_reg(7)
-            self.call_label("fn_rt_vec_set")
+            self.set_loc_args(idx, 3)
+            self.call_label("fn_rt_vec_set_loc")
             self.mov_imm(0, 0)
             return "Unit"
         if name == "insert":
@@ -5748,7 +5771,8 @@ impl CG:
             self.mov_rr(2, 0)
             self.em.pop_reg(6)
             self.em.pop_reg(7)
-            self.call_label("fn_rt_vec_insert")
+            self.set_loc_args(idx, 3)
+            self.call_label("fn_rt_vec_insert_loc")
             self.mov_imm(0, 0)
             return "Unit"
         if name == "remove":
@@ -5757,7 +5781,8 @@ impl CG:
             self.gen_expr(self.kid(args[0], 0), "Int")
             self.mov_rr(6, 0)
             self.em.pop_reg(7)
-            self.call_label("fn_rt_vec_remove")
+            self.set_loc_args(idx, 2)
+            self.call_label("fn_rt_vec_remove_loc")
             return elem
         if name == "first" or name == "last":
             self.gen_expr(recv, rt)
@@ -5773,7 +5798,8 @@ impl CG:
             self.mov_rr(2, 0)
             self.em.pop_reg(6)
             self.em.pop_reg(7)
-            self.call_label("fn_rt_vec_slice")
+            self.set_loc_args(idx, 3)
+            self.call_label("fn_rt_vec_slice_loc")
             return rt
         if name == "concat":
             self.gen_expr(recv, rt)
@@ -5972,6 +5998,7 @@ impl CG:
             self.lea_str(n.file)
             self.push_rax()
             self.mov_imm(2, n.line)
+            self.mov_imm(1, n.col)
             self.em.pop_reg(6)
             self.em.pop_reg(7)
             if is_option:
@@ -6000,6 +6027,7 @@ impl CG:
             self.lea_str(n.file)
             self.push_rax()
             self.mov_imm(1, n.line)
+            self.mov_imm(8, n.col)
             self.em.pop_reg(2)
             self.em.pop_reg(6)
             self.em.pop_reg(7)
@@ -6958,7 +6986,7 @@ impl CG:
             self.cmp_imm(11, 10000)
             let ok = self.new_label("depth_ok")
             self.em.jcc_label(14, ok)
-            self.call_label("fn_rt_panic_depth")
+            self.panic_at(fidx, "stack overflow: recursion too deep (call depth limit 10000)")
             self.em.label(ok)
         self.sc_names = []
         self.sc_types = []

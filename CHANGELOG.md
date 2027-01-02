@@ -2,6 +2,52 @@
 
 All notable changes to Bone are documented here.
 
+## v0.4.1-alpha
+
+Error messages to Rust level, in both compilers (Stage 0 Rust and
+the Bone-written self-host), plus a real playground editor. Still
+early alpha, not production-ready.
+
+- **Source snippets**: compile errors now show the source line with
+  a caret underline at the span, then the hint:
+  `main.bone:3:13: error[E3101]: unknown name 'hreo'` followed by
+  `3 |     println(hreo)` / `  |             ^^^^`.
+  Tabs expand for alignment; lines over 100 chars are windowed
+  around the column with `...`.
+- **Did-you-mean**: typo suggestions (edit distance, only when
+  close) for unknown names/functions/variables, struct fields,
+  methods, module functions, named parameters, and enum variants.
+  JSON diagnostics gain a compatible `"suggestion"` field.
+- **Multi-error check**: `bone check` (text and `--json`) reports
+  up to 10 independent checker errors, like the LSP already did.
+  Parse/load errors still report the first one only.
+- **Panic locations**: bounds, overflow, division by zero, cast,
+  shift, stack-depth, unwrap/expect, assert, and user `panic(...)`
+  all print `panic: <msg> at <file>:<line>:<column>`, exit 101
+  unchanged, in both codegens/runtimes. Index panics previously had
+  no location at all. Hot paths unchanged: location-aware runtime
+  variants are only called on the slow/out-of-bounds path.
+- **Out-of-memory message**: the Bone runtime's arena-reservation
+  failure printed nothing (0-byte write) and exited 101; it now
+  prints a real `panic: out of memory (could not reserve the
+  16 GiB arena; ...)` message.
+- **Playground editor**: mobile-first editor + terminal layout with
+  line numbers, current-line highlight, and live syntax
+  highlighting (transparent textarea over a highlighted overlay);
+  surrounding text shrunk to one bar + one note line. Same API and
+  limits; embedded compiler re-embedded from the new fixed point.
+- **Phone (ARM64)**: `Target::host()` so `bone run`/`build` default
+  to ARM64 when the compiler itself runs on ARM64 (Termux). A static
+  aarch64-musl build of the compiler (4.0 MB) was verified under
+  qemu-aarch64 compiling `examples/player.bone` to a native ARM64
+  static-PIE that runs; on the phone it still needs Termux
+  `pkg install clang lld` (~65-110 MB download) because Stage 0
+  shells out to clang (runtime C) + ld.lld (link). The self-contained
+  Bone-written compiler remains x86_64-only until ARM64 codegen lands.
+- **Verification**: 298 tests, parity 180/180 across 60 files,
+  fixed point re-verified byte-identical (1,053,285 bytes,
+  SHA-256 `f880a2de2f9d756b22ae80d1cdc833d57bf066868176e78d505b144136b0959c`).
+
 ## v0.4.0-alpha
 
 Stage 2 self-hosting: codegen written in Bone, and the Bone-written

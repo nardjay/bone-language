@@ -5,7 +5,13 @@ in the spirit of Rust, built to compile **directly to native machine
 code** — no bytecode, no VM, no interpreter, no transpiling to another
 language.
 
-> **Status: Bone v0.4.0-alpha, early alpha.** New in v0.4.0-alpha:
+> **Status: Bone v0.4.1-alpha, early alpha.** New in v0.4.1-alpha:
+> Rust-level error messages in both compilers — source snippet with
+> caret underline, "did you mean" suggestions, up to 10 errors per
+> `bone check`, and runtime panics that carry `file:line:column`
+> (index panics included). The website playground got a real editor
+> (line numbers + syntax highlighting) with a terminal below.
+> Earlier v0.4.0-alpha:
 > **Stage 2 self-hosting** — codegen, x86_64 encoder + ELF writer, and
 > runtime written in Bone itself (`selfhost/`); the Bone-written
 > compiler compiles itself to a byte-identical fixed point on Linux
@@ -310,7 +316,7 @@ v0.3.1 counts were checked):
 
 | Layer | Command | Count |
 |---|---|---:|
-| Compiler test suite | `cargo test --release` | 282 tests (incl. Stage 2 fixed-point) |
+| Compiler test suite | `cargo test --release` | 298 tests (incl. Stage 2 fixed-point) |
 | C runtime smoke test | `runtime/test_main.c` (see `runtime/README.md`) | 203 checks |
 | Stage 0 / self-hosted parity | `python3 selfhost/parity.py` | 180/180 comparisons across 60 files |
 | Stage 2 examples vs Stage 0 | `python3 selfhost/stage2_test.py` | 11/11 match stdout + exit |
@@ -362,7 +368,7 @@ with `bone run examples/player.bone`.
 - [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) — published
   benchmarks vs Rust/C/Go/Python with methodology and caveats
   (sources + `run.py` in `benchmarks/`).
-- [`CHANGELOG.md`](CHANGELOG.md) — release notes (v0.4.0-alpha current;
+- [`CHANGELOG.md`](CHANGELOG.md) — release notes (v0.4.1-alpha current;
   v0.1.0 alpha relabel kept as history).
 - [`REVIEW-FIXES.md`](REVIEW-FIXES.md) — audit/review fix trail.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — how to build, test, and
@@ -403,8 +409,8 @@ Stage 0: compiler written in Rust + Cranelift (reference compiler and
 bootstrap seed). Stage 1 (done): frontend in Bone. **Stage 2 (done,
 v0.4.0-alpha): codegen, x86_64 encoder + ELF writer, and runtime in
 Bone; the Bone-written compiler compiles itself to a byte-identical
-fixed point** (993,797 bytes, SHA-256
-`09cafbd18d1a88f4908ca18163fbc41755214c553aee53b89014708fabe5c250`;
+fixed point** (1,053,285 bytes, SHA-256
+`f880a2de2f9d756b22ae80d1cdc833d57bf066868176e78d505b144136b0959c`;
 proof and limits in `selfhost/README.md`). Parity is **180/180
 comparisons across the documented test corpus (60 files)** — a finite
 corpus, so this does not establish complete compiler equivalence; the

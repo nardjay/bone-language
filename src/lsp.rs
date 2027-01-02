@@ -2034,7 +2034,7 @@ fn blank_error_site(program: &mut Program, err: &Diagnostic) -> bool {
 /// checker-panicked). The checked result comes from the final
 /// (possibly blanked) program, so expression types for unblanked
 /// code are available even when other statements have errors.
-fn check_collecting(
+pub(crate) fn check_collecting(
     program: &Program,
     collect_multiple: bool,
 ) -> (Vec<Diagnostic>, Option<checker::Checked>, bool) {

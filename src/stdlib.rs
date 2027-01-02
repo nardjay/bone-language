@@ -2,6 +2,38 @@ use crate::ast::*;
 use crate::checker::{future_type, std_handle_type, Checker, Resolved};
 use crate::diag::{BResult, Diagnostic};
 
+/// Built-in method names per receiver type, for did-you-mean
+/// suggestions on unknown-method errors. Keep in step with the
+/// match in `builtin_method` below and the Bone checker's table.
+pub(crate) fn builtin_method_names(rt: &Type) -> &'static [&'static str] {
+    match rt {
+        Type::StringT => &[
+            "len", "char_count", "upper", "lower", "trim", "contains", "starts_with",
+            "ends_with", "replace", "split", "repeat", "index_of", "slice", "chars",
+            "to_int", "to_float", "as_ptr",
+        ],
+        Type::VecT(_) | Type::Slice(_) => &[
+            "len", "is_empty", "push", "reserve", "capacity", "pop", "first", "last",
+            "get", "set", "insert", "remove", "contains", "index_of", "reverse",
+            "sort", "clear", "slice", "concat", "join", "sum", "min", "max", "map",
+            "filter", "find", "any", "all", "fold", "enumerate",
+        ],
+        Type::Array(_, _) => &["len", "is_empty"],
+        Type::MapT(_, _) => &[
+            "len", "is_empty", "get", "get_or", "has", "set", "insert", "remove",
+            "keys", "values", "clear",
+        ],
+        Type::OptionT(_) => &["is_some", "is_none", "unwrap", "unwrap_or", "map"],
+        Type::ResultT(_, _) => &["is_ok", "is_err", "unwrap", "unwrap_or", "map"],
+        Type::Json => &[
+            "kind", "is_null", "is_bool", "is_int", "is_float", "is_string",
+            "is_array", "is_object", "as_int", "as_float", "as_bool", "as_string",
+            "get", "at", "len", "stringify",
+        ],
+        _ => &[],
+    }
+}
+
 impl Checker {
     fn arg_tys(&mut self, args: &[Arg], expected: &[Type], span: &crate::diag::Span, fname: &str) -> BResult<Vec<Type>> {
         if args.len() != expected.len() {

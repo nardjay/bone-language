@@ -1,6 +1,9 @@
 // Diagnostics for the Bone-written frontend (self-host Stage 1).
 // Mirrors src/diag.rs: file:line:column, error code, message, hint,
-// and the same JSON shape as `bone check --json`.
+// source snippet with caret underline, did-you-mean suggestion, and
+// the same JSON shape as `bone check --json`.
+
+import std.file
 
 pub struct Diag:
     pub file: String
@@ -9,13 +12,17 @@ pub struct Diag:
     pub code: String
     pub message: String
     pub hint: String
+    pub suggestion: String
 
 // The empty diagnostic (code == "") means "no error".
 pub fn ok_diag() -> Diag:
-    return Diag(file="", line=0, col=0, code="", message="", hint="")
+    return Diag(file="", line=0, col=0, code="", message="", hint="", suggestion="")
 
 pub fn make(file: String, line: Int, col: Int, code: String, message: String, hint: String) -> Diag:
-    return Diag(file=file, line=line, col=col, code=code, message=message, hint=hint)
+    return Diag(file=file, line=line, col=col, code=code, message=message, hint=hint, suggestion="")
+
+pub fn make_sugg(file: String, line: Int, col: Int, code: String, message: String, hint: String, suggestion: String) -> Diag:
+    return Diag(file=file, line=line, col=col, code=code, message=message, hint=hint, suggestion=suggestion)
 
 pub fn is_ok(d: Diag) -> Bool:
     return d.code == ""
@@ -46,10 +53,160 @@ pub fn json_escape(s: String) -> String:
 
 pub fn to_json(d: Diag) -> String:
     let hint_json = "null" if d.hint == "" else json_escape(d.hint)
-    return "\{\"file\":{json_escape(d.file)},\"line\":{d.line},\"column\":{d.col},\"code\":{json_escape(d.code)},\"message\":{json_escape(d.message)},\"hint\":{hint_json}\}"
+    let sugg_json = "null" if d.suggestion == "" else json_escape(d.suggestion)
+    return "\{\"file\":{json_escape(d.file)},\"line\":{d.line},\"column\":{d.col},\"code\":{json_escape(d.code)},\"message\":{json_escape(d.message)},\"hint\":{hint_json},\"suggestion\":{sugg_json}\}"
+
+// Levenshtein edit distance over chars (mirrors src/diag.rs).
+pub fn edit_distance(a: String, b: String) -> Int:
+    let mut prev: Vec<Int> = []
+    let mut j = 0
+    while j <= b.char_count():
+        prev.push(j)
+        j += 1
+    let mut i = 1
+    while i <= a.char_count():
+        let mut cur: Vec<Int> = [i]
+        let mut k = 1
+        while k <= b.char_count():
+            let cost = 0 if a[i - 1] == b[k - 1] else 1
+            let mut best = prev[k] + 1
+            if cur[k - 1] + 1 < best:
+                best = cur[k - 1] + 1
+            if prev[k - 1] + cost < best:
+                best = prev[k - 1] + cost
+            cur.push(best)
+            k += 1
+        prev = cur
+        i += 1
+    return prev[b.char_count()]
+
+// Closest candidate within typo distance (<=1 short, <=2 else),
+// alphabetical tie-break; "" when none. Mirrors src/diag.rs.
+pub fn did_you_mean(name: String, candidates: Vec<String>) -> String:
+    let limit = 1 if name.char_count() < 4 else 2
+    let mut best = ""
+    let mut best_d = 1000000
+    for cand in candidates:
+        if cand == name or cand == "":
+            continue
+        let d = edit_distance(name, cand)
+        if d == 0 or d > limit:
+            continue
+        if d < best_d or (d == best_d and cand < best):
+            best = cand
+            best_d = d
+    return best
+
+pub fn unknown_hint(suggestion: String, fallback: String) -> String:
+    if suggestion != "":
+        return "did you mean '" + suggestion + "'?"
+    return fallback
+
+fn is_token_char(ch: Char) -> Bool:
+    let c = ch.code()
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c > 127
+
+fn token_len(line: String, col: Int) -> Int:
+    let n = line.char_count()
+    if col < 1 or col > n:
+        return 1
+    let c = line[col - 1]
+    if is_token_char(c):
+        let mut len = 0
+        while col - 1 + len < n and is_token_char(line[col - 1 + len]):
+            len += 1
+        if len < 1:
+            return 1
+        return len
+    if c == '"':
+        let mut len = 1
+        while col - 1 + len < n:
+            if line[col - 1 + len] == '\\':
+                len += 2
+                continue
+            if line[col - 1 + len] == '"':
+                return len + 1
+            len += 1
+        if len < 1:
+            return 1
+        return len
+    return 1
+
+// Source snippet with caret underline; "" when unreadable.
+// Mirrors src/diag.rs snippet_from_line exactly.
+pub fn snippet_from_line(raw: String, line_no: Int, col_in: Int) -> String:
+    let total = raw.char_count()
+    let mut col = col_in
+    if col < 1:
+        col = 1
+    let underline = token_len(raw, col)
+    let max_len = 100
+    let mut start = 0
+    let mut end = total
+    let mut left_ellipsis = false
+    let mut right_ellipsis = false
+    if total > max_len:
+        start = col - 41
+        if start < 0:
+            start = 0
+        if start + max_len > total:
+            start = total - max_len
+        end = start + max_len
+        left_ellipsis = start > 0
+        right_ellipsis = end < total
+    let mut display = ""
+    if left_ellipsis:
+        display += "..."
+    let mut caret_pad = 3 if left_ellipsis else 0
+    let mut i = start
+    while i < end:
+        let ch = raw[i]
+        if ch == '\t':
+            display += "    "
+            if i + 1 < col:
+                caret_pad += 4
+        else:
+            display += ch.to_string()
+            if i + 1 < col:
+                caret_pad += 1
+        i += 1
+    if right_ellipsis:
+        display += "..."
+    // trim trailing spaces like Rust trim_end on the display line
+    while display.len() > 0 and (display.ends_with(" ") or display.ends_with("\t") or display.ends_with("\r")):
+        display = display.slice(0, display.len() - 1)
+    let gutter = line_no.to_string().len()
+    let mut pad = ""
+    let mut g = 0
+    while g < gutter:
+        pad += " "
+        g += 1
+    let mut caret = ""
+    let mut p = 0
+    while p < caret_pad:
+        caret += " "
+        p += 1
+    let mut carets = ""
+    let mut u = 0
+    while u < underline:
+        carets += "^"
+        u += 1
+    return "\n" + pad + " |\n" + line_no.to_string() + " | " + display + "\n" + pad + " | " + caret + carets
+
+pub fn snippet(d: Diag) -> String:
+    if d.line < 1 or d.file.starts_with("<"):
+        return ""
+    let src = file.read(d.file)
+    if src.is_err():
+        return ""
+    let lines = src.unwrap().split("\n")
+    if d.line > lines.len():
+        return ""
+    return snippet_from_line(lines[d.line - 1], d.line, d.col)
 
 pub fn display(d: Diag) -> String:
     let mut out = "{d.file}:{d.line}:{d.col}: error[{d.code}]: {d.message}"
+    out += snippet(d)
     if d.hint != "":
         out += "\n  hint: {d.hint}"
     return out

@@ -3,7 +3,7 @@
 How a `.bone` file becomes a native executable, which source file owns
 each stage, and where the self-hosted Stage 2 compiler, diagnostics,
 formatter, and audit command fit. Written from the implementation in
-`src/`, `runtime/`, and `selfhost/` at version `0.4.0-alpha`
+`src/`, `runtime/`, and `selfhost/` at version `0.4.1-alpha`
 (`VERSION` in `src/main.rs`). The binary contract between emitted code
 and the runtime is in [runtime-abi.md](runtime-abi.md).
 

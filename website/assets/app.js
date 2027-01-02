@@ -29,7 +29,7 @@
   var KEYWORDS = {};
   (
     "fn let mut const struct enum trait impl match if elif else " +
-    "while for loop in return break continue import pub as unsafe " +
+    "while for loop in return break continue import pub as unsafe and or not " +
     "extern comptime macro true false self Self type where async await"
   )
     .split(" ")
@@ -234,6 +234,9 @@
     }
     return out;
   }
+
+  /* Exposed for the playground editor overlay. */
+  if (typeof window !== "undefined") window.BoneHighlight = highlightBone;
 
   function initHighlighting() {
     var blocks = document.querySelectorAll(

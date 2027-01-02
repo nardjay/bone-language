@@ -1,4 +1,4 @@
-# The Bone Language — v0.4.0 (alpha)
+# The Bone Language — v0.4.1 (alpha)
 
 Every example in this file is runnable with `bone run file.bone` unless noted.
 Honest limits are at the end; see also `FEATURES.md`.
@@ -141,7 +141,10 @@ fn main():
 ```
 
 No exceptions. Runtime safety failures (overflow, bounds, div-by-zero,
-bad cast) panic with `panic: <msg> at <file>:<line>` and exit code 101.
+bad cast) panic with `panic: <msg> at <file>:<line>:<column>` and exit
+code 101. Compile errors show the source line with a caret underline
+and, for typos, a "did you mean ...?" suggestion; `bone check` reports
+up to 10 independent errors at once (parse errors report the first).
 
 ## 6. Collections and strings
 

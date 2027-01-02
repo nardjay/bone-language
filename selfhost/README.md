@@ -40,8 +40,8 @@ cmp /tmp/bone-frontend2 /tmp/bone-stage3                 # identical
 ```
 
 Verified 2027-01-02: `bone-frontend2` and `bone-stage3` are
-byte-identical, 993,797 bytes, SHA-256
-`09cafbd18d1a88f4908ca18163fbc41755214c553aee53b89014708fabe5c250`.
+byte-identical, 1,053,285 bytes, SHA-256
+`f880a2de2f9d756b22ae80d1cdc833d57bf066868176e78d505b144136b0959c`.
 `tests/stage2.rs` repeats this chain in `cargo test --release`.
 
 

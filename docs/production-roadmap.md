@@ -1,7 +1,7 @@
 # Bone — production roadmap
 
 What Bone still needs before anyone should call it production-ready.
-Current state: **v0.4.0-alpha** — early alpha, experimental; syntax,
+Current state: **v0.4.1-alpha** — early alpha, experimental; syntax,
 stdlib, and behavior may still change. This file is the honest gap
 list, not a schedule. Nothing here is promised for a specific version.
 

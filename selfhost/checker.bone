@@ -89,6 +89,7 @@ import diag
 struct Chk:
     pub arena: ast.Arena
     pub err: diag.Diag
+    pub errs: Vec<diag.Diag>
     pub fns: Map<String, Int>
     pub fn_list: Vec<Int>
     pub types: Map<String, Int>
@@ -442,18 +443,63 @@ impl Chk:
         return not diag.is_ok(self.err)
 
     pub fn fail(mut self, idx: Int, code: String, message: String, hint: String) -> String:
-        // First error wins; later failures are dropped so checking
-        // can continue permissively without cascading.
+        return self.fail_sugg(idx, code, message, hint, "")
+
+    pub fn fail_sugg(mut self, idx: Int, code: String, message: String, hint: String, suggestion: String) -> String:
+        // Collect up to 10 independent errors (like the LSP / Rust
+        // CLI). The first error is also self.err. Cascade noise
+        // mentioning the internal Unknown type is dropped after the
+        // first, as are exact duplicates.
+        let mut file = ""
+        let mut line = 0
+        let mut col = 0
+        if idx >= 0 and idx < self.arena.nodes.len():
+            file = self.arena.nodes[idx].file
+            line = self.arena.nodes[idx].line
+            col = self.arena.nodes[idx].col
+        let d = diag.make_sugg(file, line, col, code, message, hint, suggestion)
         if diag.is_ok(self.err):
-            let mut file = ""
-            let mut line = 0
-            let mut col = 0
-            if idx >= 0 and idx < self.arena.nodes.len():
-                file = self.arena.nodes[idx].file
-                line = self.arena.nodes[idx].line
-                col = self.arena.nodes[idx].col
-            self.err = diag.make(file, line, col, code, message, hint)
+            self.err = d
+            self.errs.push(d)
+        elif self.errs.len() < 10 and not message.contains("Unknown"):
+            let mut dup = false
+            for e in self.errs:
+                if e.file == file and e.line == line and e.col == col and e.code == code and e.message == message:
+                    dup = true
+            if not dup:
+                self.errs.push(d)
         return "Unknown"
+
+    // Did-you-mean over visible names: locals + functions + consts.
+    pub fn suggest_visible(mut self, name: String) -> String:
+        let mut cands: Vec<String> = []
+        for n in self.sc_names:
+            cands.push(n)
+        for f in self.fn_list:
+            cands.push(self.name_of(f))
+        for c in self.const_list:
+            cands.push(self.name_of(c))
+        return diag.did_you_mean(name, cands)
+
+    pub fn suggest_method(mut self, head: String, name: String) -> String:
+        let mut cands: Vec<String> = []
+        if head == "String":
+            cands = ["len", "char_count", "upper", "lower", "trim", "contains", "starts_with", "ends_with", "index_of", "slice", "replace", "split", "repeat", "to_int", "to_float", "chars", "bytes", "to_string"]
+        elif head == "Vec":
+            cands = ["len", "push", "pop", "get", "set", "insert", "remove", "contains", "index_of", "reverse", "sort", "clear", "slice", "concat", "join", "first", "last", "map", "filter", "fold", "sum", "min", "max"]
+        elif head == "Map":
+            cands = ["len", "get", "set", "has", "remove", "keys", "values", "clear"]
+        elif head == "Option":
+            cands = ["is_some", "is_none", "unwrap", "unwrap_or", "map"]
+        elif head == "Result":
+            cands = ["is_ok", "is_err", "unwrap", "unwrap_or", "map"]
+        elif head == "Char":
+            cands = ["code", "to_string"]
+        for key in self.methods.keys():
+            let parts = key.split("\n")
+            if parts.len() == 2 and (parts[0] == head or chk_head(parts[0]) == head):
+                cands.push(parts[1])
+        return diag.did_you_mean(name, cands)
 
     pub fn push_scope(mut self):
         self.sc_marks.push(self.sc_names.len())
@@ -1531,7 +1577,8 @@ impl Chk:
                 return out
             i += 1
         self.res_status = "error"
-        self.fail(idx, "E3024", "enum " + chk_display(canon) + " has no variant '" + last + "'", "variants are: " + chk_join(variant_names, ", "))
+        let sugg = diag.did_you_mean(last, variant_names)
+        self.fail_sugg(idx, "E3024", "enum " + chk_display(canon) + " has no variant '" + last + "'", diag.unknown_hint(sugg, "variants are: " + chk_join(variant_names, ", ")), sugg)
         return empty
 
     pub fn bind_pattern(mut self, idx: Int, ty: String, mutable: Bool, declare: Bool):
@@ -1718,7 +1765,8 @@ impl Chk:
                     let raw = "Unknown" if fty < 0 else self.type_of_node(fty, module, generics)
                     return self.subst_generics(raw, generics, args)
                 i += 1
-            return self.fail(idx, "E3023", "struct " + chk_display(head) + " has no field '" + field + "'", "fields are: " + chk_join(field_names, ", "))
+            let sugg = diag.did_you_mean(field, field_names)
+            return self.fail_sugg(idx, "E3023", "struct " + chk_display(head) + " has no field '" + field + "'", diag.unknown_hint(sugg, "fields are: " + chk_join(field_names, ", ")), sugg)
         if decl >= 0 and self.kind(decl) == "enum":
             return self.fail(idx, "E3023", "enum " + chk_display(head) + " has no field '" + field + "' - use match to read variants", "")
         if head == "(":
@@ -2035,7 +2083,8 @@ impl Chk:
             return self.fail(idx, "E3115", "fn '" + name + "' is ambiguous: it is defined in " + self.res_mods, "qualify it with its module, like " + chk_last_seg(self.res_mods.split(", ")[0]) + "." + name + "(...)")
         if self.res_status == "private":
             return self.fail(idx, "E3115", "fn " + name + " is private to module " + self.res_mods, "mark it pub fn in its file")
-        return self.fail(idx, "E3101", "unknown name '" + name + "'", "check the spelling, or declare it with let first")
+        let sugg = self.suggest_visible(name)
+        return self.fail_sugg(idx, "E3101", "unknown name '" + name + "'", diag.unknown_hint(sugg, "check the spelling, or declare it with let first"), sugg)
 
     pub fn expr_field(mut self, idx: Int, expected: String) -> String:
         let recv = self.kid(idx, 0)
@@ -2263,7 +2312,11 @@ impl Chk:
                         known = true
                 if not known:
                     self.check_arg_exprs(args)
-                    return self.fail(a, "E3113", self.name_of(fn_idx) + " has no parameter named '" + aname + "'", "")
+                    let mut cands: Vec<String> = []
+                    for p in params:
+                        cands.push(self.param_base_name(p))
+                    let sugg = diag.did_you_mean(aname, cands)
+                    return self.fail_sugg(a, "E3113", self.name_of(fn_idx) + " has no parameter named '" + aname + "'", diag.unknown_hint(sugg, ""), sugg)
         self.infer_reset(generics)
         if impl_generics.len() > 0 and recv_type != "":
             let recv_args = chk_type_args(chk_strip_ref(recv_type))
@@ -2381,7 +2434,8 @@ impl Chk:
                 if field_idx < 0:
                     self.expr(value, "")
                     self.infer_done()
-                    return self.fail(value, "E3119", "struct " + chk_display(canon) + " has no field '" + aname + "'", "fields are: " + chk_join(field_names, ", "))
+                    let sugg = diag.did_you_mean(aname, field_names)
+                    return self.fail_sugg(value, "E3119", "struct " + chk_display(canon) + " has no field '" + aname + "'", diag.unknown_hint(sugg, "fields are: " + chk_join(field_names, ", ")), sugg)
                 if module != self.cur_module and module != "" and not self.is_pub(field_idx):
                     self.expr(value, "")
                     self.infer_done()
@@ -2595,7 +2649,8 @@ impl Chk:
             if local != "":
                 return self.closure_call(idx, local, args)
             self.check_arg_exprs(args)
-            return self.fail(idx, "E3117", "unknown function '" + name + "'", "check the spelling, or define it with fn")
+            let sugg = self.suggest_visible(name)
+            return self.fail_sugg(idx, "E3117", "unknown function '" + name + "'", diag.unknown_hint(sugg, "check the spelling, or define it with fn"), sugg)
         if self.kind(callee) == "field":
             let segments = self.flatten_path(callee)
             if segments.len() >= 1 and self.lookup_idx(segments[0]) < 0:
@@ -2732,7 +2787,8 @@ impl Chk:
                 self.builtin_args(idx, name, args, ["Int", "Int"])
             return "Vec<Int>"
         self.check_arg_exprs(args)
-        return self.fail(idx, "E3117", "unknown function '" + name + "'", "")
+        let sugg = self.suggest_visible(name)
+        return self.fail_sugg(idx, "E3117", "unknown function '" + name + "'", diag.unknown_hint(sugg, "check the spelling, or define it with fn"), sugg)
 
     pub fn std_call(mut self, idx: Int, canon: String, args: Vec<Int>, expected: String) -> String:
         // canon is like "math.max" (std module + function).
@@ -3177,7 +3233,12 @@ impl Chk:
                 let f = self.fns.get(target + "\n" + name).unwrap_or(-1)
                 if f < 0:
                     self.check_arg_exprs(args)
-                    return self.fail(idx, "E3117", "module " + target + " has no function '" + name + "'", "check the spelling, or define it with pub fn in that module")
+                    let mut cands: Vec<String> = []
+                    for cand_fn in self.fn_list:
+                        if self.module_of(cand_fn) == target:
+                            cands.push(self.name_of(cand_fn))
+                    let sugg = diag.did_you_mean(name, cands)
+                    return self.fail_sugg(idx, "E3117", "module " + target + " has no function '" + name + "'", diag.unknown_hint(sugg, "check the spelling, or define it with pub fn in that module"), sugg)
                 if target != self.cur_module and target != "" and not self.is_pub(f):
                     self.check_arg_exprs(args)
                     return self.fail(idx, "E3115", "fn " + name + " is private to module " + target, "mark it pub fn in its file")
@@ -3220,7 +3281,8 @@ impl Chk:
         // Json/Int/Float tables are intentionally partial here).
         if ["String", "Vec", "Map", "Option", "Result", "Char"].contains(head):
             self.check_arg_exprs(args)
-            return self.fail(idx, "E3122", chk_display(base) + " has no method '" + name + "'", "check the spelling, or define it in an impl block")
+            let sugg = self.suggest_method(head, name)
+            return self.fail_sugg(idx, "E3122", chk_display(base) + " has no method '" + name + "'", diag.unknown_hint(sugg, "check the spelling, or define it in an impl block"), sugg)
         self.check_arg_exprs(args)
         return "Unknown"
 
@@ -3701,7 +3763,8 @@ impl Chk:
             let name = self.name_of(target)
             let i = self.lookup_idx(name)
             if i < 0:
-                return self.fail(target, "E3018", "unknown variable '" + name + "'", "declare it first with let or let mut")
+                let sugg = self.suggest_visible(name)
+                return self.fail_sugg(target, "E3018", "unknown variable '" + name + "'", diag.unknown_hint(sugg, "declare it first with let or let mut"), sugg)
             if not self.sc_mut[i]:
                 self.fail(target, "E3019", "'" + name + "' is immutable and cannot be assigned", "declare it as let mut " + name + " = ... if it must change")
             return self.sc_types[i]
@@ -3786,20 +3849,24 @@ impl Chk:
         self.generics = []
 
     pub fn check_bodies(mut self):
+        // Keep going after errors so the CLI can report up to 10
+        // independent diagnostics; fail() filters cascades.
         for f in self.fn_list:
             self.check_fn_body(f, "", [])
-            if self.failed():
-                return
         let mut i = 0
         while i < self.bodies.len():
             self.check_fn_body(self.bodies[i], self.body_self[i], chk_from_csv(self.body_extra[i]))
-            if self.failed():
-                return
             i += 1
 
 pub fn check(arena: ast.Arena, root: Int) -> diag.Diag:
-    let mut c = Chk(arena=arena, err=diag.ok_diag(), fns={}, fn_list=[], types={}, type_list=[], traits={}, trait_list=[], methods={}, method_extra={}, method_impl_generics={}, consts={}, const_list=[], const_types={}, const_busy=[], macros={}, externs={}, extern_list=[], impl_list=[], fn_module_override={}, known_modules=[], imp_from=[], imp_qual=[], imp_target=[], std_from=[], std_alias=[], std_mod=[], trait_impls=[], bodies=[], body_self=[], body_extra=[], sc_names=[], sc_types=[], sc_mut=[], sc_marks=[], cur_module="", cur_ret="Unit", cur_fn="", cur_async=false, generics=[], loop_labels=[], unsafe_depth=0, res_status="", res_mods="", res_canon="", infer_names=[], infer_vals=[], infer_stack_names=[], infer_stack_vals=[], covered_list=[])
+    let errs = check_multi(arena, root)
+    if errs.len() == 0:
+        return diag.ok_diag()
+    return errs[0]
+
+pub fn check_multi(arena: ast.Arena, root: Int) -> Vec<diag.Diag>:
+    let mut c = Chk(arena=arena, err=diag.ok_diag(), errs=[], fns={}, fn_list=[], types={}, type_list=[], traits={}, trait_list=[], methods={}, method_extra={}, method_impl_generics={}, consts={}, const_list=[], const_types={}, const_busy=[], macros={}, externs={}, extern_list=[], impl_list=[], fn_module_override={}, known_modules=[], imp_from=[], imp_qual=[], imp_target=[], std_from=[], std_alias=[], std_mod=[], trait_impls=[], bodies=[], body_self=[], body_extra=[], sc_names=[], sc_types=[], sc_mut=[], sc_marks=[], cur_module="", cur_ret="Unit", cur_fn="", cur_async=false, generics=[], loop_labels=[], unsafe_depth=0, res_status="", res_mods="", res_canon="", infer_names=[], infer_vals=[], infer_stack_names=[], infer_stack_vals=[], covered_list=[])
     c.collect(root)
     if diag.is_ok(c.err):
         c.check_bodies()
-    return c.err
+    return c.errs

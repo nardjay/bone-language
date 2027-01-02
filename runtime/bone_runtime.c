@@ -146,7 +146,7 @@ int64_t  bone_rt_main(int64_t argc, char **argv);
 int64_t  bone_rt_alloc(int64_t size);
 int64_t  bone_rt_free(int64_t ptr);
 BONE_NORETURN void bone_rt_exit(int64_t code);
-BONE_NORETURN void bone_rt_panic(int64_t msg, int64_t file, int64_t line);
+BONE_NORETURN void bone_rt_panic(int64_t msg, int64_t file, int64_t line, int64_t col);
 BONE_NORETURN void bone_rt_panic_cstr(const char *msg);
 
 int64_t  bone_rt_str_from_cstr(const char *s);
@@ -158,6 +158,8 @@ int64_t  bone_rt_str_eq(int64_t a, int64_t b);
 int64_t  bone_rt_str_cmp(int64_t a, int64_t b);
 int64_t  bone_rt_str_data(int64_t s);
 int64_t  bone_rt_str_char_at(int64_t s, int64_t idx);
+int64_t  bone_rt_str_char_at_loc(int64_t s, int64_t idx, int64_t file, int64_t line, int64_t col);
+int64_t  bone_rt_str_slice_loc(int64_t s, int64_t start, int64_t end, int64_t file, int64_t line, int64_t col);
 int64_t  bone_rt_str_slice(int64_t s, int64_t start, int64_t end);
 int64_t  bone_rt_str_upper(int64_t s);
 int64_t  bone_rt_str_lower(int64_t s);
@@ -192,6 +194,11 @@ int64_t  bone_rt_vec_push(int64_t vec, int64_t val);
 int64_t  bone_rt_vec_pop(int64_t vec);
 int64_t  bone_rt_vec_len(int64_t vec);
 int64_t  bone_rt_vec_get(int64_t vec, int64_t idx);
+int64_t  bone_rt_vec_get_loc(int64_t vec, int64_t idx, int64_t file, int64_t line, int64_t col);
+int64_t  bone_rt_vec_set_loc(int64_t vec, int64_t idx, int64_t val, int64_t file, int64_t line, int64_t col);
+int64_t  bone_rt_vec_slice_loc(int64_t vec, int64_t start, int64_t end, int64_t file, int64_t line, int64_t col);
+int64_t  bone_rt_vec_remove_loc(int64_t vec, int64_t idx, int64_t file, int64_t line, int64_t col);
+int64_t  bone_rt_vec_insert_loc(int64_t vec, int64_t idx, int64_t val, int64_t file, int64_t line, int64_t col);
 int64_t  bone_rt_vec_set(int64_t vec, int64_t idx, int64_t val);
 int64_t  bone_rt_vec_contains_int(int64_t vec, int64_t val);
 int64_t  bone_rt_vec_contains_str(int64_t vec, int64_t val);
@@ -871,7 +878,7 @@ BONE_NORETURN void bone_rt_panic_cstr(const char *msg) {
     rt_os_exit(101);
 }
 
-BONE_NORETURN void bone_rt_panic(int64_t msg, int64_t file, int64_t line) {
+BONE_NORETURN void bone_rt_panic(int64_t msg, int64_t file, int64_t line, int64_t col) {
     (void)rt_lock_try(&g_print_lock);
     BoneString *m = (BoneString *)(intptr_t)msg;
     BoneString *f = (BoneString *)(intptr_t)file;
@@ -883,6 +890,29 @@ BONE_NORETURN void bone_rt_panic(int64_t msg, int64_t file, int64_t line) {
     else   rt_write_cstr(2, "(unknown)");
     rt_write_cstr(2, ":");
     rt_write_i64_stderr(line);
+    rt_write_cstr(2, ":");
+    rt_write_i64_stderr(col);
+    rt_write_cstr(2, "\n");
+    rt_os_exit(101);
+}
+
+BONE_NORETURN static void rt_panic_index_loc(int64_t idx, int64_t len,
+                                             int64_t file, int64_t line,
+                                             int64_t col) {
+    (void)rt_lock_try(&g_print_lock);
+    rt_write_cstr(2, "panic: index out of bounds: index ");
+    rt_write_i64_stderr(idx);
+    rt_write_cstr(2, ", length ");
+    rt_write_i64_stderr(len);
+    if (file) {
+        BoneString *f = (BoneString *)(intptr_t)file;
+        rt_write_cstr(2, " at ");
+        rt_write_all(2, f->data, f->len);
+        rt_write_cstr(2, ":");
+        rt_write_i64_stderr(line);
+        rt_write_cstr(2, ":");
+        rt_write_i64_stderr(col);
+    }
     rt_write_cstr(2, "\n");
     rt_os_exit(101);
 }
@@ -1467,6 +1497,32 @@ int64_t bone_rt_str_char_at(int64_t s, int64_t idx) {
     rt_panic_index(idx, i);
 }
 
+int64_t bone_rt_str_char_at_loc(int64_t s, int64_t idx, int64_t file,
+                                int64_t line, int64_t col) {
+    BoneString *str = rt_as_str(s);
+    int64_t len = str ? str->len : 0;
+    if (idx < 0) rt_panic_index_loc(idx, len, file, line, col);
+    int64_t pos = 0, i = 0;
+    while (pos < len) {
+        int64_t adv;
+        int64_t cp = rt_utf8_decode(str->data, len, pos, &adv);
+        if (i == idx) return cp;
+        pos += adv;
+        i++;
+    }
+    rt_panic_index_loc(idx, i, file, line, col);
+}
+
+int64_t bone_rt_str_slice_loc(int64_t s, int64_t start, int64_t end,
+                              int64_t file, int64_t line, int64_t col) {
+    BoneString *str = rt_as_str(s);
+    int64_t len = str ? str->len : 0;
+    if (start < 0 || start > len) rt_panic_index_loc(start, len, file, line, col);
+    if (end < start || end > len) rt_panic_index_loc(end, len, file, line, col);
+    return bone_rt_str_from_bytes(
+        (int64_t)(intptr_t)(str ? str->data + start : ""), end - start);
+}
+
 /* Byte-index slice [start, end). Bounds-checked: any out-of-range
  * index or start > end panics (no silent clamping). May split a
  * UTF-8 sequence; that is the caller's responsibility. */
@@ -1794,6 +1850,21 @@ int64_t bone_rt_vec_set(int64_t vec, int64_t idx, int64_t val) {
     return vec;
 }
 
+int64_t bone_rt_vec_get_loc(int64_t vec, int64_t idx, int64_t file,
+                            int64_t line, int64_t col) {
+    BoneVec *v = rt_as_vec(vec);
+    if (idx < 0 || idx >= v->len) rt_panic_index_loc(idx, v->len, file, line, col);
+    return v->items[idx];
+}
+
+int64_t bone_rt_vec_set_loc(int64_t vec, int64_t idx, int64_t val,
+                            int64_t file, int64_t line, int64_t col) {
+    BoneVec *v = rt_as_vec(vec);
+    if (idx < 0 || idx >= v->len) rt_panic_index_loc(idx, v->len, file, line, col);
+    v->items[idx] = val;
+    return vec;
+}
+
 int64_t bone_rt_vec_index_of_int(int64_t vec, int64_t val) {
     BoneVec *v = rt_as_vec(vec);
     for (int64_t i = 0; i < v->len; i++)
@@ -1837,6 +1908,18 @@ int64_t bone_rt_vec_slice(int64_t vec, int64_t start, int64_t end) {
     return out;
 }
 
+int64_t bone_rt_vec_slice_loc(int64_t vec, int64_t start, int64_t end,
+                              int64_t file, int64_t line, int64_t col) {
+    BoneVec *v = rt_as_vec(vec);
+    if (start < 0 || start > v->len) rt_panic_index_loc(start, v->len, file, line, col);
+    if (end < start || end > v->len) rt_panic_index_loc(end, v->len, file, line, col);
+    int64_t out = bone_rt_vec_new(end - start);
+    BoneVec *o = rt_as_vec(out);
+    o->len = end - start;
+    if (o->len) memcpy(o->items, v->items + start, (size_t)o->len * 8);
+    return out;
+}
+
 int64_t bone_rt_vec_concat(int64_t a, int64_t b) {
     BoneVec *x = rt_as_vec(a), *y = rt_as_vec(b);
     int64_t xl = x ? x->len : 0, yl = y ? y->len : 0;
@@ -1865,6 +1948,31 @@ int64_t bone_rt_vec_remove(int64_t vec, int64_t idx) {
 int64_t bone_rt_vec_insert(int64_t vec, int64_t idx, int64_t val) {
     BoneVec *v = rt_as_vec(vec);
     if (idx < 0 || idx > v->len) rt_panic_index(idx, v->len);
+    rt_vec_reserve(v, v->len + 1);
+    if (idx < v->len)
+        memmove(v->items + idx + 1, v->items + idx,
+                (size_t)(v->len - idx) * 8);
+    v->items[idx] = val;
+    v->len++;
+    return vec;
+}
+
+int64_t bone_rt_vec_remove_loc(int64_t vec, int64_t idx, int64_t file,
+                               int64_t line, int64_t col) {
+    BoneVec *v = rt_as_vec(vec);
+    if (idx < 0 || idx >= v->len) rt_panic_index_loc(idx, v->len, file, line, col);
+    int64_t val = v->items[idx];
+    if (idx + 1 < v->len)
+        memmove(v->items + idx, v->items + idx + 1,
+                (size_t)(v->len - idx - 1) * 8);
+    v->len--;
+    return val;
+}
+
+int64_t bone_rt_vec_insert_loc(int64_t vec, int64_t idx, int64_t val,
+                               int64_t file, int64_t line, int64_t col) {
+    BoneVec *v = rt_as_vec(vec);
+    if (idx < 0 || idx > v->len) rt_panic_index_loc(idx, v->len, file, line, col);
     rt_vec_reserve(v, v->len + 1);
     if (idx < v->len)
         memmove(v->items + idx + 1, v->items + idx,
@@ -3739,7 +3847,7 @@ int64_t bone_rt_thread_spawn(int64_t closure) {
         rt_sb_put_cstr(&sb, "thread.spawn unavailable: ");
         rt_sb_put_cstr(&sb, err);
         int64_t msg = rt_sb_finish(&sb);
-        bone_rt_panic(msg, bone_rt_str_from_cstr("std.thread"), 0);
+        bone_rt_panic(msg, bone_rt_str_from_cstr("std.thread"), 0, 0);
     }
     t->depth_idx = rt_thread_register(0, 0);
     if (t->depth_idx < 0)
@@ -3823,7 +3931,7 @@ static RtChannel *rt_as_channel(int64_t v, const char *what) {
         rt_sb_put_cstr(&sb, what);
         rt_sb_put_cstr(&sb, " needs a Channel from thread.channel");
         int64_t msg = rt_sb_finish(&sb);
-        bone_rt_panic(msg, bone_rt_str_from_cstr("std.thread"), 0);
+        bone_rt_panic(msg, bone_rt_str_from_cstr("std.thread"), 0, 0);
     }
     return ch;
 }
@@ -3845,7 +3953,7 @@ static void rt_channel_ensure_sem(RtChannel *ch) {
         rt_sb_put_cstr(&sb, "channel unavailable: ");
         rt_sb_put_cstr(&sb, err);
         int64_t msg = rt_sb_finish(&sb);
-        bone_rt_panic(msg, bone_rt_str_from_cstr("std.thread"), 0);
+        bone_rt_panic(msg, bone_rt_str_from_cstr("std.thread"), 0, 0);
     }
     ch->win_sem = p_CreateSemaphoreA(0, 0, 0x7fffffff, 0);
     if (!ch->win_sem)
@@ -3978,7 +4086,7 @@ static RtMutex *rt_as_mutex(int64_t v, const char *what) {
         rt_sb_put_cstr(&sb, what);
         rt_sb_put_cstr(&sb, " needs a Mutex from thread.mutex_new");
         int64_t msg = rt_sb_finish(&sb);
-        bone_rt_panic(msg, bone_rt_str_from_cstr("std.thread"), 0);
+        bone_rt_panic(msg, bone_rt_str_from_cstr("std.thread"), 0, 0);
     }
     return m;
 }
@@ -4024,7 +4132,7 @@ static RtAtomic *rt_as_atomic(int64_t v, const char *what) {
         rt_sb_put_cstr(&sb, what);
         rt_sb_put_cstr(&sb, " needs an Atomic from thread.atomic_new");
         int64_t msg = rt_sb_finish(&sb);
-        bone_rt_panic(msg, bone_rt_str_from_cstr("std.thread"), 0);
+        bone_rt_panic(msg, bone_rt_str_from_cstr("std.thread"), 0, 0);
     }
     return a;
 }

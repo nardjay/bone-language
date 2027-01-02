@@ -219,11 +219,12 @@ impl<'a> FnGen<'a> {
                                 let one = self.const_i64(b, 1);
                                 hi_v = b.ins().iadd(hi_v, one);
                             }
-                            return self.call_rt(b, "bone_rt_vec_slice", &[coll, lo_v, hi_v]);
+                            let (file, line, col) = self.loc_vals(b, &e.span)?;
+                            return self.call_rt(b, "bone_rt_vec_slice_loc", &[coll, lo_v, hi_v, file, line, col]);
                         }
                         let proven = self.index_proven(recv, idx);
                         let i = self.expr(b, idx)?;
-                        self.vec_get_inline(b, coll, i, proven)
+                        self.vec_get_inline_loc(b, coll, i, proven, Some(&e.span))
                     }
                     Type::StringT => {
                         if let ExprKind::Range { lo, hi, inclusive } = &idx.kind {
@@ -233,10 +234,12 @@ impl<'a> FnGen<'a> {
                                 let one = self.const_i64(b, 1);
                                 hi_v = b.ins().iadd(hi_v, one);
                             }
-                            return self.call_rt(b, "bone_rt_str_slice", &[coll, lo_v, hi_v]);
+                            let (file, line, col) = self.loc_vals(b, &e.span)?;
+                            return self.call_rt(b, "bone_rt_str_slice_loc", &[coll, lo_v, hi_v, file, line, col]);
                         }
                         let i = self.expr(b, idx)?;
-                        self.call_rt(b, "bone_rt_str_char_at", &[coll, i])
+                        let (file, line, col) = self.loc_vals(b, &e.span)?;
+                        self.call_rt(b, "bone_rt_str_char_at_loc", &[coll, i, file, line, col])
                     }
                     Type::MapT(_, _) => {
                         let k = self.expr(b, idx)?;

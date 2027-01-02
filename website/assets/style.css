@@ -912,18 +912,66 @@ pre, .code-block, table { max-width: 100%; }
   body { font-size: 0.98rem; }
 }
 
-/* ---------- Playground ---------- */
-.pg-presets { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-4); }
-.pg-label { display: block; font-family: var(--font-mono); font-size: 0.85rem; color: var(--text-muted); margin-bottom: var(--space-2); }
-.pg-editor, .pg-output {
-  width: 100%; max-width: 100%; box-sizing: border-box;
-  background: var(--bg-code); color: var(--text);
-  border: 1px solid var(--border); border-radius: var(--radius-lg);
-  font-family: var(--font-mono); font-size: 0.92rem; line-height: 1.55;
-  padding: var(--space-4);
+/* ---------- Playground (editor + terminal, mobile-first) ---------- */
+.pg-page { display: flex; flex-direction: column; min-height: 100dvh; }
+.pg-main {
+  flex: 1; display: flex; flex-direction: column; gap: 0.5rem;
+  width: 100%; max-width: 72rem; margin: 0 auto; box-sizing: border-box;
+  padding: 0.5rem;
 }
-.pg-editor { resize: vertical; min-height: 16rem; white-space: pre; overflow-x: auto; }
-.pg-editor:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
-.pg-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); margin-block: var(--space-4); }
-.pg-status { color: var(--text-muted); font-size: 0.9rem; margin: 0; min-width: 0; overflow-wrap: break-word; }
-.pg-output { min-height: 6rem; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: hidden; margin: 0 0 var(--space-4); }
+.pg-bar { display: flex; align-items: center; gap: 0.5rem; }
+.pg-title { font-size: 1rem; margin: 0; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pg-select {
+  background: var(--surface); color: var(--text);
+  border: 1px solid var(--border-strong); border-radius: var(--radius);
+  font: inherit; font-size: 0.9rem; padding: 0.45rem 0.5rem; max-width: 9rem;
+}
+.pg-run { padding: 0.5rem 1.4rem; font-size: 1rem; }
+.pg-editor-wrap {
+  display: flex; flex: 1 1 auto; min-height: 52dvh;
+  background: var(--bg-code); border: 1px solid var(--border);
+  border-radius: var(--radius-lg); overflow: hidden;
+}
+.pg-gutter {
+  flex: 0 0 auto; overflow: hidden; text-align: right;
+  padding: 12px 8px 12px 10px; box-sizing: border-box;
+  background: var(--bg-raised); border-right: 1px solid var(--border);
+  color: var(--text-faint); font-family: var(--font-mono);
+  font-size: 16px; line-height: 24px; user-select: none;
+}
+.pg-gutter .pg-ln { display: block; height: 24px; }
+.pg-gutter .pg-ln-current { color: var(--accent); font-weight: 700; }
+.pg-code-area { position: relative; flex: 1 1 auto; min-width: 0; overflow: hidden; }
+.pg-linehl {
+  position: absolute; left: 0; right: 0; top: 0; height: 24px;
+  background: rgba(217, 179, 108, 0.08); pointer-events: none;
+}
+.pg-highlight, .pg-editor {
+  position: absolute; inset: 0; margin: 0; box-sizing: border-box;
+  padding: 12px; border: 0;
+  font-family: var(--font-mono); font-size: 16px; line-height: 24px;
+  tab-size: 4; white-space: pre; word-wrap: normal;
+}
+.pg-highlight { overflow: hidden; color: var(--text); pointer-events: none; }
+.pg-highlight code { font: inherit; }
+.pg-editor {
+  overflow: auto; resize: none; background: transparent;
+  color: transparent; caret-color: var(--accent);
+  -webkit-text-fill-color: transparent;
+}
+.pg-editor::selection { background: rgba(217, 179, 108, 0.35); }
+.pg-editor:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+.pg-terminal-bar {
+  display: flex; align-items: baseline; gap: 0.75rem;
+  font-family: var(--font-mono); font-size: 0.8rem; color: var(--text-muted);
+}
+.pg-status { flex: 1; min-width: 0; overflow-wrap: break-word; }
+.pg-output {
+  flex: 0 1 auto; min-height: 18dvh; max-height: 30dvh; overflow: auto;
+  margin: 0; box-sizing: border-box; padding: 12px;
+  background: #100f0d; color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--radius-lg);
+  font-family: var(--font-mono); font-size: 15px; line-height: 1.5;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.pg-note { margin: 0; font-size: 0.78rem; color: var(--text-faint); }

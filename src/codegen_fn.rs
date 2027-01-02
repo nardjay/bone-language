@@ -907,7 +907,7 @@ impl<'a> FnGen<'a> {
                 let i = self.expr(b, idx)?;
                 match rt {
                     Type::VecT(_) | Type::Slice(_) | Type::Array(_, _) => {
-                        self.vec_set_inline(b, coll, i, val, proven)?;
+                        self.vec_set_inline_loc(b, coll, i, val, proven, Some(&target.span))?;
                     }
                     Type::MapT(_, _) => {
                         self.call_rt(b, "bone_rt_map_set", &[coll, i, val])?;

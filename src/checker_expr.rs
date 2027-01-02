@@ -74,7 +74,7 @@ impl Checker {
                     FnLookup::NotFound => {}
                 }
                 Err(Diagnostic::new(e.span.clone(), "E3101", format!("unknown name '{}'", name))
-                    .hint("check the spelling, or declare it with let first"))
+                    .with_suggestion(self.suggest_visible(name), "check the spelling, or declare it with let first"))
             }
             ExprKind::Path(_) => Err(Diagnostic::new(e.span.clone(), "E3101", "unexpected path")),
             ExprKind::Binary(a, op, b) => {
@@ -648,8 +648,11 @@ impl Checker {
                         if n != p.name.trim_start_matches("mut ") && args.get(i).map(|x| x.name.as_deref()) != Some(Some(n.as_str())) {
                             // named arg in wrong position is fine if name matches some param
                             if !params.iter().any(|pp| pp.name.trim_start_matches("mut ") == n) {
+                                let sugg = crate::diag::did_you_mean(n,
+                                    params.iter().map(|pp| pp.name.trim_start_matches("mut ")));
                                 return Err(Diagnostic::new(a.value.span.clone(), "E3113",
-                                    format!("{} has no parameter named '{}'", fname, n)));
+                                    format!("{} has no parameter named '{}'", fname, n))
+                                    .with_suggestion(sugg, "check the parameter name in the signature"));
                             }
                         }
                     }
@@ -796,7 +799,7 @@ impl Checker {
                     return self.closure_call(e, &ft, args);
                 }
                 Err(Diagnostic::new(e.span.clone(), "E3117", format!("unknown function '{}'", name))
-                    .hint("check the spelling, or define it with fn"))
+                    .with_suggestion(self.suggest_visible(name), "check the spelling, or define it with fn"))
             }
             ExprKind::Field(_, _) => {
                 // (Enum.Variant)(...), (mod.Enum.Variant)(...),
@@ -982,7 +985,9 @@ impl Checker {
                     let field = info.fields.iter().find(|(fname, _, _)| fname == n).ok_or_else(|| {
                         Diagnostic::new(a.value.span.clone(), "E3119",
                             format!("struct {} has no field '{}'", display_type_name(name), n))
-                            .hint(format!("fields are: {}", info.fields.iter().map(|f| f.0.clone()).collect::<Vec<_>>().join(", ")))
+                            .with_suggestion(
+                                crate::diag::did_you_mean(n, info.fields.iter().map(|f| f.0.as_str())),
+                                &format!("fields are: {}", info.fields.iter().map(|f| f.0.clone()).collect::<Vec<_>>().join(", ")))
                     })?;
                     if info.module != self.current_module && !info.module.is_empty() && !field.2 {
                         return Err(Diagnostic::new(a.value.span.clone(), "E3022",
@@ -1114,9 +1119,14 @@ impl Checker {
         if let Some(ty) = self.builtin_method(e, &rt, recv, name, args, expected)? {
             return Ok(ty);
         }
+        let mut cands: Vec<&str> = crate::stdlib::builtin_method_names(&rt).to_vec();
+        if let Some(tn) = &tname {
+            cands.extend(self.methods.keys().filter(|(t, _)| t == tn).map(|(_, m)| m.as_str()));
+        }
         Err(Diagnostic::new(e.span.clone(), "E3122",
             format!("{} has no method '{}'", rt.display(), name))
-            .hint("check the spelling, or define it in an impl block"))
+            .with_suggestion(crate::diag::did_you_mean(name, cands),
+                "check the spelling, or define it in an impl block"))
     }
 }
 

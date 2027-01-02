@@ -283,10 +283,10 @@ fn rt_panic_cstr(msg: String) -> Int:
     rt_exit(101)
     return 0
 
-// "panic: {msg} at {file}:{line}\n", exit 101. Empty file omits
-// the " at ..." part (Stage 0 always prints it; codegen passes a
-// real file for user panics).
-fn rt_panic(msg: String, file: String, line: Int) -> Int:
+// "panic: {msg} at {file}:{line}:{col}\n", exit 101. Empty file
+// omits the " at ..." part (codegen passes a real file for user
+// panics; internal callers may pass "").
+fn rt_panic(msg: String, file: String, line: Int, col: Int) -> Int:
     rt_write_cstr(2, "panic: ")
     rt_write_cstr(2, msg)
     if __load64(file) > 0:
@@ -294,15 +294,27 @@ fn rt_panic(msg: String, file: String, line: Int) -> Int:
         rt_write_cstr(2, file)
         rt_write_cstr(2, ":")
         rt_write_i64_fd(2, line)
+        rt_write_cstr(2, ":")
+        rt_write_i64_fd(2, col)
     rt_write_cstr(2, "\n")
     rt_exit(101)
     return 0
 
 fn rt_panic_index(idx: Int, len: Int) -> Int:
+    return rt_panic_index_loc(idx, len, "", 0, 0)
+
+fn rt_panic_index_loc(idx: Int, len: Int, file: String, line: Int, col: Int) -> Int:
     rt_write_cstr(2, "panic: index out of bounds: index ")
     rt_write_i64_fd(2, idx)
     rt_write_cstr(2, ", length ")
     rt_write_i64_fd(2, len)
+    if __load64(file) > 0:
+        rt_write_cstr(2, " at ")
+        rt_write_cstr(2, file)
+        rt_write_cstr(2, ":")
+        rt_write_i64_fd(2, line)
+        rt_write_cstr(2, ":")
+        rt_write_i64_fd(2, col)
     rt_write_cstr(2, "\n")
     rt_exit(101)
     return 0
@@ -320,8 +332,10 @@ fn rt_init(argc: Int, argv: Int, envp: Int) -> Vec<String>:
     let size = 1 << 34
     let base = __syscall(9, 0, size, 3, 0x4022, -1, 0)
     if base < 0 and base > -4096:
-        // No arena yet: write raw and exit.
-        __syscall(1, 2, 0, 0, 0, 0, 0)
+        // No arena yet: the message literal lives in static data
+        // and rt_write_cstr allocates nothing, so this is safe.
+        // (Was a silent 0-byte exit: write(2, NULL, 0).)
+        rt_write_cstr(2, "panic: out of memory (could not reserve the 16 GiB arena; raise the virtual-memory limit, e.g. ulimit -v)\n")
         __syscall(231, 101, 0, 0, 0, 0, 0)
     __bss_store(0, base)
     __bss_store(2, base + size)
@@ -520,6 +534,21 @@ fn rt_str_char_at(s: String, idx: Int) -> Int:
     rt_panic_index(idx, i)
     return 0
 
+fn rt_str_char_at_loc(s: String, idx: Int, file: String, line: Int, col: Int) -> Int:
+    let len = rt_str_len(s)
+    if idx < 0:
+        rt_panic_index_loc(idx, len, file, line, col)
+    let mut pos = 0
+    let mut i = 0
+    while pos < len:
+        let packed = rt_utf8_decode(s, pos)
+        if i == idx:
+            return packed >> 3
+        pos += packed & 7
+        i += 1
+    rt_panic_index_loc(idx, i, file, line, col)
+    return 0
+
 fn rt_str_chars(s: String) -> Vec<Int>:
     let out = rt_vec_new(rt_char_count(s))
     let len = rt_str_len(s)
@@ -538,6 +567,16 @@ fn rt_str_slice(s: String, lo: Int, hi: Int) -> String:
         rt_panic_index(lo, len)
     if hi < lo or hi > len:
         rt_panic_index(hi, len)
+    if hi == lo:
+        return rt_str_from_bytes(0, 0)
+    return rt_str_from_bytes(s + 8 + lo, hi - lo)
+
+fn rt_str_slice_loc(s: String, lo: Int, hi: Int, file: String, line: Int, col: Int) -> String:
+    let len = rt_str_len(s)
+    if lo < 0 or lo > len:
+        rt_panic_index_loc(lo, len, file, line, col)
+    if hi < lo or hi > len:
+        rt_panic_index_loc(hi, len, file, line, col)
     if hi == lo:
         return rt_str_from_bytes(0, 0)
     return rt_str_from_bytes(s + 8 + lo, hi - lo)
@@ -868,6 +907,12 @@ fn rt_vec_get(v: Vec<Int>, idx: Int) -> Int:
         rt_panic_index(idx, len)
     return rt_vec_get_raw(v, idx)
 
+fn rt_vec_get_loc(v: Vec<Int>, idx: Int, file: String, line: Int, col: Int) -> Int:
+    let len = rt_vec_len(v)
+    if idx < 0 or idx >= len:
+        rt_panic_index_loc(idx, len, file, line, col)
+    return rt_vec_get_raw(v, idx)
+
 fn rt_vec_get_opt(v: Vec<Int>, idx: Int) -> Option<Int>:
     if idx < 0 or idx >= rt_vec_len(v):
         return rt_none()
@@ -880,10 +925,31 @@ fn rt_vec_set(v: Vec<Int>, idx: Int, x: Int) -> Vec<Int>:
     rt_vec_set_raw(v, idx, x)
     return v
 
+fn rt_vec_set_loc(v: Vec<Int>, idx: Int, x: Int, file: String, line: Int, col: Int) -> Vec<Int>:
+    let len = rt_vec_len(v)
+    if idx < 0 or idx >= len:
+        rt_panic_index_loc(idx, len, file, line, col)
+    rt_vec_set_raw(v, idx, x)
+    return v
+
 fn rt_vec_insert(v: Vec<Int>, idx: Int, x: Int) -> Vec<Int>:
     let len = rt_vec_len(v)
     if idx < 0 or idx > len:
         rt_panic_index(idx, len)
+    rt_vec_grow(v, len + 1)
+    let items = rt_vec_items(v)
+    let mut i = len
+    while i > idx:
+        __store64(items + i * 8, __load64(items + (i - 1) * 8))
+        i -= 1
+    __store64(items + idx * 8, x)
+    __store64(v, len + 1)
+    return v
+
+fn rt_vec_insert_loc(v: Vec<Int>, idx: Int, x: Int, file: String, line: Int, col: Int) -> Vec<Int>:
+    let len = rt_vec_len(v)
+    if idx < 0 or idx > len:
+        rt_panic_index_loc(idx, len, file, line, col)
     rt_vec_grow(v, len + 1)
     let items = rt_vec_items(v)
     let mut i = len
@@ -907,6 +973,19 @@ fn rt_vec_remove(v: Vec<Int>, idx: Int) -> Int:
     __store64(v, len - 1)
     return out
 
+fn rt_vec_remove_loc(v: Vec<Int>, idx: Int, file: String, line: Int, col: Int) -> Int:
+    let len = rt_vec_len(v)
+    if idx < 0 or idx >= len:
+        rt_panic_index_loc(idx, len, file, line, col)
+    let items = rt_vec_items(v)
+    let out = __load64(items + idx * 8)
+    let mut i = idx
+    while i + 1 < len:
+        __store64(items + i * 8, __load64(items + (i + 1) * 8))
+        i += 1
+    __store64(v, len - 1)
+    return out
+
 fn rt_vec_first(v: Vec<Int>) -> Option<Int>:
     return rt_vec_get_opt(v, 0)
 
@@ -919,6 +998,19 @@ fn rt_vec_slice(v: Vec<Int>, lo: Int, hi: Int) -> Vec<Int>:
         rt_panic_index(lo, len)
     if hi < lo or hi > len:
         rt_panic_index(hi, len)
+    let out = rt_vec_new(hi - lo)
+    let mut i = lo
+    while i < hi:
+        rt_vec_push(out, rt_vec_get_raw(v, i))
+        i += 1
+    return out
+
+fn rt_vec_slice_loc(v: Vec<Int>, lo: Int, hi: Int, file: String, line: Int, col: Int) -> Vec<Int>:
+    let len = rt_vec_len(v)
+    if lo < 0 or lo > len:
+        rt_panic_index_loc(lo, len, file, line, col)
+    if hi < lo or hi > len:
+        rt_panic_index_loc(hi, len, file, line, col)
     let out = rt_vec_new(hi - lo)
     let mut i = lo
     while i < hi:
@@ -1212,24 +1304,24 @@ fn rt_err(x: Int) -> Result<Int, String>:
     __store64(p + 8, x)
     return p
 
-fn rt_unwrap(opt: Option<Int>, file: String, line: Int) -> Int:
+fn rt_unwrap(opt: Option<Int>, file: String, line: Int, col: Int) -> Int:
     if __load64(opt) == 0:
-        rt_panic("unwrap on None", file, line)
+        rt_panic("unwrap on None", file, line, col)
     return __load64(opt + 8)
 
-fn rt_unwrap_result(res: Result<Int, String>, file: String, line: Int) -> Int:
+fn rt_unwrap_result(res: Result<Int, String>, file: String, line: Int, col: Int) -> Int:
     if __load64(res) == 0:
-        rt_panic("unwrap on Err", file, line)
+        rt_panic("unwrap on Err", file, line, col)
     return __load64(res + 8)
 
-fn rt_expect(opt: Option<Int>, msg: String, file: String, line: Int) -> Int:
+fn rt_expect(opt: Option<Int>, msg: String, file: String, line: Int, col: Int) -> Int:
     if __load64(opt) == 0:
-        rt_panic(msg, file, line)
+        rt_panic(msg, file, line, col)
     return __load64(opt + 8)
 
-fn rt_expect_result(res: Result<Int, String>, msg: String, file: String, line: Int) -> Int:
+fn rt_expect_result(res: Result<Int, String>, msg: String, file: String, line: Int, col: Int) -> Int:
     if __load64(res) == 0:
-        rt_panic(msg, file, line)
+        rt_panic(msg, file, line, col)
     return __load64(res + 8)
 
 // ------------------------------------------------------------------

@@ -632,7 +632,10 @@ impl Checker {
                         "E3117",
                         format!("module {} has no function '{}'", target, name),
                     )
-                    .hint("check the spelling, or define it with pub fn in that module")),
+                    .with_suggestion(
+                        crate::diag::did_you_mean(name, self.functions.keys()
+                            .filter(|(m, _)| *m == target).map(|(_, n)| n.as_str())),
+                        "check the spelling, or define it with pub fn in that module")),
                 }
             }
         }
@@ -1881,6 +1884,18 @@ impl Checker {
         }
         None
     }
+    /// Did-you-mean over names visible here: locals, functions and
+    /// consts. Deterministic (see diag::did_you_mean).
+    pub(crate) fn suggest_visible(&self, name: &str) -> Option<String> {
+        let mut cands: Vec<&str> = Vec::new();
+        for scope in &self.scopes {
+            cands.extend(scope.keys().map(|s| s.as_str()));
+        }
+        cands.extend(self.functions.keys().map(|(_, n)| n.as_str()));
+        cands.extend(self.const_decls.iter().map(|(n, _, _, _, _)| n.as_str()));
+        crate::diag::did_you_mean(name, cands)
+    }
+
     pub(crate) fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
     }
@@ -2144,10 +2159,15 @@ impl Checker {
     fn assign_target_type(&mut self, target: &Expr) -> BResult<Type> {
         match &target.kind {
             ExprKind::Ident(name) => {
-                let info = self.lookup(name).ok_or_else(|| {
-                    Diagnostic::new(target.span.clone(), "E3018", format!("unknown variable '{}'", name))
-                        .hint("declare it first with let or let mut")
-                })?;
+                let info = match self.lookup(name) {
+                    Some(info) => info,
+                    None => {
+                        return Err(Diagnostic::new(target.span.clone(), "E3018",
+                            format!("unknown variable '{}'", name))
+                            .with_suggestion(self.suggest_visible(name),
+                                "declare it first with let or let mut"));
+                    }
+                };
                 if !info.mutable {
                     return Err(Diagnostic::new(target.span.clone(), "E3019",
                         format!("'{}' is immutable and cannot be assigned", name))
@@ -2251,7 +2271,9 @@ impl Checker {
                     }
                     Err(Diagnostic::new(expr.span.clone(), "E3023",
                         format!("struct {} has no field '{}'", display_type_name(name), field))
-                        .hint(format!("fields are: {}", info.fields.iter().map(|f| f.0.clone()).collect::<Vec<_>>().join(", "))))
+                        .with_suggestion(
+                            crate::diag::did_you_mean(field, info.fields.iter().map(|f| f.0.as_str())),
+                            &format!("fields are: {}", info.fields.iter().map(|f| f.0.clone()).collect::<Vec<_>>().join(", "))))
                 } else if self.enums.contains_key(name) {
                     Err(Diagnostic::new(expr.span.clone(), "E3023",
                         format!("enum {} has no field '{}' — use match to read variants", display_type_name(name), field)))
@@ -2450,7 +2472,9 @@ impl Checker {
         }
         Err(Diagnostic::new(span.clone(), "E3024",
             format!("enum {} has no variant '{}'", display_type_name(&enum_name), last))
-            .hint(format!("variants are: {}", info.variants.iter().map(|v| v.0.clone()).collect::<Vec<_>>().join(", "))))
+            .with_suggestion(
+                crate::diag::did_you_mean(&last, info.variants.iter().map(|v| v.0.as_str())),
+                &format!("variants are: {}", info.variants.iter().map(|v| v.0.clone()).collect::<Vec<_>>().join(", "))))
     }
 
     pub(crate) fn check_exhaustive(&self, ty: &Type, arms: &[MatchArm], span: &Span) -> BResult<()> {

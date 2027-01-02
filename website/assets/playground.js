@@ -76,21 +76,78 @@
     var runBtn = document.getElementById("pg-run");
     var output = document.getElementById("pg-output");
     var status = document.getElementById("pg-status");
-    var presetBtns = document.querySelectorAll("[data-preset]");
+    var presetSel = document.getElementById("pg-preset");
+    var gutter = document.getElementById("pg-gutter");
+    var highlight = document.getElementById("pg-highlight");
+    var highlightCode = document.getElementById("pg-highlight-code");
+    var lineHl = document.getElementById("pg-linehl");
     if (!editor || !runBtn || !output) return;
 
-    editor.value = PRESETS.hello;
+    var LINE_H = 24; /* matches CSS font-size 16px / line-height 24px */
+    var PAD_TOP = 12;
 
-    presetBtns.forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        var code = PRESETS[btn.getAttribute("data-preset")];
+    function currentLine() {
+      var upto = editor.value.slice(0, editor.selectionStart || 0);
+      return upto.split("\n").length; /* 1-based */
+    }
+
+    function render() {
+      var code = editor.value;
+      var lines = code.split("\n").length;
+      var cur = currentLine();
+      if (window.BoneHighlight && highlightCode) {
+        /* Trailing space keeps the last empty line's height. */
+        highlightCode.innerHTML = window.BoneHighlight(code) + " ";
+      }
+      if (gutter) {
+        var html = "";
+        for (var i = 1; i <= lines; i++) {
+          html += '<span class="pg-ln' + (i === cur ? " pg-ln-current" : "") + '">' + i + "</span>";
+        }
+        gutter.innerHTML = html;
+      }
+      syncScroll();
+      if (lineHl) {
+        lineHl.style.transform =
+          "translateY(" + (PAD_TOP + (cur - 1) * LINE_H - editor.scrollTop) + "px)";
+      }
+    }
+
+    function syncScroll() {
+      if (highlight) {
+        highlight.scrollTop = editor.scrollTop;
+        highlight.scrollLeft = editor.scrollLeft;
+      }
+      if (gutter) gutter.scrollTop = editor.scrollTop;
+    }
+
+    editor.value = PRESETS.hello;
+    render();
+
+    if (presetSel) {
+      presetSel.addEventListener("change", function () {
+        var code = PRESETS[presetSel.value];
         if (code) {
           editor.value = code;
+          editor.scrollTop = 0;
+          editor.scrollLeft = 0;
           output.textContent = "";
           status.textContent = "";
+          render();
         }
       });
+    }
+
+    editor.addEventListener("input", render);
+    editor.addEventListener("scroll", function () {
+      syncScroll();
+      if (lineHl) {
+        lineHl.style.transform =
+          "translateY(" + (PAD_TOP + (currentLine() - 1) * LINE_H - editor.scrollTop) + "px)";
+      }
     });
+    editor.addEventListener("keyup", render);
+    editor.addEventListener("click", render);
 
     // Tab key inserts 4 spaces (Bone indent) instead of leaving the editor.
     editor.addEventListener("keydown", function (e) {
@@ -98,6 +155,7 @@
         e.preventDefault();
         var start = editor.selectionStart;
         editor.setRangeText("    ", start, editor.selectionEnd, "end");
+        render();
       }
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
         e.preventDefault();
@@ -110,8 +168,8 @@
       if (running) return;
       running = true;
       runBtn.disabled = true;
-      runBtn.textContent = "Compiling…";
-      status.textContent = "Real Bone compiler working on the server…";
+      runBtn.textContent = "Compiling\u2026";
+      status.textContent = "Real Bone compiler working on the server\u2026";
       output.textContent = "";
 
       fetch("/api/run", {
@@ -131,7 +189,7 @@
           if (data.stderr) text += (text && !text.endsWith("\n") ? "\n" : "") + data.stderr;
           output.textContent = text || "(no output)";
           if (data.stage === "compile") {
-            status.textContent = "Compile error — fix the code and run again.";
+            status.textContent = "Compile error \u2014 fix the code and run again.";
           } else if (data.timedOut) {
             status.textContent = "Timed out after 5 seconds.";
           } else {

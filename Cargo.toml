@@ -1,6 +1,6 @@
 [package]
 name = "bone"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Bone — a serious general-purpose programming language, direct to machine code"
 license = "MIT"

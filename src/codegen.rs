@@ -17,6 +17,16 @@ pub enum Target {
     Arm64,
 }
 impl Target {
+    /// The target matching the machine this compiler runs on, so
+    /// `bone run`/`bone build` default correctly on an ARM64 phone
+    /// (Termux) as well as on x86_64 Linux.
+    pub fn host() -> Target {
+        if cfg!(target_arch = "aarch64") {
+            Target::Arm64
+        } else {
+            Target::LinuxX64
+        }
+    }
     pub fn parse(s: &str) -> Option<Target> {
         match s {
             "linux" | "linux-x64" | "x86_64-unknown-linux-gnu" => Some(Target::LinuxX64),
@@ -769,7 +779,8 @@ impl<'a> FnGen<'a> {
         let m = self.string_ptr(b, msg)?;
         let f = self.string_ptr(b, &span.file)?;
         let line = self.const_i64(b, span.line as i64);
-        self.call_rt(b, "bone_rt_panic", &[m, f, line])?;
+        let col = self.const_i64(b, span.col as i64);
+        self.call_rt(b, "bone_rt_panic", &[m, f, line, col])?;
         b.ins().trap(TrapCode::user(1).unwrap());
         self.terminated = true;
         Ok(())
@@ -1600,7 +1611,20 @@ impl<'a> FnGen<'a> {
         b.ins().iadd(items, off)
     }
 
+    /// (file, line, col) values for *_loc runtime calls, so index
+    /// panics carry the source location.
+    pub fn loc_vals(&mut self, b: &mut FunctionBuilder, span: &Span) -> BResult<(Val, Val, Val)> {
+        let file = self.string_ptr(b, &span.file)?;
+        let line = self.const_i64(b, span.line as i64);
+        let col = self.const_i64(b, span.col as i64);
+        Ok((file, line, col))
+    }
+
     pub fn vec_get_inline(&mut self, b: &mut FunctionBuilder, vec: Val, idx: Val, proven: bool) -> BResult<Val> {
+        self.vec_get_inline_loc(b, vec, idx, proven, None)
+    }
+
+    pub fn vec_get_inline_loc(&mut self, b: &mut FunctionBuilder, vec: Val, idx: Val, proven: bool, span: Option<&Span>) -> BResult<Val> {
         if proven {
             let addr = self.vec_elem_addr(b, vec, idx);
             return Ok(b.ins().load(types::I64, MemFlags::trusted(), addr, 0));
@@ -1623,8 +1647,15 @@ impl<'a> FnGen<'a> {
         b.switch_to_block(slow_b);
         b.seal_block(slow_b);
         self.terminated = false;
-        // Panics in the runtime with the exact index/length message.
-        let val = self.call_rt(b, "bone_rt_vec_get", &[vec, idx])?;
+        // Panics in the runtime with the exact index/length message
+        // (plus source location when the caller knows it).
+        let val = match span {
+            Some(span) => {
+                let (file, line, col) = self.loc_vals(b, span)?;
+                self.call_rt(b, "bone_rt_vec_get_loc", &[vec, idx, file, line, col])?
+            }
+            None => self.call_rt(b, "bone_rt_vec_get", &[vec, idx])?,
+        };
         b.def_var(result, val);
         b.ins().jump(end, &[]);
         b.switch_to_block(end);
@@ -1634,6 +1665,10 @@ impl<'a> FnGen<'a> {
     }
 
     pub fn vec_set_inline(&mut self, b: &mut FunctionBuilder, vec: Val, idx: Val, val: Val, proven: bool) -> BResult<()> {
+        self.vec_set_inline_loc(b, vec, idx, val, proven, None)
+    }
+
+    pub fn vec_set_inline_loc(&mut self, b: &mut FunctionBuilder, vec: Val, idx: Val, val: Val, proven: bool, span: Option<&Span>) -> BResult<()> {
         if proven {
             let addr = self.vec_elem_addr(b, vec, idx);
             b.ins().store(MemFlags::trusted(), val, addr, 0);
@@ -1654,7 +1689,15 @@ impl<'a> FnGen<'a> {
         b.switch_to_block(slow_b);
         b.seal_block(slow_b);
         self.terminated = false;
-        self.call_rt(b, "bone_rt_vec_set", &[vec, idx, val])?;
+        match span {
+            Some(span) => {
+                let (file, line, col) = self.loc_vals(b, span)?;
+                self.call_rt(b, "bone_rt_vec_set_loc", &[vec, idx, val, file, line, col])?;
+            }
+            None => {
+                self.call_rt(b, "bone_rt_vec_set", &[vec, idx, val])?;
+            }
+        }
         b.ins().jump(end, &[]);
         b.switch_to_block(end);
         b.seal_block(end);
