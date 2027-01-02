@@ -13,6 +13,19 @@
  * (the playground must not become a network proxy on the owner's
  * free Vercel plan), child processes get a scrubbed environment
  * and ulimit caps (CPU, file size, process count, virtual memory).
+ *
+ * Virtual-memory cap note: the Bone runtime reserves a 16 GiB
+ * MAP_NORESERVE bump arena at startup (lazy pages, ~no physical
+ * RAM), for both the compiler and compiled programs. A small
+ * RLIMIT_AS (e.g. 512 MB) makes that mmap fail and the process
+ * exits 101 silently. The cap is therefore 32 GiB: arena fits,
+ * runaway reservations beyond it still fail. Physical memory is
+ * bounded by the function memory limit + timeouts.
+ *
+ * Ulimits are applied one per command: a shell that rejects one
+ * option (dash has no -u) must not silently drop the others.
+ * (That dash/bash difference is exactly why this passed locally
+ * and failed on Vercel, where /bin/sh is bash.)
  */
 const fs = require("fs");
 const os = require("os");
@@ -72,7 +85,11 @@ function runLimited(argv, cwd, timeoutMs) {
   return new Promise((resolve) => {
     const started = Date.now();
     const script =
-      "ulimit -t 6 -f 16384 -u 128 -v 524288 2>/dev/null; exec \"$@\"";
+      "ulimit -t 6 2>/dev/null; " +
+      "ulimit -f 16384 2>/dev/null; " +
+      "ulimit -u 256 2>/dev/null; " +
+      "ulimit -v 33554432 2>/dev/null; " +
+      "exec \"$@\"";
     const child = spawn("/bin/sh", ["-c", script, "sh", ...argv], {
       cwd,
       env: { PATH: "/usr/bin:/bin", HOME: cwd, TMPDIR: cwd, LANG: "C.UTF-8" },
@@ -195,15 +212,25 @@ module.exports = async function handler(req, res) {
     if (compile.timedOut || compile.exitCode !== 0) {
       const out = truncate(compile.stdout);
       const err = truncate(compile.stderr);
+      // Never generic-only: always surface exit code / signal so a
+      // silent compiler death is diagnosable from the response.
+      const detail = compile.signal
+        ? "compiler killed by signal " + compile.signal
+        : "compiler exit code " + compile.exitCode;
+      if (!err.text && !out.text) {
+        console.error("playground compile failed silently:", detail);
+      }
       return send(res, 200, {
         ok: false,
         stage: "compile",
         timedOut: compile.timedOut,
         exitCode: compile.exitCode,
+        signal: compile.signal,
         stdout: out.text,
         stderr: compile.timedOut
           ? "Compile timed out after 5 seconds."
-          : err.text || out.text || "Compilation failed.",
+          : err.text || out.text ||
+            "Compilation failed (" + detail + ", no compiler output).",
         compileMs: compile.ms,
       });
     }
@@ -221,11 +248,12 @@ module.exports = async function handler(req, res) {
       stdout: out.text,
       stderr: run.timedOut
         ? err.text + (err.text ? "\n" : "") + "[timed out after 5 seconds — infinite loop?]"
-        : err.text,
+        : err.text || (run.signal ? "[killed by signal " + run.signal + "]" : ""),
       compileMs: compile.ms,
       runMs: run.ms,
     });
   } catch (err) {
+    console.error("playground handler error:", err);
     return send(res, 500, { ok: false, error: "Playground server error: " + String(err && err.message || err) });
   } finally {
     if (dir) fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
