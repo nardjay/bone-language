@@ -1,11 +1,14 @@
-# Bone self-hosting — Stage 1 (frontend in Bone)
+# Bone self-hosting — Stage 2 (compiler in Bone)
 
-The Bone compiler frontend, written in Bone itself. This is Stage 1 of
-self-hosting: lexer, parser, AST, diagnostics, module loader, and a
-core type checker — all in `selfhost/*.bone`, compiled to a native
-binary by the Stage 0 Rust compiler. **Codegen is still Rust +
-Cranelift**; this frontend cannot yet compile programs to executables,
-and Bone does not yet compile itself (that is Stage 2).
+The Bone compiler, written in Bone itself: lexer, parser, AST,
+diagnostics, module loader, core type checker, **codegen**, x86_64
+encoder + ELF writer, and runtime — all in `selfhost/*.bone`.
+
+Stage 2 is done and verified: the Bone-written compiler compiles
+itself to a **byte-identical fixed point** (see below). The
+Bone-written path shells out to nothing — no Rust `bone`, no
+Cranelift, no clang, no linker. Stage 0 (Rust + Cranelift) remains
+the reference compiler and bootstrap seed; retiring it is Stage 3.
 
 ## Build and run
 
@@ -16,7 +19,31 @@ and Bone does not yet compile itself (that is Stage 2).
 ./selfhost/bone-frontend ast    examples/player.bone   # AST S-expression
 ./selfhost/bone-frontend check  examples/player.bone   # type-check
 ./selfhost/bone-frontend check --json examples/player.bone
+./selfhost/bone-frontend build  examples/player.bone -o /tmp/player
+chmod +x /tmp/player && /tmp/player                    # native ELF
+./selfhost/bone-frontend test   examples/player.bone -o /tmp/player-test
 ```
+
+`build`/`test` write a static Linux x86_64 ELF directly. The output
+needs `chmod +x` before running (Bone `std.file` has no permission
+API yet). There is no `run` mode in the Bone CLI yet (no process-exec
+API in the stdlib).
+
+## Fixed point (Stage 2 proof)
+
+```bash
+./bone build selfhost/main.bone -o /tmp/bone2            # Stage 0 seed
+/tmp/bone2 build selfhost/main.bone -o /tmp/bone-frontend2
+chmod +x /tmp/bone-frontend2
+/tmp/bone-frontend2 build selfhost/main.bone -o /tmp/bone-stage3
+cmp /tmp/bone-frontend2 /tmp/bone-stage3                 # identical
+```
+
+Verified 2027-01-02: `bone-frontend2` and `bone-stage3` are
+byte-identical, 993,797 bytes, SHA-256
+`09cafbd18d1a88f4908ca18163fbc41755214c553aee53b89014708fabe5c250`.
+`tests/stage2.rs` repeats this chain in `cargo test --release`.
+
 
 Output formats match Stage 0 exactly: `bone dump-tokens`,
 `bone dump-ast`, and `bone check --json` (the dump commands exist for
@@ -26,14 +53,19 @@ this parity harness; they are not a stable public API).
 
 | File | Lines | What |
 |---|---:|---|
-| `lexer.bone` | 644 | INDENT/DEDENT lexer, mirrors `src/lexer.rs` |
-| `parser.bone` | 1954 | Recursive-descent parser, mirrors `src/parser.rs` |
-| `ast.bone` | 172 | Arena AST (`Vec<Node>` + Int indices), token types, dump |
+| `lexer.bone` | 651 | INDENT/DEDENT lexer, mirrors `src/lexer.rs` |
+| `parser.bone` | 2,054 | Recursive-descent parser, mirrors `src/parser.rs` |
+| `ast.bone` | 174 | Arena AST (`Vec<Node>` + Int indices), token types, dump |
 | `diag.bone` | 55 | Diagnostics + JSON, mirrors `src/diag.rs` |
-| `loader.bone` | 142 | Module loader, mirrors `src/loader.rs` |
-| `checker.bone` | 3601 | Core type checker (subset, see below) |
-| `main.bone` | 67 | CLI: `tokens` / `ast` / `check [--json]` |
-| `parity.py` | — | Stage 0 vs Stage 1 diff harness |
+| `loader.bone` | 194 | Module loader + path package deps |
+| `checker.bone` | 3,805 | Core type checker (subset, see below) |
+| `codegen.bone` | 7,690 | Stack-machine codegen to x86_64 |
+| `emit.bone` | 278 | x86_64 encoder + ELF writer |
+| `runtime_src.bone` | 3,974 | Runtime written in Bone (embedded) |
+| `runtime_embed.bone` | 40 | Generated embedded runtime source |
+| `main.bone` | 125 | CLI: `tokens` / `ast` / `check` / `build` / `test` |
+| `parity.py` | — | Stage 0 vs self-hosted diff harness |
+| `stage2_test.py` | — | Examples: Stage 2 output vs Stage 0 |
 | `corpus/` | 30 files | Valid + invalid programs for parity |
 
 Design notes: the AST is an arena because Bone has no borrow checker
@@ -48,15 +80,26 @@ false positives on programs it only partially understands.
 
 ```bash
 python3 selfhost/parity.py
-# parity: 168/168 comparisons passed across 56 files
+# parity: 180/180 comparisons passed across 60 files
 ```
 
-Scope, precisely: the Stage 1 frontend passes 168/168 comparisons
-against Stage 0 across this documented test corpus (56 files). A
+Scope, precisely: the self-hosted frontend passes 180/180 comparisons
+against Stage 0 across this documented test corpus (60 files). A
 finite comparison corpus does not establish complete compiler
 equivalence. The checker remains a documented subset (see "Checker
-coverage" below, including its exclusions) and is not yet a
-replacement for the complete Stage 0 compiler.
+coverage" below, including its exclusions).
+
+Examples through the Bone-written codegen:
+
+```bash
+python3 selfhost/stage2_test.py
+# 11/11 examples match Stage 0
+```
+
+(stdout + exit code diffed against Stage 0; `http_server` +
+`http_client`, `async_server`, and `package_demo` verified
+separately. `https_client` is the documented exception: Stage 2
+returns an honest `Err`, no TLS yet.)
 
 For each file in `examples/`, `selfhost/` (dogfood: the frontend
 checks its own source), and `selfhost/corpus/`, the harness diffs
@@ -106,12 +149,29 @@ depth guard where Stage 0 still parses.
 - `bone fmt` rewrote the char literal `','` to `', '`, breaking the
   file — formatter now copies char literals verbatim, with test.
 
+## Stage 2 limits (honest)
+
+- Linux x86_64 only in the Bone-written backend. Windows/ARM64 are
+  Stage 0 targets today.
+- `https://` returns `Err("https not supported in Stage 2 backend
+  (no TLS)")` in Stage 2-compiled programs. No silent downgrade.
+- `extern "C"` shim set only: strlen/strcmp/memcpy/memset/memcmp/
+  puts/putchar/exit/abs/malloc/free. Anything else is a clear
+  compile error.
+- Git package dependencies are not resolved by the Bone loader yet
+  (path dependencies are).
+- Runtime allocator is a never-freeing bump arena (16 GiB virtual,
+  lazily committed). Allocation-heavy long-running programs use more
+  memory than Stage 0 builds.
+- Map iteration is insertion order (Stage 0: hash order). JSON
+  document order is preserved.
+- Stack-machine codegen: correct first, not yet optimized like the
+  Cranelift backend. No Stage 2 benchmarks published yet.
+
 ## Next steps
 
-1. Codegen in Bone (the hard part): either a Bone-written native
-   backend or FFI to Cranelift, replacing `src/codegen*.rs`.
-2. Checker parity hardening: close the uncovered list above, widen
+1. Checker parity hardening: close the uncovered list above, widen
    the corpus (fuzz/generated programs).
-3. Stage 2: the Bone-written compiler compiles itself; fixed-point
-   check (Stage 1 binary built by Stage 0 vs by itself must agree).
-4. Stage 3: retire the Rust compiler to a frozen bootstrap seed.
+2. Stage 2 backend growth: Windows PE + ARM64 encoders, TLS,
+   allocator free-list/GC, codegen optimization.
+3. Stage 3: retire the Rust compiler to a frozen bootstrap seed.

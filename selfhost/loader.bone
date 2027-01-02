@@ -21,6 +21,8 @@ struct Loader:
     stack: Vec<String>
     root_dir: String
     diag: diag.Diag
+    dep_names: Vec<String>
+    dep_dirs: Vec<String>
 
 fn dirname(path: String) -> String:
     let parts = path.split("/")
@@ -117,6 +119,18 @@ impl Loader:
         let segments = decl.name.split(".")
         if segments.len() > 0 and segments[0] == "std":
             return
+        // Package path dependencies from bone.toml [dependencies]:
+        // import depname -> <dep>/src/lib.bone (module depname),
+        // import depname.sub -> <dep>/src/sub.bone.
+        let dep_idx = self.dep_names.index_of(segments[0])
+        if dep_idx >= 0:
+            let dep_dir = self.dep_dirs[dep_idx]
+            if segments.len() == 1:
+                self.load_file(join_path(dep_dir, "src/lib.bone"), decl.name)
+            else:
+                let rest = segments.slice(1, segments.len()).join("/")
+                self.load_file(join_path(dep_dir, "src/" + rest + ".bone"), decl.name)
+            return
         // Candidates, mirroring src/loader.rs: full path from root,
         // drop-last-segment from root, full path relative to importer.
         let mut candidates: Vec<String> = []
@@ -135,8 +149,43 @@ impl Loader:
                 return
         self.diag = diag.make(decl.file, decl.line, decl.col, "E4003", "cannot find module {decl.name}", "expected a file like {segments.join(\"/\")}.bone next to your main file")
 
+fn parse_path_deps(toml: String, root_dir: String, mut names: Vec<String>, mut dirs: Vec<String>):
+    let mut in_deps = false
+    for raw_line in toml.split("\n"):
+        let line = raw_line.trim()
+        if line.starts_with("["):
+            in_deps = line == "[dependencies]"
+            continue
+        if not in_deps or line == "" or line.starts_with("#"):
+            continue
+        let eq = line.index_of("=")
+        if eq < 0:
+            continue
+        let name = line.slice(0, eq).trim()
+        let rest = line.slice(eq + 1, line.len())
+        let path_key = rest.index_of("path")
+        if path_key < 0:
+            continue
+        let first_quote = rest.index_of("\"")
+        if first_quote < 0:
+            continue
+        let tail = rest.slice(first_quote + 1, rest.len())
+        let second_quote = tail.index_of("\"")
+        if second_quote < 0:
+            continue
+        let rel = tail.slice(0, second_quote)
+        names.push(name)
+        dirs.push(normalize(join_path(root_dir, rel)))
+
 pub fn load(path: String) -> LoadResult:
-    let mut loader = Loader(arena=ast.Arena(nodes=[]), decls=[], visited=[], stack=[], root_dir=dirname(path), diag=diag.ok_diag())
+    let mut dep_names: Vec<String> = []
+    let mut dep_dirs: Vec<String> = []
+    let toml_path = join_path(dirname(path), "bone.toml")
+    if file.exists(toml_path):
+        let toml = file.read(toml_path)
+        if toml.is_ok():
+            parse_path_deps(toml.unwrap(), dirname(path), dep_names, dep_dirs)
+    let mut loader = Loader(arena=ast.Arena(nodes=[]), decls=[], visited=[], stack=[], root_dir=dirname(path), diag=diag.ok_diag(), dep_names=dep_names, dep_dirs=dep_dirs)
     loader.load_file(path, "")
     if not diag.is_ok(loader.diag):
         return LoadResult(arena=loader.arena, root=-1, diag=loader.diag)

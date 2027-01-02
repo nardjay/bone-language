@@ -1,4 +1,4 @@
-# Bone v0.3.0 (alpha) — Feature / Status List
+# Bone v0.4.0 (alpha) — Feature / Status List
 
 Honest status of every spec item. Nothing is faked: a feature is either
 implemented and tested, a real documented subset, or listed as not-yet.
@@ -23,6 +23,13 @@ implemented and tested, a real documented subset, or listed as not-yet.
 - `bone fmt` / `bone fmt --check` — deterministic formatter, idempotent
 - `bone test` — runs `#[test]` functions natively (optimized by default)
 - `bone audit` — lists unsafe/asm/extern/pointer sites with file:line
+- Self-hosting Stage 2: the compiler in `selfhost/` is written in Bone
+  (frontend + stack-machine codegen 7,690 lines + x86_64 encoder/ELF
+  writer + Bone runtime) and compiles itself to a byte-identical
+  fixed point on Linux x86_64, shelling out to nothing. Limits:
+  Linux x86_64 only, https `Err` (no TLS), small `extern "C"` shim
+  set, path package deps only, never-freeing bump allocator,
+  insertion-order maps. See `selfhost/README.md`
 - `bone lsp` — language server over stdio: diagnostics, hover,
   completion, go-to-definition, document symbols. VS Code extension in
   `editors/vscode/` (syntax highlighting + LSP client; **not on the
@@ -165,15 +172,14 @@ implemented and tested, a real documented subset, or listed as not-yet.
   fib/matmul/sort — no blanket "fastest" claim.
 - Pointer-pointer subtraction: cast to Int for pointer difference in this alpha.
 
-## Not yet (roadmap, not in v0.3.0-alpha)
+## Not yet (roadmap, not in v0.4.0-alpha)
 
-- Self-hosting Stage 2–3 — Stage 1 frontend (lexer/parser/checker in
-  Bone, `selfhost/`) passes 168/168 comparisons against Stage 0 across
-  the documented test corpus (56 files); that finite corpus does not
-  establish complete compiler equivalence, and the checker remains a
-  documented subset, not yet a replacement for the complete Stage 0
-  compiler (see `selfhost/README.md`). Codegen is still Rust +
-  Cranelift, so Bone does not yet compile itself
+- Self-hosting Stage 3 — Stage 2 is done (Bone-written compiler,
+  byte-identical fixed point, parity 180/180 across 60 files); that
+  finite corpus does not establish complete compiler equivalence, and
+  the checker remains a documented subset (see `selfhost/README.md`).
+  Stage 3 retires Rust to a frozen seed; Stage 2 backend still needs
+  Windows/ARM64 encoders, TLS, and an allocator that frees
 - Full inline assembly per target
 - Full comptime (arbitrary code at compile time)
 - Dynamic trait objects

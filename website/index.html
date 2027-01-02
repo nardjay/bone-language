@@ -2,9 +2,9 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Direct to machine code — Bone</title>
-<meta name="description" content="Bone is an experimental general-purpose programming language that compiles directly to native machine code. v0.3.1-alpha.">
+<meta name="description" content="Bone is an experimental general-purpose programming language that compiles directly to native machine code. v0.4.0-alpha.">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/assets/style.css?v=8"></head>
+<link rel="stylesheet" href="/assets/style.css?v=9"></head>
 <body><a class="skip-link" href="#main">Skip to content</a>
 <header class="site-header"><div class="header-inner">
 <a class="brand" href="/" aria-label="Bone — home"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone <span class="brand-version">v0.3.0 alpha</span></a>
@@ -13,7 +13,7 @@
 </div></header><main id="main">
 <section class="hero"><div class="container"><div class="hero-grid">
 <div>
-<p class="eyebrow">v0.3.1-alpha — early alpha, experimental</p>
+<p class="eyebrow">v0.4.0-alpha — early alpha, experimental</p>
 <h1 class="hero-title">Bone — direct to machine code.</h1>
 <p class="hero-lede">Bone is an experimental, serious general-purpose programming language in the spirit of Rust, built to compile directly to native machine code — no bytecode, no VM, no interpreter, no transpiling to another language. Indent blocks instead of braces, no null, no exceptions, and low-level power that is always visible in the code.</p>
 <p class="hero-actions"><a class="btn btn-primary" href="/download">Get started</a> <a class="btn btn-secondary" href="/learn">Take the tour</a> <a class="btn btn-secondary" href="https://github.com/nardjay/bone-language">GitHub</a></p>
@@ -102,7 +102,7 @@ fn main():
 <section class="section"><div class="container">
 <h2 class="section-title">Benchmarks — honest numbers</h2>
 <p class="section-lede">Same task in Bone, Rust, C, Go, and Python; outputs verified identical; median ms on an idle shared VM, process startup included (warmup + 10 runs; hello 50). Sources, runner, raw data, and full caveats are in <a href="https://github.com/nardjay/bone-language/tree/main/benchmarks"><code>benchmarks/</code></a> in the repository.</p>
-<div class="table-wrap"><table><caption>Median milliseconds, lower is better (v0.3.1-alpha rerun; shared VM, see caveats)</caption>
+<div class="table-wrap"><table><caption>Median milliseconds, lower is better (v0.4.0-alpha rerun; shared VM, see caveats)</caption>
 <thead><tr><th>Task</th><th>Bone</th><th>Rust</th><th>C</th><th>Go</th><th>Python</th></tr></thead><tbody>
 <tr><td>fib</td><td>141.8</td><td>44.6</td><td>42.1</td><td>79.0</td><td>1593.2</td></tr>
 <tr><td>loopsum</td><td>62.3</td><td>1.4</td><td>0.9</td><td>60.0</td><td>10362.1</td></tr>
@@ -113,24 +113,24 @@ fn main():
 <tr><td>hello</td><td>0.3</td><td>1.2</td><td>0.9</td><td>1.7</td><td>25.8</td></tr>
 </tbody></table></div>
 <p><strong>Wins:</strong> fastest startup; hashmap ahead of Rust, Go, and Python; sort ahead of C and tied with Go; string close behind Rust, ahead of Go. Hello-world binary: 131,880 bytes (Rust ~4.6 MB, Go ~1.9 MB, C ~16 KB in the same run). <strong>Losses:</strong> fib ~3.2x Rust / ~3.4x C, matmul ~4.9x Rust/C, sort ~4.9x Rust — Cranelift has no LLVM-style vectorizer or closed-form loop optimization, and Bone keeps overflow/bounds/call-depth checks. loopsum Rust/C is a closed-form result, not like-for-like work. The pre-optimization run was measured under concurrent load, so absolute before/after times are not directly comparable. One shared VM, one run set — rerun <code>benchmarks/run.py</code> on idle hardware before quoting.</p>
-<p class="text-muted">Optimized builds are the default since v0.2.1-alpha (<code>bone build</code>/<code>run</code>/<code>test</code>; <code>--debug</code> for unoptimized). Safety checks are elided only where proven unnecessary — unproven overflow/bounds/depth panics still fire. Stage 1 parity 168/168.</p>
+<p class="text-muted">Optimized builds are the default since v0.2.1-alpha (<code>bone build</code>/<code>run</code>/<code>test</code>; <code>--debug</code> for unoptimized). Safety checks are elided only where proven unnecessary — unproven overflow/bounds/depth panics still fire. Self-hosted parity 180/180.</p>
 </div></section>
 
 <section class="section"><div class="container">
 <h2 class="section-title">Self-hosting status</h2>
 <div class="spec-list">
-<div class="spec-row"><span class="spec-term">Stage 0 — this release</span><span class="spec-desc">Compiler written in Rust.</span></div>
-<div class="spec-row"><span class="spec-term">Stage 1 — done (frontend)</span><span class="spec-desc">Lexer, parser, AST, diagnostics, module loader, and a core type checker written in Bone (~6,600 lines), passing 168/168 comparisons against Stage 0 across the documented 56-file test corpus. A finite corpus does not prove complete equivalence; the checker is a documented subset, not yet a replacement for the full compiler.</span></div>
-<div class="spec-row"><span class="spec-term">Stage 2 — next</span><span class="spec-desc">Codegen written in Bone, then the Bone compiler compiles itself with a fixed-point check. Codegen is still Rust + Cranelift, so <strong>Bone does not yet compile itself.</strong></span></div>
+<div class="spec-row"><span class="spec-term">Stage 0 — reference</span><span class="spec-desc">Compiler written in Rust + Cranelift; cross-compiles Linux/Windows/ARM64 and seeds Stage 2.</span></div>
+<div class="spec-row"><span class="spec-term">Stage 1 — done (frontend)</span><span class="spec-desc">Lexer, parser, AST, diagnostics, module loader, and a core type checker written in Bone.</span></div>
+<div class="spec-row"><span class="spec-term">Stage 2 — done (v0.4.0-alpha)</span><span class="spec-desc">Codegen, x86_64 encoder + ELF writer, and runtime written in Bone. <strong>Bone compiles itself to a byte-identical fixed point</strong> on Linux x86_64, shelling out to nothing. Parity 180/180 across the documented 60-file corpus — a finite corpus, not proof of complete equivalence; the checker is a documented subset. Stage 2 limits: Linux x86_64 only, https returns Err, never-freeing allocator.</span></div>
 <div class="spec-row"><span class="spec-term">Stage 3</span><span class="spec-desc">Rust retired to a frozen bootstrap seed.</span></div>
 </div>
 <div class="callout callout-warning"><p class="callout-title">Early alpha — honest warning</p>
-<p>Bone v0.3.1-alpha is experimental and <strong>not production-ready</strong>. Syntax, standard library, and behavior may still change, and some headline features are documented subsets. Build things, break things, report what you find — don’t ship critical software on it yet.</p></div>
-<p><a class="btn btn-primary" href="/download">Download v0.3.1-alpha</a> <a class="btn btn-secondary" href="/learn">Start the tutorial</a></p>
+<p>Bone v0.4.0-alpha is experimental and <strong>not production-ready</strong>. Syntax, standard library, and behavior may still change, and some headline features are documented subsets. Build things, break things, report what you find — don’t ship critical software on it yet.</p></div>
+<p><a class="btn btn-primary" href="/download">Download v0.4.0-alpha</a> <a class="btn btn-secondary" href="/learn">Start the tutorial</a></p>
 </div></section>
 </main><footer class="site-footer"><div class="footer-inner">
 <div><p class="footer-brand"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone</p>
-<p class="footer-note">A statically typed language that compiles straight to native machine code. Currently v0.3.0 alpha — experimental, not production-ready.</p></div>
+<p class="footer-note">A statically typed language that compiles straight to native machine code. Currently v0.4.0 alpha — experimental, not production-ready.</p></div>
 <nav aria-label="Footer"><ul class="footer-links"><li><a href="/">Home</a></li><li><a href="/download">Download</a></li><li><a href="/learn">Learn</a></li><li><a href="/docs">Docs</a></li><li><a href="/examples">Examples</a></li><li><a href="https://github.com/nardjay/bone-language">GitHub</a></li></ul></nav></div>
 <div class="container"><p class="footer-legal">Bone is an independent open-source project. MIT, as declared in Cargo.toml. Note: an older “Bone Lisp” exists, so publishing or selling as just “Bone” may conflict; personal use is fine.</p></div></footer>
-<script src="/assets/app.js?v=8" defer></script></body></html>
+<script src="/assets/app.js?v=9" defer></script></body></html>

@@ -1,16 +1,17 @@
 # Bone — production roadmap
 
 What Bone still needs before anyone should call it production-ready.
-Current state: **v0.3.0-alpha** — early alpha, experimental; syntax,
+Current state: **v0.4.0-alpha** — early alpha, experimental; syntax,
 stdlib, and behavior may still change. This file is the honest gap
 list, not a schedule. Nothing here is promised for a specific version.
 
 ## Language and compiler
 
-- **Self-hosting Stage 2**: codegen written in Bone, then the Bone
-  compiler compiles itself with a fixed-point check (Stage 1 frontend
-  is done; codegen is still Rust + Cranelift, so Bone does not yet
-  compile itself). Stage 3 retires Rust to a frozen seed.
+- **Self-hosting Stage 3**: Stage 2 is done (v0.4.0-alpha) — codegen,
+  encoder/ELF writer, and runtime written in Bone; byte-identical
+  fixed point on Linux x86_64. Remaining: retire Rust to a frozen
+  seed, Windows/ARM64 encoders in the Bone backend, TLS there,
+  allocator that frees, checker parity hardening.
 - **Borrow checker / lifetimes — NOT implemented; this is the plan,
   not a feature.** Today: heap values + arena allocator, closures
   capture by value, and mutating a shared `Vec`/`Map`/`String`

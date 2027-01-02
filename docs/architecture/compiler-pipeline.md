@@ -1,23 +1,25 @@
 # Bone compiler pipeline
 
 How a `.bone` file becomes a native executable, which source file owns
-each stage, and where the self-hosted Stage 1 frontend, diagnostics,
+each stage, and where the self-hosted Stage 2 compiler, diagnostics,
 formatter, and audit command fit. Written from the implementation in
-`src/`, `runtime/`, and `selfhost/` at version `0.3.0-alpha`
+`src/`, `runtime/`, and `selfhost/` at version `0.4.0-alpha`
 (`VERSION` in `src/main.rs`). The binary contract between emitted code
 and the runtime is in [runtime-abi.md](runtime-abi.md).
 
-There are two frontends and one backend:
+There are two compilers:
 
-- **Stage 0** — the shipping compiler, written in Rust (`src/*.rs`,
+- **Stage 0** — the reference compiler, written in Rust (`src/*.rs`,
   Cranelift 0.128 per `Cargo.toml`). It does everything: lex, parse,
-  check, codegen, link.
-- **Stage 1** — a frontend written in Bone itself (`selfhost/*.bone`):
-  lexer, parser, AST, diagnostics, module loader, and a core type
-  checker. It is compiled to a native binary *by* Stage 0 and checked
-  against Stage 0 by a parity harness. It has **no codegen**; Bone does
-  not yet compile itself (that is Stage 2). See
-  [Self-hosting](#self-hosting-stage-1-frontend).
+  check, codegen, link, for Linux x86_64 / Windows x86_64 / Linux
+  ARM64. It is also the bootstrap seed for Stage 2.
+- **Stage 2** — the compiler written in Bone itself
+  (`selfhost/*.bone`): lexer, parser, AST, diagnostics, module
+  loader, core type checker, stack-machine codegen
+  (`codegen.bone`), x86_64 encoder + ELF writer (`emit.bone`), and a
+  Bone-written runtime (`runtime_src.bone`, embedded). It compiles
+  itself to a byte-identical fixed point on Linux x86_64 and shells
+  out to nothing. See [Self-hosting](#self-hosting-stage-2-compiler-in-bone).
 
 ## Pipeline at a glance
 
@@ -308,10 +310,11 @@ bypass the stages above except where noted.
 `dump-tokens`/`dump-ast` exist for the self-host parity harness; they are
 not a stable public API.
 
-## Self-hosting: Stage 1 frontend
+## Self-hosting: Stage 2 compiler in Bone
 
-`selfhost/` contains the compiler frontend rewritten in Bone, compiled by
-Stage 0 (`./bone build selfhost/main.bone -o selfhost/bone-frontend`):
+`selfhost/` contains the compiler rewritten in Bone. Stage 0 builds
+the seed (`./bone build selfhost/main.bone -o /tmp/bone2`); after that
+the Bone-written compiler builds itself:
 
 | File | Mirrors | Notes |
 |---|---|---|
@@ -319,9 +322,12 @@ Stage 0 (`./bone build selfhost/main.bone -o selfhost/bone-frontend`):
 | `selfhost/parser.bone` | `src/parser.rs` | recursive-descent parser |
 | `selfhost/ast.bone` | `src/ast.rs` + `src/dump.rs` | arena AST (`Vec<Node>` + Int indices); node kinds/kid layouts are the parity contract with `dump-ast` |
 | `selfhost/diag.bone` | `src/diag.rs` | diagnostics + JSON, same shape as above |
-| `selfhost/loader.bone` | `src/loader.rs` | module loader |
+| `selfhost/loader.bone` | `src/loader.rs` | module loader + path package deps |
 | `selfhost/checker.bone` | `src/checker*.rs` + `src/stdlib.rs` | core checker, documented subset (below) |
-| `selfhost/main.bone` | part of `src/main.rs` | CLI: `tokens` / `ast` / `check [--json]` only |
+| `selfhost/codegen.bone` | `src/codegen*.rs` | stack-machine lowering to x86_64 (7,690 lines) |
+| `selfhost/emit.bone` | Cranelift + linker | x86_64 encoder + static ELF writer |
+| `selfhost/runtime_src.bone` | `runtime/bone_runtime.c` | runtime written in Bone, embedded via `runtime_embed.bone` |
+| `selfhost/main.bone` | part of `src/main.rs` | CLI: `tokens` / `ast` / `check [--json]` / `build` / `test` |
 
 **Parity.** `selfhost/parity.py` runs both frontends over every file in
 `examples/`, `selfhost/*.bone` (the frontend checking its own source),
@@ -329,19 +335,24 @@ and `selfhost/corpus/` (valid + invalid programs), comparing three ways
 per file: tokens (exact stdout + exit code; on error, diagnostic
 line/column and code), AST (same), and `check --json` (ok flag, exit
 code, and first diagnostic's line/column/code). The documented result is
-**168/168 comparisons passed across 56 files** (`selfhost/README.md`).
-That is a finite-corpus result, not proof of equivalence: the Stage 1
-checker is a deliberate subset — types are canonical strings with an
+**180/180 comparisons passed across 60 files** (`selfhost/README.md`).
+That is a finite-corpus result, not proof of equivalence: the checker
+is a deliberate subset — types are canonical strings with an
 Unknown-permissive rule (only known-vs-known mismatches error), and
 `selfhost/README.md` lists what is not covered (full inference, trait
 bounds at call sites, comptime evaluation, unsafe/pointer discipline,
 macro expansion beyond existence/arity, and more). Stage 1 therefore
-accepts some programs Stage 0 rejects, by design, and is not yet a
-replacement for the Stage 0 checker.
+accepts some programs Stage 0 rejects, by design.
 
-**What Stage 1 does not have:** codegen, linking, `fmt`, `audit`,
-`test`, or `build`/`run`. The backend is still Rust + Cranelift
-(`src/codegen*.rs`), so Bone cannot compile itself yet. The recorded
-roadmap (`selfhost/README.md`): codegen in Bone (native backend or
-Cranelift FFI) → Stage 2 self-compile with a fixed-point check → Stage 3
-retire the Rust compiler to a frozen bootstrap seed.
+**Fixed point.** `bone2` (built by Stage 0) builds
+`selfhost/main.bone` -> `bone-frontend2`; `bone-frontend2` builds
+`selfhost/main.bone` -> `bone-stage3`; the last two are byte-identical
+(993,797 bytes, SHA-256
+`09cafbd18d1a88f4908ca18163fbc41755214c553aee53b89014708fabe5c250`).
+`tests/stage2.rs` repeats the chain; `selfhost/stage2_test.py` diffs
+11/11 examples against Stage 0 stdout + exit code.
+
+**Stage 2 limits:** Linux x86_64 only; https `Err` (no TLS); small
+`extern "C"` shim set; path package deps only; never-freeing bump
+allocator; insertion-order maps; no `fmt`/`audit`/`lsp`/`run` in the
+Bone CLI yet. Stage 3 retires Rust to a frozen bootstrap seed.

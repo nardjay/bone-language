@@ -5,7 +5,12 @@ in the spirit of Rust, built to compile **directly to native machine
 code** — no bytecode, no VM, no interpreter, no transpiling to another
 language.
 
-> **Status: Bone v0.3.0-alpha, early alpha.** New in v0.3.0-alpha:
+> **Status: Bone v0.4.0-alpha, early alpha.** New in v0.4.0-alpha:
+> **Stage 2 self-hosting** — codegen, x86_64 encoder + ELF writer, and
+> runtime written in Bone itself (`selfhost/`); the Bone-written
+> compiler compiles itself to a byte-identical fixed point on Linux
+> x86_64 (no Rust/Cranelift/clang/linker on that path; honest limits
+> in [`selfhost/README.md`](selfhost/README.md)). Earlier v0.3.0-alpha:
 > TLS/https in `std.net` `http_get`/`http_post` (Linux, via the system
 > `openssl` command — see [Networking](#networking-threads-and-async)
 > for the exact limits; Windows https is an honest `Err` for now),
@@ -300,14 +305,15 @@ Precisely:
   verification exists. Do not describe CI as added, running, or passing.
 
 Test counts, kept separate because they measure different layers
-(v0.3.1-alpha snapshot; see `docs/AUDIT-v0.3.0.md` for how each was
-checked):
+(v0.4.0-alpha snapshot; see `docs/AUDIT-v0.3.0.md` for how the
+v0.3.1 counts were checked):
 
 | Layer | Command | Count |
 |---|---|---:|
-| Compiler test suite | `cargo test --release` | 281 tests |
+| Compiler test suite | `cargo test --release` | 282 tests (incl. Stage 2 fixed-point) |
 | C runtime smoke test | `runtime/test_main.c` (see `runtime/README.md`) | 203 checks |
-| Stage 0 / Stage 1 parity | `python3 selfhost/parity.py` | 168/168 comparisons across 56 files |
+| Stage 0 / self-hosted parity | `python3 selfhost/parity.py` | 180/180 comparisons across 60 files |
+| Stage 2 examples vs Stage 0 | `python3 selfhost/stage2_test.py` | 11/11 match stdout + exit |
 
 For history: v0.2.1-alpha had **201** `cargo test` tests (the "234"
 that briefly appeared in its changelog entry belongs to v0.3.0; v0.3.0 itself had 234); the
@@ -335,8 +341,9 @@ with `bone run examples/player.bone`.
 - [`docs/architecture/runtime-abi.md`](docs/architecture/runtime-abi.md)
   — runtime value representation, entry points, and ABI rules.
 - [`runtime/README.md`](runtime/README.md) — native runtime contract.
-- [`selfhost/README.md`](selfhost/README.md) — Stage 1 frontend written
-  in Bone, parity harness, and checker coverage.
+- [`selfhost/README.md`](selfhost/README.md) — Stage 2 compiler written
+  in Bone (frontend + codegen + runtime), fixed-point proof, parity
+  harness, and honest limits.
 - [`docs/SPEC.md`](docs/SPEC.md) / [`docs/SYNTAX.md`](docs/SYNTAX.md) —
   the original design spec and Style B indent syntax law (the superseded
   braces draft is archived at `docs/archive/SYNTAX-braces-v1.md`).
@@ -350,12 +357,12 @@ with `bone run examples/player.bone`.
 - [`docs/package-manager.md`](docs/package-manager.md) — `bone.toml`,
   `bone.lock`, path/git dependencies (no central registry yet).
 - [`docs/production-roadmap.md`](docs/production-roadmap.md) — what
-  production still needs (registry, Stage 2, CI, hardware verification,
-  and the remaining TLS/async/LSP limits).
+  production still needs (borrow checker, registry, CI, hardware
+  verification, and the remaining TLS/async/LSP limits).
 - [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) — published
   benchmarks vs Rust/C/Go/Python with methodology and caveats
   (sources + `run.py` in `benchmarks/`).
-- [`CHANGELOG.md`](CHANGELOG.md) — release notes (v0.3.0-alpha current;
+- [`CHANGELOG.md`](CHANGELOG.md) — release notes (v0.4.0-alpha current;
   v0.1.0 alpha relabel kept as history).
 - [`REVIEW-FIXES.md`](REVIEW-FIXES.md) — audit/review fix trail.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — how to build, test, and
@@ -392,17 +399,18 @@ Honest alpha limits (full list in `FEATURES.md` / `LANGUAGE.md` §11):
 
 ## Roadmap: self-hosting
 
-Stage 0 (this release): compiler written in Rust. Stage 1 (done,
-frontend): lexer, parser, AST, diagnostics, module loader, and a core
-type checker written in Bone under `selfhost/`. The Stage 1 frontend
-passes **168/168 comparisons against Stage 0 across the documented test
-corpus (56 files)** — a finite corpus, so this does not establish
-complete compiler equivalence; the checker remains a documented subset
-and is **not yet a replacement for the complete Stage 0 compiler**
-(details and exclusions in `selfhost/README.md`). Codegen is still Rust
-+ Cranelift, so Bone does not yet compile itself. Stage 2: Bone-written
-codegen, then the Bone compiler compiles itself with a fixed-point
-check. Stage 3: Rust retired to a frozen seed.
+Stage 0: compiler written in Rust + Cranelift (reference compiler and
+bootstrap seed). Stage 1 (done): frontend in Bone. **Stage 2 (done,
+v0.4.0-alpha): codegen, x86_64 encoder + ELF writer, and runtime in
+Bone; the Bone-written compiler compiles itself to a byte-identical
+fixed point** (993,797 bytes, SHA-256
+`09cafbd18d1a88f4908ca18163fbc41755214c553aee53b89014708fabe5c250`;
+proof and limits in `selfhost/README.md`). Parity is **180/180
+comparisons across the documented test corpus (60 files)** — a finite
+corpus, so this does not establish complete compiler equivalence; the
+checker remains a documented subset. Stage 2 backend is Linux x86_64
+only, https is an honest `Err` there, and its allocator never frees.
+Stage 3: Rust retired to a frozen seed.
 
 ## Contributing
 

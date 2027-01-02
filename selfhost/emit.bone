@@ -1,0 +1,278 @@
+// x86_64 machine-code emitter + static ELF64 writer (self-host Stage 2).
+//
+// Written in Bone, compiled by the Stage 0 compiler. This is the
+// backend half of the self-hosted compiler: codegen emits instruction
+// bytes into an Emit, defines labels in three sections, records
+// patches, and finish() resolves everything into a complete static
+// ELF64 executable as Vec<Int> (one byte 0..255 per slot).
+//
+// Sections / label kinds:
+//   kind 0 = code (.text)   kind 1 = data (.rodata-ish)   kind 2 = bss
+// Patch kinds stored in patch_kind:
+//   0/1/2 = rel32 to a code/data/bss label
+//           (value = target_addr - (patch_addr + 4))
+//   3/4/5 = abs64 address of a code/data/bss label
+// Callers of rel32/abs64/lea_rip always pass the label kind 0/1/2,
+// abs64 stores kind + 3 internally.
+//
+// ELF layout (ET_EXEC, x86_64, deterministic, no Map iteration):
+//   base 0x400000, ELF header + 2 program headers in the first page.
+//   Code at file offset 0x1000, vaddr 0x401000. Data right after code
+//   (16-byte aligned) in the same PT_LOAD (R+X, flags 5) covering
+//   headers..data end, p_filesz == p_memsz.
+//   BSS is a second PT_LOAD (R+W, flags 6), p_filesz 0,
+//   p_memsz = bss_size, vaddr = align_up(base + rx_filesz, 0x1000)
+//   + 0x1000, p_offset = align_up(rx_filesz, 0x1000) so p_offset is
+//   congruent to p_vaddr modulo 0x1000. No section headers.
+//   Entry point is the code address of the entry label.
+// Undefined or duplicate labels panic with the label name.
+//
+// Register encoding: rax0 rcx1 rdx2 rbx3 rsp4 rbp5 rsi6 rdi7
+// r8..r15 = 8..15. REX.W = 0x48, REX.R bit 0x04 extends the reg
+// field, REX.B bit 0x01 extends the r/m (or opcode-reg) field.
+
+pub struct Emit:
+    pub code: Vec<Int>
+    pub data: Vec<Int>
+    pub bss_size: Int
+    pub labels: Vec<String>
+    pub label_pos: Vec<Int>
+    pub label_kind: Vec<Int>
+    pub patch_pos: Vec<Int>
+    pub patch_label: Vec<String>
+    pub patch_kind: Vec<Int>
+    pub label_index: Map<String, Int>
+
+pub fn emit_new() -> Emit:
+    return Emit(code=[], data=[], bss_size=0, labels=[], label_pos=[], label_kind=[], patch_pos=[], patch_label=[], patch_kind=[], label_index={})
+
+fn align_up(v: Int, n: Int) -> Int:
+    return (v + n - 1) / n * n
+
+fn check_reg(reg: Int):
+    if reg < 0 or reg > 15:
+        panic("bad register: {reg}")
+
+fn check_kind(kind: Int):
+    if kind < 0 or kind > 2:
+        panic("bad label kind: {kind}")
+
+// Little-endian appenders for building the ELF header.
+fn put16(mut out: Vec<Int>, v: Int):
+    for i in 0..2:
+        out.push((v >> (i * 8)) & 255)
+
+fn put32(mut out: Vec<Int>, v: Int):
+    for i in 0..4:
+        out.push((v >> (i * 8)) & 255)
+
+fn put64(mut out: Vec<Int>, v: Int):
+    for i in 0..8:
+        out.push((v >> (i * 8)) & 255)
+
+fn put_phdr(mut out: Vec<Int>, flags: Int, offset: Int, vaddr: Int, filesz: Int, memsz: Int):
+    put32(out, 1)
+    put32(out, flags)
+    put64(out, offset)
+    put64(out, vaddr)
+    put64(out, vaddr)
+    put64(out, filesz)
+    put64(out, memsz)
+    put64(out, 0x1000)
+
+impl Emit:
+    // ---- code section ----
+
+    pub fn byte(mut self, b: Int):
+        self.code.push(b & 255)
+
+    pub fn bytes(mut self, bs: Vec<Int>):
+        for b in bs:
+            self.byte(b)
+
+    pub fn u32le(mut self, v: Int):
+        for i in 0..4:
+            self.byte((v >> (i * 8)) & 255)
+
+    pub fn i32le(mut self, v: Int):
+        self.u32le(v)
+
+    pub fn u64le(mut self, v: Int):
+        for i in 0..8:
+            self.byte((v >> (i * 8)) & 255)
+
+    pub fn pos(self) -> Int:
+        return self.code.len()
+
+    // ---- labels ----
+
+    fn define(mut self, name: String, kind: Int, at: Int):
+        let key = kind.to_string() + "\n" + name
+        if self.label_index.has(key):
+            panic("duplicate label: {name}")
+        self.label_index.set(key, self.labels.len())
+        self.labels.push(name)
+        self.label_pos.push(at)
+        self.label_kind.push(kind)
+
+    pub fn label(mut self, name: String):
+        self.define(name, 0, self.code.len())
+
+    pub fn data_label(mut self, name: String):
+        self.define(name, 1, self.data.len())
+
+    pub fn bss_label(mut self, name: String, size: Int):
+        if size < 0:
+            panic("negative bss size for label: {name}")
+        self.bss_size = align_up(self.bss_size, 8)
+        self.define(name, 2, self.bss_size)
+        self.bss_size += size
+
+    // ---- data section ----
+
+    pub fn data_byte(mut self, b: Int):
+        self.data.push(b & 255)
+
+    pub fn data_bytes(mut self, bs: Vec<Int>):
+        for b in bs:
+            self.data_byte(b)
+
+    pub fn data_u64le(mut self, v: Int):
+        for i in 0..8:
+            self.data_byte((v >> (i * 8)) & 255)
+
+    pub fn data_align(mut self, n: Int):
+        if n < 1:
+            panic("bad data alignment: {n}")
+        while self.data.len() % n != 0:
+            self.data.push(0)
+
+    // ---- patches ----
+
+    pub fn rel32(mut self, name: String, kind: Int):
+        check_kind(kind)
+        self.patch_pos.push(self.code.len())
+        self.patch_label.push(name)
+        self.patch_kind.push(kind)
+        self.bytes([0, 0, 0, 0])
+
+    pub fn abs64(mut self, name: String, kind: Int):
+        check_kind(kind)
+        self.patch_pos.push(self.code.len())
+        self.patch_label.push(name)
+        self.patch_kind.push(kind + 3)
+        self.bytes([0, 0, 0, 0, 0, 0, 0, 0])
+
+    // ---- instructions ----
+
+    pub fn call_label(mut self, name: String):
+        self.byte(0xE8)
+        self.rel32(name, 0)
+
+    pub fn jmp_label(mut self, name: String):
+        self.byte(0xE9)
+        self.rel32(name, 0)
+
+    pub fn jcc_label(mut self, cc: Int, name: String):
+        self.byte(0x0F)
+        self.byte(0x80 | (cc & 15))
+        self.rel32(name, 0)
+
+    pub fn lea_rip(mut self, reg: Int, name: String, kind: Int):
+        check_reg(reg)
+        check_kind(kind)
+        let mut rex = 0x48
+        if reg >= 8:
+            rex = rex | 0x04
+        self.byte(rex)
+        self.byte(0x8D)
+        self.byte(((reg & 7) << 3) | 5)
+        self.rel32(name, kind)
+
+    pub fn mov_imm64(mut self, reg: Int, v: Int):
+        check_reg(reg)
+        let mut rex = 0x48
+        if reg >= 8:
+            rex = rex | 0x01
+        self.byte(rex)
+        self.byte(0xB8 | (reg & 7))
+        self.u64le(v)
+
+    pub fn push_reg(mut self, reg: Int):
+        check_reg(reg)
+        if reg >= 8:
+            self.byte(0x41)
+        self.byte(0x50 | (reg & 7))
+
+    pub fn pop_reg(mut self, reg: Int):
+        check_reg(reg)
+        if reg >= 8:
+            self.byte(0x41)
+        self.byte(0x58 | (reg & 7))
+
+    pub fn ret(mut self):
+        self.byte(0xC3)
+
+    // ---- ELF output ----
+
+    fn addr_of(self, name: String, kind: Int, code_vaddr: Int, data_vaddr: Int, bss_vaddr: Int) -> Int:
+        let i = self.label_index.get(kind.to_string() + "\n" + name).unwrap_or(-1)
+        if i >= 0:
+            let at = self.label_pos[i]
+            if kind == 0:
+                return code_vaddr + at
+            elif kind == 1:
+                return data_vaddr + at
+            else:
+                return bss_vaddr + at
+        panic("undefined label: {name}")
+
+    pub fn finish(mut self, entry_label: String) -> Vec<Int>:
+        let base = 0x400000
+        let code_off = 0x1000
+        let code_vaddr = base + code_off
+        let data_off = align_up(code_off + self.code.len(), 16)
+        let data_vaddr = base + data_off
+        let rx_filesz = data_off + self.data.len()
+        let bss_off = align_up(rx_filesz, 0x1000)
+        let bss_vaddr = align_up(base + rx_filesz, 0x1000) + 0x1000
+        let entry = self.addr_of(entry_label, 0, code_vaddr, data_vaddr, bss_vaddr)
+        for i in 0..self.patch_pos.len():
+            let pk = self.patch_kind[i]
+            let target = self.addr_of(self.patch_label[i], pk % 3, code_vaddr, data_vaddr, bss_vaddr)
+            let p = self.patch_pos[i]
+            if pk < 3:
+                let value = target - (code_vaddr + p + 4)
+                for j in 0..4:
+                    self.code[p + j] = (value >> (j * 8)) & 255
+            else:
+                for j in 0..8:
+                    self.code[p + j] = (target >> (j * 8)) & 255
+        let mut out: Vec<Int> = []
+        let ident = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for b in ident:
+            out.push(b)
+        put16(out, 2)
+        put16(out, 62)
+        put32(out, 1)
+        put64(out, entry)
+        put64(out, 64)
+        put64(out, 0)
+        put32(out, 0)
+        put16(out, 64)
+        put16(out, 56)
+        put16(out, 2)
+        put16(out, 0)
+        put16(out, 0)
+        put16(out, 0)
+        put_phdr(out, 5, 0, base, rx_filesz, rx_filesz)
+        put_phdr(out, 6, bss_off, bss_vaddr, 0, self.bss_size)
+        while out.len() < code_off:
+            out.push(0)
+        for b in self.code:
+            out.push(b)
+        while out.len() < data_off:
+            out.push(0)
+        for b in self.data:
+            out.push(b)
+        return out

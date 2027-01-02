@@ -1,0 +1,3974 @@
+// Stage 2 runtime library, written in Bone (Linux x86_64 only).
+//
+// This file is NOT imported by Stage 0 and does not typecheck with
+// ./bone: it uses compiler intrinsics (__syscall, __load64, ...)
+// that only the Bone-written Stage 2 codegen provides. The codegen
+// parses and compiles this file together with the user program.
+// Syntax is ordinary Bone Style B; only the intrinsic names and the
+// pointer/integer coercions below are special.
+//
+// CODEGEN CONTRACT (what this file assumes):
+// - Every value is one i64 slot. String ptr -> [len][bytes][0];
+//   Vec ptr -> [len][cap][items ptr]; Map ptr -> [len][cap]
+//   [keys ptr][vals ptr][key_kind][state ptr][used][hashes ptr]
+//   (offsets 0,8,16,24,32,40,48,56; Stage 0 layout for the first
+//   five fields, ours after that). Struct/enum/Option/Result/tuple
+//   are slot arrays; Option/Result are [tag, payload] with
+//   None/Err tag 0 and Some/Ok tag 1. Closure env is
+//   [fnptr, captures...] and calling a closure value f(args) works.
+// - String/Vec/Map/closure values coerce freely to and from Int
+//   (they are pointers in slots). Bool is 0/1. Float arguments and
+//   results named *_bits are raw IEEE-754 bits in an Int slot.
+// - Integer arithmetic in THIS file wraps modulo 2^64 (like the C
+//   runtime): the codegen must not emit overflow panics for
+//   runtime_src.bone. Hashing, the RNG, and address arithmetic rely
+//   on wrapping. User code keeps its overflow checks.
+// - Intrinsics: __syscall(n,a1..a6), __load8/16/32/64,
+//   __store8/16/32/64, __bss_load(i)/__bss_store(i,v) (64 zero-init
+//   global slots), __fadd/__fsub/__fmul/__fdiv/__fmod,
+//   __fcmp(a,b) -> -1/0/1 (2 for NaN), __itof, __ftoi (truncating),
+//   __fsqrt/__fsin/__fcos, __fbits_neg, __fabs_bits,
+//   __atomic_load/store/add/cas, __memcpy/__memset/__memcmp, and
+//   __spawn_task(env, handle) -> tid (see rt_thread_spawn).
+// - rt_task_finish(handle, result) below is called by the codegen
+//   thread trampoline after the closure returns; the trampoline
+//   then exits the thread (exit syscall, not exit_group).
+// - String literals in this file are ordinary Bone strings;
+//   rt_alloc must work before any literal is touched only in the
+//   sense that literals are static data (no allocation).
+//
+// BSS SLOT ASSIGNMENTS (__bss_load/__bss_store indices):
+//   0 arena base        1 arena bump ptr    2 arena end
+//   3 argc              4 argv              5 envp
+//   6 rng state         7 rng lock          8 print lock
+//   9 stdin buf ptr    10 stdin pos        11 stdin len
+//  12 stdin eof        13 stdin lock       14 live-task counter
+//                                          word ptr (lazy)
+//  15 main thread tid  16 dns query id     17 alloc fallback lock
+//  18..63 reserved (zero)
+//
+// DEVIATIONS FROM STAGE 0 (documented, deliberate):
+// - https:// is an Err: "https not supported in Stage 2 backend
+//   (no TLS)". Stage 0 shells out to openssl; Stage 2 does not.
+// - Allocation is a 16 GiB virtual NORESERVE bump arena, never freed.
+//   Stage 0 has a free list; observable behavior is the same
+//   except memory use and that rt_alloc never returns 0.
+// - Map iteration order is insertion order here; Stage 0 iterates
+//   in hash order (unspecified). Insertion order is deterministic
+//   and preserves JSON document order.
+// - rt_parse_float is correctly rounded (exact bignum, like
+//   Stage 0); rt_fmt_float is shortest round-trip, same format.
+// - Net error strings follow Stage 0's "ctx: detail" shape with
+//   the same details where probed; some rare paths may differ.
+// - Thread join is futex-based on the handle (no tid wait), so
+//   joining twice returns the result again instead of erroring.
+
+// ------------------------------------------------------------------
+// Small helpers
+// ------------------------------------------------------------------
+
+fn rt_ld(p: Int, off: Int) -> Int:
+    return __load64(p + off)
+
+fn rt_st(p: Int, off: Int, v: Int):
+    __store64(p + off, v)
+
+fn rt_min_i(a: Int, b: Int) -> Int:
+    return a if a < b else b
+
+fn rt_max_i(a: Int, b: Int) -> Int:
+    return a if a > b else b
+
+// Logical (unsigned) right shift, 0 <= n < 64.
+fn rt_ushr(x: Int, n: Int) -> Int:
+    if n == 0:
+        return x
+    return (x >> n) & ((1 << (64 - n)) - 1)
+
+// Unsigned less-than via sign-bit flip.
+fn rt_ult(a: Int, b: Int) -> Bool:
+    return (a ^ (1 << 63)) < (b ^ (1 << 63))
+
+fn rt_ule(a: Int, b: Int) -> Bool:
+    return not rt_ult(b, a)
+
+// Unsigned divmod: returns quotient, remainder via out slot ptr.
+// Bitwise long division; used rarely (rng range, hashing).
+fn rt_udivmod(a: Int, b: Int, rem_out: Int) -> Int:
+    let mut q = 0
+    let mut r = 0
+    let mut i = 63
+    while i >= 0:
+        r = (r << 1) | ((a >> i) & 1)
+        if rt_ule(b, r):
+            r = r - b
+            q = q | (1 << i)
+        i -= 1
+    if rem_out != 0:
+        __store64(rem_out, r)
+    return q
+
+fn rt_umod(a: Int, b: Int) -> Int:
+    let slot = rt_alloc(8)
+    rt_udivmod(a, b, slot)
+    return __load64(slot)
+
+// splitmix64 finalizer (wrapping arithmetic, see header).
+fn rt_splitmix(x: Int) -> Int:
+    let mut z = x + ((0x9e3779b9 << 32) | 0x7f4a7c15)
+    z = (z ^ rt_ushr(z, 30)) * ((0xbf58476d << 32) | 0x1ce4e5b9)
+    z = (z ^ rt_ushr(z, 27)) * ((0x94d049bb << 32) | 0x133111eb)
+    return z ^ rt_ushr(z, 31)
+
+// ------------------------------------------------------------------
+// Locks (futex-based; word is a 4-byte int at addr, 0=free 1=held
+// 2=held with waiters). Used for print/stdin/rng/channel/mutex.
+// ------------------------------------------------------------------
+
+fn rt_futex_wait(addr: Int, val: Int, timeout_ms: Int) -> Int:
+    // futex(addr, FUTEX_WAIT=0, val, timeout or NULL)
+    if timeout_ms < 0:
+        return __syscall(202, addr, 0, val, 0, 0, 0)
+    let ts = rt_alloc(16)
+    __store64(ts, timeout_ms / 1000)
+    __store64(ts + 8, (timeout_ms % 1000) * 1000000)
+    return __syscall(202, addr, 0, val, ts, 0, 0)
+
+fn rt_futex_wake(addr: Int, n: Int) -> Int:
+    return __syscall(202, addr, 1, n, 0, 0, 0)
+
+fn rt_lock_word(addr: Int):
+    // Fast path: 0 -> 1.
+    if __atomic_cas(addr, 0, 1) != 0:
+        return
+    while true:
+        // Mark contended and sleep while it stays 2.
+        let old = __atomic_load(addr)
+        if old == 0:
+            if __atomic_cas(addr, 0, 2) != 0:
+                return
+            continue
+        if old == 1:
+            __atomic_cas(addr, 1, 2)
+        rt_futex_wait(addr, 2, -1)
+
+fn rt_unlock_word(addr: Int):
+    let old = __atomic_add(addr, -1)
+    if old != 1:
+        // Was 2 (waiters): reset to 0 and wake one. The add above
+        // left it at 1; store 0 then wake. A racing locker that
+        // CASes 0->1 after our store is fine; a waiter that wakes
+        // re-checks via the lock loop.
+        __atomic_store(addr, 0)
+        rt_futex_wake(addr, 1)
+
+// BSS-slot lock: the lock word lives in the low 4 bytes of a
+// dedicated allocation whose pointer is stored in the slot, so
+// __atomic_* always sees a real address. Lazily created; creation
+// race is benign (loser's word is leaked, both words start 0 but
+// only the winner's is ever used after the CAS... to be safe the
+// CAS winner is the only word anyone locks: losers re-read).
+fn rt_bss_lock_addr(slot: Int) -> Int:
+    let mut p = __bss_load(slot)
+    if p == 0:
+        let fresh = rt_alloc(8)
+        // First writer wins; rt_alloc is atomic-bump so fresh is
+        // unique. Use CAS on a scratch? BSS has no atomic op, so
+        // guard creation with slot 17 spinlock via atomic on a
+        // fixed scratch word allocated by rt_init into slot 17.
+        let guard = __bss_load(17)
+        if guard != 0:
+            rt_lock_word(guard)
+            p = __bss_load(slot)
+            if p == 0:
+                __bss_store(slot, fresh)
+                p = fresh
+            rt_unlock_word(guard)
+        else:
+            __bss_store(slot, fresh)
+            p = fresh
+    return p
+
+fn rt_bss_lock(slot: Int):
+    rt_lock_word(rt_bss_lock_addr(slot))
+
+fn rt_bss_unlock(slot: Int):
+    rt_unlock_word(rt_bss_lock_addr(slot))
+
+// ------------------------------------------------------------------
+// Allocation: 16 GiB virtual bump arena (NORESERVE, lazy), 16-byte aligned, zeroed (fresh
+// mmap pages; bump never reuses, so memory is always zero).
+// ------------------------------------------------------------------
+
+fn rt_alloc(bytes: Int) -> Int:
+    if bytes < 0:
+        rt_panic_cstr("allocation size is negative")
+    if bytes > (1 << 62):
+        rt_panic_cstr("allocation too large")
+    let size = (bytes + 15) & ~15
+    let size2 = 16 if size == 0 else size
+    // Atomic bump: slot 1 holds the bump pointer in memory so
+    // __atomic_add can operate on it. rt_init stores the address
+    // of the bump word in BSS 1... see rt_init: BSS 1 is the
+    // ADDRESS of the bump word (allocated in the arena head).
+    let bump_word = __bss_load(1)
+    let old = __atomic_add(bump_word, size2)
+    if old + size2 > __bss_load(2) or old < __bss_load(0):
+        rt_write_cstr(2, "panic: out of memory\n")
+        rt_exit(101)
+    return old
+
+fn rt_alloc_slots(n: Int) -> Int:
+    if n < 0 or n > (1 << 58):
+        rt_panic_cstr("allocation too large")
+    return rt_alloc(n * 8)
+
+// ------------------------------------------------------------------
+// Exit / panic / raw writes
+// ------------------------------------------------------------------
+
+fn rt_exit(code: Int) -> Int:
+    __syscall(231, code, 0, 0, 0, 0, 0)
+    return 0
+
+fn rt_write_all(fd: Int, ptr: Int, len: Int):
+    let mut pos = 0
+    while pos < len:
+        let n = __syscall(1, fd, ptr + pos, len - pos, 0, 0, 0)
+        if n == -4:
+            continue
+        if n <= 0:
+            return
+        pos += n
+
+fn rt_cstr_len(p: Int) -> Int:
+    let mut n = 0
+    while __load8(p + n) != 0:
+        n += 1
+    return n
+
+// Write a Bone string literal's bytes. Literals are String ptrs,
+// so this is just rt_write_str without the lock (panic path).
+fn rt_write_cstr(fd: Int, s: String):
+    rt_write_all(fd, s + 8, __load64(s))
+
+fn rt_write_i64_fd(fd: Int, v: Int):
+    let buf = rt_alloc(24)
+    let mut pos = 24
+    let mut mag = v
+    if v < 0:
+        mag = 0 - v
+        if v == (1 << 63):
+            mag = 1 << 63
+    if mag == 0:
+        pos -= 1
+        __store8(buf + pos, 48)
+    while mag != 0:
+        pos -= 1
+        // mag is unsigned here; for INT_MIN mag == 2^63 which is
+        // negative as i64, so use unsigned mod/div by 10.
+        let rem_slot = rt_alloc(8)
+        let q = rt_udivmod(mag, 10, rem_slot)
+        __store8(buf + pos, 48 + __load64(rem_slot))
+        mag = q
+    if v < 0:
+        pos -= 1
+        __store8(buf + pos, 45)
+    rt_write_all(fd, buf + pos, 24 - pos)
+
+fn rt_panic_cstr(msg: String) -> Int:
+    rt_write_cstr(2, "panic: ")
+    rt_write_cstr(2, msg)
+    rt_write_cstr(2, "\n")
+    rt_exit(101)
+    return 0
+
+// "panic: {msg} at {file}:{line}\n", exit 101. Empty file omits
+// the " at ..." part (Stage 0 always prints it; codegen passes a
+// real file for user panics).
+fn rt_panic(msg: String, file: String, line: Int) -> Int:
+    rt_write_cstr(2, "panic: ")
+    rt_write_cstr(2, msg)
+    if __load64(file) > 0:
+        rt_write_cstr(2, " at ")
+        rt_write_cstr(2, file)
+        rt_write_cstr(2, ":")
+        rt_write_i64_fd(2, line)
+    rt_write_cstr(2, "\n")
+    rt_exit(101)
+    return 0
+
+fn rt_panic_index(idx: Int, len: Int) -> Int:
+    rt_write_cstr(2, "panic: index out of bounds: index ")
+    rt_write_i64_fd(2, idx)
+    rt_write_cstr(2, ", length ")
+    rt_write_i64_fd(2, len)
+    rt_write_cstr(2, "\n")
+    rt_exit(101)
+    return 0
+
+fn rt_panic_depth() -> Int:
+    return rt_panic_cstr("stack overflow: recursion too deep (call depth limit 10000)")
+
+// ------------------------------------------------------------------
+// Init
+// ------------------------------------------------------------------
+
+fn rt_init(argc: Int, argv: Int, envp: Int) -> Vec<String>:
+    // mmap(NULL, 16GiB virtual, PROT_READ|PROT_WRITE=3,
+    //      MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE = 0x4022, -1, 0)
+    let size = 1 << 34
+    let base = __syscall(9, 0, size, 3, 0x4022, -1, 0)
+    if base < 0 and base > -4096:
+        // No arena yet: write raw and exit.
+        __syscall(1, 2, 0, 0, 0, 0, 0)
+        __syscall(231, 101, 0, 0, 0, 0, 0)
+    __bss_store(0, base)
+    __bss_store(2, base + size)
+    // Bump word lives at arena head; bump starts after it.
+    __store64(base, base + 64)
+    __bss_store(1, base)
+    __bss_store(3, argc)
+    __bss_store(4, argv)
+    __bss_store(5, envp)
+    // Lock-creation guard word (slot 17).
+    let guard = rt_alloc(8)
+    __bss_store(17, guard)
+    // Main tid (gettid = 186).
+    __bss_store(15, __syscall(186, 0, 0, 0, 0, 0, 0))
+    // Seed rng lazily on first use (state 0 = unseeded), matching
+    // Stage 0; still try getrandom now so fork-less determinism
+    // of seed(0) behaves the same.
+    let seed_slot = rt_alloc(8)
+    let r = __syscall(318, seed_slot, 8, 0, 0, 0, 0)
+    if r == 8 and __load64(seed_slot) != 0:
+        __bss_store(6, __load64(seed_slot))
+    // Args vec excluding argv[0].
+    let args = rt_vec_new(argc)
+    let mut i = 1
+    while i < argc:
+        let cstr = __load64(argv + i * 8)
+        rt_vec_push(args, rt_str_from_bytes(cstr, rt_cstr_len(cstr)))
+        i += 1
+    return args
+
+// ------------------------------------------------------------------
+// Strings. Layout [len][bytes][0]. Null ptr (0) reads as "".
+// ------------------------------------------------------------------
+
+fn rt_str_len(s: String) -> Int:
+    if s == 0:
+        return 0
+    return __load64(s)
+
+fn rt_str_data(s: String) -> Int:
+    if s == 0:
+        return rt_alloc(1)
+    return s + 8
+
+fn rt_str_new(len: Int) -> Int:
+    if len < 0 or len > (1 << 62):
+        rt_panic_cstr("string too large")
+    let p = rt_alloc(len + 9)
+    __store64(p, len)
+    __store8(p + 8 + len, 0)
+    return p
+
+fn rt_str_from_bytes(ptr: Int, len: Int) -> String:
+    if len < 0:
+        rt_panic_cstr("string length is negative")
+    if len > 0 and ptr == 0:
+        rt_panic_cstr("string data pointer is null")
+    let p = rt_str_new(len)
+    if len > 0:
+        __memcpy(p + 8, ptr, len)
+    return p
+
+fn rt_str_from_cstr(ptr: Int) -> String:
+    if ptr == 0:
+        return rt_str_from_bytes(0, 0)
+    return rt_str_from_bytes(ptr, rt_cstr_len(ptr))
+
+fn rt_str_concat(a: String, b: String) -> String:
+    let la = rt_str_len(a)
+    let lb = rt_str_len(b)
+    let p = rt_str_new(la + lb)
+    if la > 0:
+        __memcpy(p + 8, a + 8, la)
+    if lb > 0:
+        __memcpy(p + 8 + la, b + 8, lb)
+    return p
+
+fn rt_str_concat3(a: String, b: String, c: String) -> String:
+    return rt_str_concat(rt_str_concat(a, b), c)
+
+fn rt_str_eq(a: String, b: String) -> Bool:
+    if a == b:
+        return true
+    let la = rt_str_len(a)
+    if la != rt_str_len(b):
+        return false
+    if la == 0:
+        return true
+    return __memcmp(a + 8, b + 8, la) == 0
+
+fn rt_str_cmp(a: String, b: String) -> Int:
+    let la = rt_str_len(a)
+    let lb = rt_str_len(b)
+    let n = rt_min_i(la, lb)
+    let mut i = 0
+    while i < n:
+        let ca = __load8(a + 8 + i)
+        let cb = __load8(b + 8 + i)
+        if ca != cb:
+            return -1 if ca < cb else 1
+        i += 1
+    if la == lb:
+        return 0
+    return -1 if la < lb else 1
+
+// UTF-8 decode at byte pos. Returns packed cp<<3 | adv (adv 1..4).
+// Invalid bytes decode as U+FFFD with adv 1 (Stage 0 behavior).
+fn rt_utf8_decode(s: String, bytepos: Int) -> Int:
+    let len = rt_str_len(s)
+    if bytepos < 0 or bytepos >= len:
+        return (0xfffd << 3) | 1
+    let d = s + 8
+    let b0 = __load8(d + bytepos)
+    if b0 < 0x80:
+        return (b0 << 3) | 1
+    let mut cp = 0
+    let mut adv = 0
+    let mut min_cp = 0
+    if b0 >= 0xc2 and b0 <= 0xdf:
+        cp = b0 & 0x1f
+        adv = 2
+        min_cp = 0x80
+    elif b0 >= 0xe0 and b0 <= 0xef:
+        cp = b0 & 0x0f
+        adv = 3
+        min_cp = 0x800
+    elif b0 >= 0xf0 and b0 <= 0xf4:
+        cp = b0 & 0x07
+        adv = 4
+        min_cp = 0x10000
+    else:
+        return (0xfffd << 3) | 1
+    if bytepos + adv > len:
+        return (0xfffd << 3) | 1
+    let mut i = 1
+    while i < adv:
+        let bx = __load8(d + bytepos + i)
+        if bx < 0x80 or bx > 0xbf:
+            return (0xfffd << 3) | 1
+        cp = (cp << 6) | (bx & 0x3f)
+        i += 1
+    if cp < min_cp or cp > 0x10ffff or (cp >= 0xd800 and cp <= 0xdfff):
+        return (0xfffd << 3) | 1
+    return (cp << 3) | adv
+
+fn rt_utf8_encode(cp: Int) -> String:
+    let mut c = cp
+    if c < 0 or c > 0x10ffff or (c >= 0xd800 and c <= 0xdfff):
+        c = 0xfffd
+    let buf = rt_alloc(4)
+    let mut n = 0
+    if c < 0x80:
+        __store8(buf, c)
+        n = 1
+    elif c < 0x800:
+        __store8(buf, 0xc0 | (c >> 6))
+        __store8(buf + 1, 0x80 | (c & 0x3f))
+        n = 2
+    elif c < 0x10000:
+        __store8(buf, 0xe0 | (c >> 12))
+        __store8(buf + 1, 0x80 | ((c >> 6) & 0x3f))
+        __store8(buf + 2, 0x80 | (c & 0x3f))
+        n = 3
+    else:
+        __store8(buf, 0xf0 | (c >> 18))
+        __store8(buf + 1, 0x80 | ((c >> 12) & 0x3f))
+        __store8(buf + 2, 0x80 | ((c >> 6) & 0x3f))
+        __store8(buf + 3, 0x80 | (c & 0x3f))
+        n = 4
+    return rt_str_from_bytes(buf, n)
+
+fn rt_char_count(s: String) -> Int:
+    let len = rt_str_len(s)
+    let mut pos = 0
+    let mut count = 0
+    while pos < len:
+        pos += rt_utf8_decode(s, pos) & 7
+        count += 1
+    return count
+
+// Codepoint index (not byte). Panics like Stage 0:
+// "panic: index out of bounds: index I, length L" where L is the
+// codepoint count (byte len when idx < 0, matching Stage 0).
+fn rt_str_char_at(s: String, idx: Int) -> Int:
+    let len = rt_str_len(s)
+    if idx < 0:
+        rt_panic_index(idx, len)
+    let mut pos = 0
+    let mut i = 0
+    while pos < len:
+        let packed = rt_utf8_decode(s, pos)
+        if i == idx:
+            return packed >> 3
+        pos += packed & 7
+        i += 1
+    rt_panic_index(idx, i)
+    return 0
+
+fn rt_str_chars(s: String) -> Vec<Int>:
+    let out = rt_vec_new(rt_char_count(s))
+    let len = rt_str_len(s)
+    let mut pos = 0
+    while pos < len:
+        let packed = rt_utf8_decode(s, pos)
+        rt_vec_push(out, packed >> 3)
+        pos += packed & 7
+    return out
+
+// Byte-index slice [lo, hi). Bounds-checked, panics, no clamping
+// (Stage 0 bone_rt_str_slice). May split UTF-8.
+fn rt_str_slice(s: String, lo: Int, hi: Int) -> String:
+    let len = rt_str_len(s)
+    if lo < 0 or lo > len:
+        rt_panic_index(lo, len)
+    if hi < lo or hi > len:
+        rt_panic_index(hi, len)
+    if hi == lo:
+        return rt_str_from_bytes(0, 0)
+    return rt_str_from_bytes(s + 8 + lo, hi - lo)
+
+fn rt_str_case(s: String, upper: Bool) -> String:
+    let len = rt_str_len(s)
+    let p = rt_str_new(len)
+    let mut i = 0
+    while i < len:
+        let mut c = __load8(s + 8 + i)
+        if upper and c >= 97 and c <= 122:
+            c -= 32
+        if not upper and c >= 65 and c <= 90:
+            c += 32
+        __store8(p + 8 + i, c)
+        i += 1
+    return p
+
+fn rt_str_upper(s: String) -> String:
+    return rt_str_case(s, true)
+
+fn rt_str_lower(s: String) -> String:
+    return rt_str_case(s, false)
+
+fn rt_is_space_byte(c: Int) -> Bool:
+    return c == 32 or c == 9 or c == 10 or c == 13 or c == 12 or c == 11
+
+fn rt_str_trim(s: String) -> String:
+    let len = rt_str_len(s)
+    let mut a = 0
+    let mut b = len
+    while a < b and rt_is_space_byte(__load8(s + 8 + a)):
+        a += 1
+    while b > a and rt_is_space_byte(__load8(s + 8 + b - 1)):
+        b -= 1
+    return rt_str_slice(s, a, b)
+
+// Naive search from byte offset; empty needle matches at from.
+fn rt_str_find_from(s: String, sub: String, from: Int) -> Int:
+    let hl = rt_str_len(s)
+    let nl = rt_str_len(sub)
+    if nl == 0:
+        return from if from <= hl else -1
+    let mut i = from
+    while i + nl <= hl:
+        if __load8(s + 8 + i) == __load8(sub + 8) and __memcmp(s + 8 + i, sub + 8, nl) == 0:
+            return i
+        i += 1
+    return -1
+
+fn rt_str_index_of(a: String, b: String) -> Int:
+    return rt_str_find_from(a, b, 0)
+
+fn rt_str_contains(a: String, b: String) -> Bool:
+    return rt_str_index_of(a, b) >= 0
+
+fn rt_str_starts_with(a: String, b: String) -> Bool:
+    let la = rt_str_len(a)
+    let lb = rt_str_len(b)
+    if lb > la:
+        return false
+    if lb == 0:
+        return true
+    return __memcmp(a + 8, b + 8, lb) == 0
+
+fn rt_str_ends_with(a: String, b: String) -> Bool:
+    let la = rt_str_len(a)
+    let lb = rt_str_len(b)
+    if lb > la:
+        return false
+    if lb == 0:
+        return true
+    return __memcmp(a + 8 + la - lb, b + 8, lb) == 0
+
+fn rt_str_replace(s: String, from: String, to: String) -> String:
+    let fl = rt_str_len(from)
+    if fl == 0:
+        return rt_str_slice(s, 0, rt_str_len(s))
+    // Build via pieces; arena makes this cheap enough.
+    let mut out = rt_str_from_bytes(0, 0)
+    let mut pos = 0
+    while true:
+        let hit = rt_str_find_from(s, from, pos)
+        if hit < 0:
+            break
+        out = rt_str_concat3(out, rt_str_slice(s, pos, hit), to)
+        pos = hit + fl
+    out = rt_str_concat(out, rt_str_slice(s, pos, rt_str_len(s)))
+    return out
+
+fn rt_str_repeat(s: String, n: Int) -> String:
+    if n < 0:
+        rt_panic_cstr("repeat count is negative")
+    let len = rt_str_len(s)
+    if len == 0 or n == 0:
+        return rt_str_from_bytes(0, 0)
+    if n > (1 << 62) / len:
+        rt_panic_cstr("string too large")
+    let total = len * n
+    let p = rt_str_new(total)
+    __memcpy(p + 8, s + 8, len)
+    let mut filled = len
+    while filled < total:
+        let chunk = rt_min_i(filled, total - filled)
+        __memcpy(p + 8 + filled, p + 8, chunk)
+        filled += chunk
+    return p
+
+fn rt_str_split(s: String, sep: String) -> Vec<String>:
+    let len = rt_str_len(s)
+    let sl = rt_str_len(sep)
+    let out = rt_vec_new(8)
+    if sl == 0:
+        // Split into codepoints; "" -> [].
+        let mut pos = 0
+        while pos < len:
+            let adv = rt_utf8_decode(s, pos) & 7
+            rt_vec_push(out, rt_str_slice(s, pos, pos + adv))
+            pos += adv
+        return out
+    let mut pos = 0
+    while true:
+        let hit = rt_str_find_from(s, sep, pos)
+        if hit < 0:
+            break
+        rt_vec_push(out, rt_str_slice(s, pos, hit))
+        pos = hit + sl
+    rt_vec_push(out, rt_str_slice(s, pos, len))
+    return out
+
+fn rt_str_join(v: Vec<String>, sep: String) -> String:
+    let n = rt_vec_len(v)
+    let sl = rt_str_len(sep)
+    let mut total = 0
+    let mut i = 0
+    while i < n:
+        total += rt_str_len(rt_vec_get_raw(v, i))
+        if i > 0:
+            total += sl
+        i += 1
+    let p = rt_str_new(total)
+    let mut w = 0
+    i = 0
+    while i < n:
+        if i > 0 and sl > 0:
+            __memcpy(p + 8 + w, sep + 8, sl)
+            w += sl
+        let part = rt_vec_get_raw(v, i)
+        let pl = rt_str_len(part)
+        if pl > 0:
+            __memcpy(p + 8 + w, part + 8, pl)
+            w += pl
+        i += 1
+    return p
+
+fn rt_vec_join_str(v: Vec<String>, sep: String) -> String:
+    return rt_str_join(v, sep)
+
+// ------------------------------------------------------------------
+// Print / read_line
+// ------------------------------------------------------------------
+
+fn rt_write_str(fd: Int, s: String):
+    rt_bss_lock(8)
+    if s != 0:
+        rt_write_all(fd, s + 8, __load64(s))
+    rt_bss_unlock(8)
+
+fn rt_print_str(s: String):
+    rt_write_str(1, s)
+
+fn rt_eprint_str(s: String):
+    rt_write_str(2, s)
+
+fn rt_println_str(s: String):
+    rt_bss_lock(8)
+    if s != 0:
+        rt_write_all(1, s + 8, __load64(s))
+    rt_write_all(1, rt_str_data("\n"), 1)
+    rt_bss_unlock(8)
+
+// Buffered stdin byte, -1 at EOF. Caller holds stdin lock.
+fn rt_stdin_getc() -> Int:
+    if __bss_load(10) >= __bss_load(11):
+        if __bss_load(12) != 0:
+            return -1
+        if __bss_load(9) == 0:
+            __bss_store(9, rt_alloc(8192))
+        let n = __syscall(0, 0, __bss_load(9), 8192, 0, 0, 0)
+        if n <= 0:
+            __bss_store(12, 1)
+            return -1
+        __bss_store(10, 0)
+        __bss_store(11, n)
+    let pos = __bss_load(10)
+    __bss_store(10, pos + 1)
+    return __load8(__bss_load(9) + pos)
+
+// Prompt to stdout if non-empty; line without newline (CR stripped
+// too); EOF with nothing read returns "" (Stage 0 semantics).
+fn rt_read_line(prompt: String) -> String:
+    if rt_str_len(prompt) > 0:
+        rt_print_str(prompt)
+    rt_bss_lock(13)
+    let mut cap = 128
+    let mut buf = rt_alloc(cap)
+    let mut len = 0
+    while true:
+        let c = rt_stdin_getc()
+        if c < 0 or c == 10:
+            break
+        if len == cap:
+            let nbuf = rt_alloc(cap * 2)
+            __memcpy(nbuf, buf, len)
+            buf = nbuf
+            cap = cap * 2
+        __store8(buf + len, c)
+        len += 1
+    rt_bss_unlock(13)
+    if len > 0 and __load8(buf + len - 1) == 13:
+        len -= 1
+    return rt_str_from_bytes(buf, len)
+
+fn rt_read_all_stdin() -> String:
+    rt_bss_lock(13)
+    let mut cap = 8192
+    let mut buf = rt_alloc(cap)
+    let mut len = 0
+    while true:
+        let c = rt_stdin_getc()
+        if c < 0:
+            break
+        if len == cap:
+            let nbuf = rt_alloc(cap * 2)
+            __memcpy(nbuf, buf, len)
+            buf = nbuf
+            cap = cap * 2
+        __store8(buf + len, c)
+        len += 1
+    rt_bss_unlock(13)
+    return rt_str_from_bytes(buf, len)
+
+// ------------------------------------------------------------------
+// Vec. Layout [len][cap][items ptr]; items are i64 slots.
+// ------------------------------------------------------------------
+
+fn rt_vec_len(v: Vec<Int>) -> Int:
+    if v == 0:
+        return 0
+    return __load64(v)
+
+fn rt_vec_cap(v: Vec<Int>) -> Int:
+    if v == 0:
+        return 0
+    return __load64(v + 8)
+
+fn rt_vec_items(v: Vec<Int>) -> Int:
+    return __load64(v + 16)
+
+fn rt_vec_get_raw(v: Vec<Int>, i: Int) -> Int:
+    return __load64(rt_vec_items(v) + i * 8)
+
+fn rt_vec_set_raw(v: Vec<Int>, i: Int, x: Int):
+    __store64(rt_vec_items(v) + i * 8, x)
+
+fn rt_vec_new(cap: Int) -> Vec<Int>:
+    let v = rt_alloc(24)
+    let mut c = cap
+    if c < 0:
+        c = 0
+    if c > (1 << 58):
+        rt_panic_cstr("vec too large")
+    __store64(v, 0)
+    __store64(v + 8, c)
+    if c > 0:
+        __store64(v + 16, rt_alloc_slots(c))
+    return v
+
+fn rt_vec_reserve(v: Vec<Int>, capacity: Int) -> Vec<Int>:
+    if capacity <= rt_vec_cap(v):
+        return v
+    if capacity > (1 << 58):
+        rt_panic_cstr("vec too large")
+    let items = rt_alloc_slots(capacity)
+    let len = rt_vec_len(v)
+    if len > 0:
+        __memcpy(items, rt_vec_items(v), len * 8)
+    __store64(v + 16, items)
+    __store64(v + 8, capacity)
+    return v
+
+fn rt_vec_grow(v: Vec<Int>, need: Int):
+    if need <= rt_vec_cap(v):
+        return
+    let mut cap = rt_vec_cap(v)
+    if cap < 8:
+        cap = 8
+    while cap < need:
+        if cap > (1 << 57):
+            rt_panic_cstr("vec too large")
+        cap = cap * 2
+    rt_vec_reserve(v, cap)
+
+fn rt_vec_push(v: Vec<Int>, x: Int) -> Vec<Int>:
+    let len = rt_vec_len(v)
+    rt_vec_grow(v, len + 1)
+    rt_vec_set_raw(v, len, x)
+    __store64(v, len + 1)
+    return v
+
+// Stage 0 pop panics on empty ("pop from empty vec"); the
+// Option-returning form is rt_vec_pop_opt. rt_vec_pop here
+// returns Option per the Stage 2 spec; codegen for `.pop()`
+// should unwrap with the Stage 0 message if it wants parity.
+fn rt_vec_pop(v: Vec<Int>) -> Option<Int>:
+    let len = rt_vec_len(v)
+    if len <= 0:
+        return rt_none()
+    __store64(v, len - 1)
+    return rt_some(rt_vec_get_raw(v, len - 1))
+
+fn rt_vec_pop_opt(v: Vec<Int>) -> Option<Int>:
+    return rt_vec_pop(v)
+
+fn rt_vec_get(v: Vec<Int>, idx: Int) -> Int:
+    let len = rt_vec_len(v)
+    if idx < 0 or idx >= len:
+        rt_panic_index(idx, len)
+    return rt_vec_get_raw(v, idx)
+
+fn rt_vec_get_opt(v: Vec<Int>, idx: Int) -> Option<Int>:
+    if idx < 0 or idx >= rt_vec_len(v):
+        return rt_none()
+    return rt_some(rt_vec_get_raw(v, idx))
+
+fn rt_vec_set(v: Vec<Int>, idx: Int, x: Int) -> Vec<Int>:
+    let len = rt_vec_len(v)
+    if idx < 0 or idx >= len:
+        rt_panic_index(idx, len)
+    rt_vec_set_raw(v, idx, x)
+    return v
+
+fn rt_vec_insert(v: Vec<Int>, idx: Int, x: Int) -> Vec<Int>:
+    let len = rt_vec_len(v)
+    if idx < 0 or idx > len:
+        rt_panic_index(idx, len)
+    rt_vec_grow(v, len + 1)
+    let items = rt_vec_items(v)
+    let mut i = len
+    while i > idx:
+        __store64(items + i * 8, __load64(items + (i - 1) * 8))
+        i -= 1
+    __store64(items + idx * 8, x)
+    __store64(v, len + 1)
+    return v
+
+fn rt_vec_remove(v: Vec<Int>, idx: Int) -> Int:
+    let len = rt_vec_len(v)
+    if idx < 0 or idx >= len:
+        rt_panic_index(idx, len)
+    let items = rt_vec_items(v)
+    let out = __load64(items + idx * 8)
+    let mut i = idx
+    while i + 1 < len:
+        __store64(items + i * 8, __load64(items + (i + 1) * 8))
+        i += 1
+    __store64(v, len - 1)
+    return out
+
+fn rt_vec_first(v: Vec<Int>) -> Option<Int>:
+    return rt_vec_get_opt(v, 0)
+
+fn rt_vec_last(v: Vec<Int>) -> Option<Int>:
+    return rt_vec_get_opt(v, rt_vec_len(v) - 1)
+
+fn rt_vec_slice(v: Vec<Int>, lo: Int, hi: Int) -> Vec<Int>:
+    let len = rt_vec_len(v)
+    if lo < 0 or lo > len:
+        rt_panic_index(lo, len)
+    if hi < lo or hi > len:
+        rt_panic_index(hi, len)
+    let out = rt_vec_new(hi - lo)
+    let mut i = lo
+    while i < hi:
+        rt_vec_push(out, rt_vec_get_raw(v, i))
+        i += 1
+    return out
+
+fn rt_vec_concat(a: Vec<Int>, b: Vec<Int>) -> Vec<Int>:
+    let out = rt_vec_new(rt_vec_len(a) + rt_vec_len(b))
+    let mut i = 0
+    while i < rt_vec_len(a):
+        rt_vec_push(out, rt_vec_get_raw(a, i))
+        i += 1
+    i = 0
+    while i < rt_vec_len(b):
+        rt_vec_push(out, rt_vec_get_raw(b, i))
+        i += 1
+    return out
+
+fn rt_vec_reverse(v: Vec<Int>) -> Vec<Int>:
+    let len = rt_vec_len(v)
+    let mut i = 0
+    while i < len / 2:
+        let tmp = rt_vec_get_raw(v, i)
+        rt_vec_set_raw(v, i, rt_vec_get_raw(v, len - 1 - i))
+        rt_vec_set_raw(v, len - 1 - i, tmp)
+        i += 1
+    return v
+
+fn rt_vec_clear(v: Vec<Int>) -> Vec<Int>:
+    __store64(v, 0)
+    return v
+
+fn rt_vec_index_of_int(v: Vec<Int>, x: Int) -> Int:
+    let mut i = 0
+    while i < rt_vec_len(v):
+        if rt_vec_get_raw(v, i) == x:
+            return i
+        i += 1
+    return -1
+
+fn rt_vec_contains_int(v: Vec<Int>, x: Int) -> Bool:
+    return rt_vec_index_of_int(v, x) >= 0
+
+fn rt_vec_index_of_str(v: Vec<String>, x: String) -> Int:
+    let mut i = 0
+    while i < rt_vec_len(v):
+        if rt_str_eq(rt_vec_get_raw(v, i), x):
+            return i
+        i += 1
+    return -1
+
+fn rt_vec_contains_str(v: Vec<String>, x: String) -> Bool:
+    return rt_vec_index_of_str(v, x) >= 0
+
+// Sorts: in-place introsort-lite (quicksort with insertion sort
+// for small runs; median-of-three pivot). kind: 0 int, 1 float
+// bits, 2 string. Float order: total order with NaN last
+// (Stage 0 sort_float: check C; NaNs compare greater).
+fn rt_sort_cmp(kind: Int, a: Int, b: Int) -> Int:
+    if kind == 2:
+        return rt_str_cmp(a, b)
+    if kind == 1:
+        let c = __fcmp(a, b)
+        if c == 2:
+            // NaN involved: NaN sorts after everything; two NaNs equal.
+            let a_nan = __fcmp(a, a) == 2
+            let b_nan = __fcmp(b, b) == 2
+            if a_nan and b_nan:
+                return 0
+            return 1 if a_nan else -1
+        return c
+    if a == b:
+        return 0
+    return -1 if a < b else 1
+
+fn rt_vec_sort_range(v: Vec<Int>, kind: Int, lo: Int, hi: Int):
+    // Sorts [lo, hi).
+    let mut l = lo
+    let mut h = hi
+    while h - l > 16:
+        let mid = l + (h - l) / 2
+        // Median of three into position mid.
+        if rt_sort_cmp(kind, rt_vec_get_raw(v, mid), rt_vec_get_raw(v, l)) < 0:
+            let t = rt_vec_get_raw(v, l)
+            rt_vec_set_raw(v, l, rt_vec_get_raw(v, mid))
+            rt_vec_set_raw(v, mid, t)
+        if rt_sort_cmp(kind, rt_vec_get_raw(v, h - 1), rt_vec_get_raw(v, mid)) < 0:
+            let t = rt_vec_get_raw(v, mid)
+            rt_vec_set_raw(v, mid, rt_vec_get_raw(v, h - 1))
+            rt_vec_set_raw(v, h - 1, t)
+        if rt_sort_cmp(kind, rt_vec_get_raw(v, mid), rt_vec_get_raw(v, l)) < 0:
+            let t = rt_vec_get_raw(v, l)
+            rt_vec_set_raw(v, l, rt_vec_get_raw(v, mid))
+            rt_vec_set_raw(v, mid, t)
+        let pivot = rt_vec_get_raw(v, mid)
+        let mut i = l
+        let mut j = h - 1
+        while true:
+            while rt_sort_cmp(kind, rt_vec_get_raw(v, i), pivot) < 0:
+                i += 1
+            while rt_sort_cmp(kind, rt_vec_get_raw(v, j), pivot) > 0:
+                j -= 1
+            if i >= j:
+                break
+            let t = rt_vec_get_raw(v, i)
+            rt_vec_set_raw(v, i, rt_vec_get_raw(v, j))
+            rt_vec_set_raw(v, j, t)
+            i += 1
+            j -= 1
+        // Recurse on smaller side, loop on larger.
+        if j - l < h - (j + 1):
+            rt_vec_sort_range(v, kind, l, j + 1)
+            l = j + 1
+        else:
+            rt_vec_sort_range(v, kind, j + 1, h)
+            h = j + 1
+    // Insertion sort for the small remainder.
+    let mut i = l + 1
+    while i < h:
+        let x = rt_vec_get_raw(v, i)
+        let mut j = i - 1
+        while j >= l and rt_sort_cmp(kind, rt_vec_get_raw(v, j), x) > 0:
+            rt_vec_set_raw(v, j + 1, rt_vec_get_raw(v, j))
+            j -= 1
+        rt_vec_set_raw(v, j + 1, x)
+        i += 1
+
+fn rt_vec_sort_int(v: Vec<Int>) -> Vec<Int>:
+    rt_vec_sort_range(v, 0, 0, rt_vec_len(v))
+    return v
+
+fn rt_vec_sort_float(v: Vec<Int>) -> Vec<Int>:
+    rt_vec_sort_range(v, 1, 0, rt_vec_len(v))
+    return v
+
+fn rt_vec_sort_str(v: Vec<String>) -> Vec<String>:
+    rt_vec_sort_range(v, 2, 0, rt_vec_len(v))
+    return v
+
+fn rt_vec_sum_int(v: Vec<Int>) -> Int:
+    let mut total = 0
+    let mut i = 0
+    while i < rt_vec_len(v):
+        total += rt_vec_get_raw(v, i)
+        i += 1
+    return total
+
+fn rt_vec_sum_float(v: Vec<Int>) -> Int:
+    let mut total = 0
+    let mut i = 0
+    while i < rt_vec_len(v):
+        total = __fadd(total, rt_vec_get_raw(v, i))
+        i += 1
+    return total
+
+fn rt_vec_min_int(v: Vec<Int>) -> Option<Int>:
+    if rt_vec_len(v) == 0:
+        return rt_none()
+    let mut best = rt_vec_get_raw(v, 0)
+    let mut i = 1
+    while i < rt_vec_len(v):
+        if rt_vec_get_raw(v, i) < best:
+            best = rt_vec_get_raw(v, i)
+        i += 1
+    return rt_some(best)
+
+fn rt_vec_max_int(v: Vec<Int>) -> Option<Int>:
+    if rt_vec_len(v) == 0:
+        return rt_none()
+    let mut best = rt_vec_get_raw(v, 0)
+    let mut i = 1
+    while i < rt_vec_len(v):
+        if rt_vec_get_raw(v, i) > best:
+            best = rt_vec_get_raw(v, i)
+        i += 1
+    return rt_some(best)
+
+fn rt_vec_min_float(v: Vec<Int>) -> Option<Int>:
+    if rt_vec_len(v) == 0:
+        return rt_none()
+    let mut best = rt_vec_get_raw(v, 0)
+    let mut i = 1
+    while i < rt_vec_len(v):
+        let x = rt_vec_get_raw(v, i)
+        if __fcmp(x, best) == -1:
+            best = x
+        i += 1
+    return rt_some(best)
+
+fn rt_vec_max_float(v: Vec<Int>) -> Option<Int>:
+    if rt_vec_len(v) == 0:
+        return rt_none()
+    let mut best = rt_vec_get_raw(v, 0)
+    let mut i = 1
+    while i < rt_vec_len(v):
+        let x = rt_vec_get_raw(v, i)
+        if __fcmp(x, best) == 1:
+            best = x
+        i += 1
+    return rt_some(best)
+
+fn rt_vec_map(v: Vec<Int>, f: fn(Int) -> Int) -> Vec<Int>:
+    let out = rt_vec_new(rt_vec_len(v))
+    let mut i = 0
+    while i < rt_vec_len(v):
+        rt_vec_push(out, f(rt_vec_get_raw(v, i)))
+        i += 1
+    return out
+
+fn rt_vec_filter(v: Vec<Int>, f: fn(Int) -> Bool) -> Vec<Int>:
+    let out = rt_vec_new(8)
+    let mut i = 0
+    while i < rt_vec_len(v):
+        let x = rt_vec_get_raw(v, i)
+        if f(x):
+            rt_vec_push(out, x)
+        i += 1
+    return out
+
+fn rt_vec_fold(v: Vec<Int>, init: Int, f: fn(Int, Int) -> Int) -> Int:
+    let mut acc = init
+    let mut i = 0
+    while i < rt_vec_len(v):
+        acc = f(acc, rt_vec_get_raw(v, i))
+        i += 1
+    return acc
+
+fn rt_vec_find(v: Vec<Int>, f: fn(Int) -> Bool) -> Option<Int>:
+    let mut i = 0
+    while i < rt_vec_len(v):
+        let x = rt_vec_get_raw(v, i)
+        if f(x):
+            return rt_some(x)
+        i += 1
+    return rt_none()
+
+fn rt_vec_any(v: Vec<Int>, f: fn(Int) -> Bool) -> Bool:
+    let mut i = 0
+    while i < rt_vec_len(v):
+        if f(rt_vec_get_raw(v, i)):
+            return true
+        i += 1
+    return false
+
+fn rt_vec_all(v: Vec<Int>, f: fn(Int) -> Bool) -> Bool:
+    let mut i = 0
+    while i < rt_vec_len(v):
+        if not f(rt_vec_get_raw(v, i)):
+            return false
+        i += 1
+    return true
+
+fn rt_range(lo: Int, hi: Int, inclusive: Bool) -> Vec<Int>:
+    let out = rt_vec_new(8)
+    let mut i = lo
+    if inclusive:
+        while i <= hi:
+            rt_vec_push(out, i)
+            if i == hi:
+                break
+            i += 1
+    else:
+        while i < hi:
+            rt_vec_push(out, i)
+            i += 1
+    return out
+
+// ------------------------------------------------------------------
+// Option / Result: [tag, payload], None/Err tag 0, Some/Ok tag 1.
+// ------------------------------------------------------------------
+
+fn rt_some(x: Int) -> Option<Int>:
+    let p = rt_alloc(16)
+    __store64(p, 1)
+    __store64(p + 8, x)
+    return p
+
+fn rt_none() -> Option<Int>:
+    let p = rt_alloc(16)
+    __store64(p, 0)
+    __store64(p + 8, 0)
+    return p
+
+fn rt_ok(x: Int) -> Result<Int, String>:
+    return rt_some(x)
+
+fn rt_err(x: Int) -> Result<Int, String>:
+    let p = rt_alloc(16)
+    __store64(p, 0)
+    __store64(p + 8, x)
+    return p
+
+fn rt_unwrap(opt: Option<Int>, file: String, line: Int) -> Int:
+    if __load64(opt) == 0:
+        rt_panic("unwrap on None", file, line)
+    return __load64(opt + 8)
+
+fn rt_unwrap_result(res: Result<Int, String>, file: String, line: Int) -> Int:
+    if __load64(res) == 0:
+        rt_panic("unwrap on Err", file, line)
+    return __load64(res + 8)
+
+fn rt_expect(opt: Option<Int>, msg: String, file: String, line: Int) -> Int:
+    if __load64(opt) == 0:
+        rt_panic(msg, file, line)
+    return __load64(opt + 8)
+
+fn rt_expect_result(res: Result<Int, String>, msg: String, file: String, line: Int) -> Int:
+    if __load64(res) == 0:
+        rt_panic(msg, file, line)
+    return __load64(res + 8)
+
+// ------------------------------------------------------------------
+// Map: open addressing, linear probing, power-of-two cap.
+// Layout [len][cap][keys][vals][key_kind][state][used][hashes]
+// offsets 0,8,16,24,32,40,48,56. state bytes: 0 empty,
+// 1 occupied, 2 tombstone. key_kind 0 = Int, 1 = String.
+// ------------------------------------------------------------------
+
+fn rt_map_len(m: Int) -> Int:
+    if m == 0:
+        return 0
+    return __load64(m)
+
+fn rt_map_hash(m: Int, key: Int) -> Int:
+    if __load64(m + 32) == 1:
+        // FNV-1a over bytes, splitmix finalizer.
+        let len = rt_str_len(key)
+        let mut h = ((0xcbf29ce4 << 32) | 0x84222325)
+        let mut i = 0
+        while i < len:
+            h = (h ^ __load8(key + 8 + i)) * 0x100000001b3
+            i += 1
+        return rt_splitmix(h ^ len)
+    return rt_splitmix(key)
+
+fn rt_map_key_eq(m: Int, a: Int, b: Int) -> Bool:
+    if __load64(m + 32) == 1:
+        return rt_str_eq(a, b)
+    return a == b
+
+fn rt_map_new(key_kind: Int) -> Int:
+    let m = rt_alloc(72)
+    __store64(m + 32, key_kind)
+    __store64(m + 64, rt_vec_new(0))
+    return m
+
+fn rt_map_slots_for(capacity: Int) -> Int:
+    if capacity <= 0:
+        return 0
+    if capacity > (1 << 57):
+        rt_panic_cstr("map too large")
+    let mut cap = 16
+    while (cap * 7 - 1) / 10 < capacity:
+        cap = cap * 2
+    return cap
+
+fn rt_map_rehash(m: Int, new_cap: Int):
+    let old_keys = __load64(m + 16)
+    let old_vals = __load64(m + 24)
+    let old_state = __load64(m + 40)
+    let old_hashes = __load64(m + 56)
+    let old_cap = __load64(m + 8)
+    let keys = rt_alloc_slots(new_cap)
+    let vals = rt_alloc_slots(new_cap)
+    let hashes = rt_alloc_slots(new_cap)
+    let state = rt_alloc(new_cap)
+    __store64(m + 16, keys)
+    __store64(m + 24, vals)
+    __store64(m + 40, state)
+    __store64(m + 56, hashes)
+    __store64(m + 8, new_cap)
+    __store64(m + 48, __load64(m))
+    let mask = new_cap - 1
+    let mut i = 0
+    while i < old_cap:
+        if __load8(old_state + i) == 1:
+            let hash = __load64(old_hashes + i * 8)
+            let mut slot = hash & mask
+            while __load8(state + slot) == 1:
+                slot = (slot + 1) & mask
+            __store8(state + slot, 1)
+            __store64(keys + slot * 8, __load64(old_keys + i * 8))
+            __store64(vals + slot * 8, __load64(old_vals + i * 8))
+            __store64(hashes + slot * 8, hash)
+        i += 1
+
+// Find slot for key; returns slot, sets found_out (ptr or 0).
+// Caller guarantees cap > 0 and a free slot exists.
+fn rt_map_slot(m: Int, key: Int, hash: Int, found_out: Int) -> Int:
+    let cap = __load64(m + 8)
+    let mask = cap - 1
+    let state = __load64(m + 40)
+    let keys = __load64(m + 16)
+    let hashes = __load64(m + 56)
+    let mut i = hash & mask
+    let mut first_tomb = -1
+    while true:
+        let st = __load8(state + i)
+        if st == 0:
+            if found_out != 0:
+                __store64(found_out, 0)
+            return first_tomb if first_tomb >= 0 else i
+        if st == 2:
+            if first_tomb < 0:
+                first_tomb = i
+        elif __load64(hashes + i * 8) == hash and rt_map_key_eq(m, __load64(keys + i * 8), key):
+            if found_out != 0:
+                __store64(found_out, 1)
+            return i
+        i = (i + 1) & mask
+    return 0
+
+fn rt_map_get(m: Int, key: Int) -> Option<Int>:
+    if m == 0 or __load64(m + 8) == 0:
+        return rt_none()
+    let found = rt_alloc(8)
+    let slot = rt_map_slot(m, key, rt_map_hash(m, key), found)
+    if __load64(found) == 0:
+        return rt_none()
+    return rt_some(__load64(__load64(m + 24) + slot * 8))
+
+fn rt_map_has(m: Int, key: Int) -> Bool:
+    if m == 0 or __load64(m + 8) == 0:
+        return false
+    let found = rt_alloc(8)
+    rt_map_slot(m, key, rt_map_hash(m, key), found)
+    return __load64(found) != 0
+
+fn rt_map_set(m: Int, key: Int, val: Int) -> Int:
+    let hash = rt_map_hash(m, key)
+    let mut slot = -1
+    let mut found = 0
+    if __load64(m + 8) > 0:
+        let found_slot = rt_alloc(8)
+        slot = rt_map_slot(m, key, hash, found_slot)
+        found = __load64(found_slot)
+    if found == 0:
+        // Grow at 70% slot pressure (used = occupied + tombstones).
+        let cap = __load64(m + 8)
+        let usable = 0 if cap == 0 else (cap * 7 - 1) / 10
+        if __load64(m + 48) + 1 > usable:
+            let mut new_cap = cap
+            if new_cap < 16:
+                new_cap = 16
+            while (new_cap * 7 - 1) / 10 < __load64(m) + 1:
+                new_cap = new_cap * 2
+            rt_map_rehash(m, new_cap)
+            let found_slot = rt_alloc(8)
+            slot = rt_map_slot(m, key, hash, found_slot)
+        if __load8(__load64(m + 40) + slot) == 0:
+            __store64(m + 48, __load64(m + 48) + 1)
+        __store8(__load64(m + 40) + slot, 1)
+        __store64(__load64(m + 16) + slot * 8, key)
+        __store64(m, __load64(m) + 1)
+        rt_vec_push(__load64(m + 64), key)
+    __store64(__load64(m + 24) + slot * 8, val)
+    __store64(__load64(m + 56) + slot * 8, hash)
+    return m
+
+fn rt_map_remove(m: Int, key: Int) -> Bool:
+    if m == 0 or __load64(m + 8) == 0:
+        return false
+    let found = rt_alloc(8)
+    let slot = rt_map_slot(m, key, rt_map_hash(m, key), found)
+    if __load64(found) == 0:
+        return false
+    __store8(__load64(m + 40) + slot, 2)
+    __store64(__load64(m + 16) + slot * 8, 0)
+    __store64(__load64(m + 24) + slot * 8, 0)
+    __store64(m, __load64(m) - 1)
+    let order = __load64(m + 64)
+    let mut i = 0
+    while i < rt_vec_len(order):
+        if rt_map_key_eq(m, rt_vec_get_raw(order, i), key):
+            rt_vec_remove(order, i)
+            i = rt_vec_len(order)
+        else:
+            i += 1
+    return true
+
+fn rt_map_keys(m: Int) -> Vec<Int>:
+    // Insertion order (Stage 2 deviation: Stage 0 iterates in hash
+    // order; insertion order is deterministic and preserves JSON
+    // document order).
+    let out = rt_vec_new(rt_map_len(m))
+    if m == 0:
+        return out
+    let order = __load64(m + 64)
+    let mut i = 0
+    while i < rt_vec_len(order):
+        rt_vec_push(out, rt_vec_get_raw(order, i))
+        i += 1
+    return out
+
+fn rt_map_values(m: Int) -> Vec<Int>:
+    let out = rt_vec_new(rt_map_len(m))
+    if m == 0:
+        return out
+    let keys = rt_map_keys(m)
+    let mut i = 0
+    while i < rt_vec_len(keys):
+        let v = rt_map_get(m, rt_vec_get_raw(keys, i))
+        rt_vec_push(out, __load64(v + 8))
+        i += 1
+    return out
+
+fn rt_map_clear(m: Int) -> Int:
+    if m != 0 and __load64(m + 40) != 0:
+        __memset(__load64(m + 40), 0, __load64(m + 8))
+    __store64(m, 0)
+    __store64(m + 48, 0)
+    if __load64(m + 64) != 0:
+        rt_vec_clear(__load64(m + 64))
+    return m
+
+// ------------------------------------------------------------------
+// Format / parse. Float formatting is shortest round-trip with
+// Stage 0 layout: fixed notation for decimal exponent -4..15,
+// else scientific d.ddde+NN / d.ddde-NN (at least two exponent
+// digits, explicit sign). Examples (probed from ./bone run):
+// 1.5, 100, 0.30000000000000004, 0.3333333333333333, -0, 0,
+// 1e+20, 1000000000000000 (1e15), 1e+16, 0.0001, 1e-05, 5e-324,
+// inf, -inf, NaN. Exact conversion via base-1e9 bignums
+// (Vec<Int> of limbs, little-endian), ported from the C runtime.
+// ------------------------------------------------------------------
+
+fn rt_fmt_int(v: Int) -> String:
+    let buf = rt_alloc(24)
+    let mut pos = 24
+    let mut mag = v
+    if v < 0:
+        mag = 0 - v
+    if mag == 0:
+        pos -= 1
+        __store8(buf + pos, 48)
+    while mag != 0:
+        pos -= 1
+        let rem_slot = rt_alloc(8)
+        let q = rt_udivmod(mag, 10, rem_slot)
+        __store8(buf + pos, 48 + __load64(rem_slot))
+        mag = q
+    if v < 0:
+        pos -= 1
+        __store8(buf + pos, 45)
+    return rt_str_from_bytes(buf + pos, 24 - pos)
+
+fn rt_fmt_bool(b: Bool) -> String:
+    return "true" if b else "false"
+
+fn rt_fmt_char(cp: Int) -> String:
+    return rt_utf8_encode(cp)
+
+// ---- bignum (base 1e9 limbs in a Vec<Int>) ----
+
+fn rt_big_trim(b: Vec<Int>):
+    let mut len = rt_vec_len(b)
+    while len > 1 and rt_vec_get_raw(b, len - 1) == 0:
+        len -= 1
+    __store64(b, len)
+
+fn rt_big_is_zero(b: Vec<Int>) -> Bool:
+    return rt_vec_len(b) == 1 and rt_vec_get_raw(b, 0) == 0
+
+fn rt_big_from_u64(v: Int) -> Vec<Int>:
+    let b = rt_vec_new(4)
+    if v == 0:
+        rt_vec_push(b, 0)
+        return b
+    let mut x = v
+    while x != 0:
+        let rem_slot = rt_alloc(8)
+        let q = rt_udivmod(x, 1000000000, rem_slot)
+        rt_vec_push(b, __load64(rem_slot))
+        x = q
+    return b
+
+fn rt_big_mul_small(b: Vec<Int>, m: Int):
+    if m == 1 or rt_big_is_zero(b):
+        return
+    let mut carry = 0
+    let mut i = 0
+    while i < rt_vec_len(b):
+        let cur = rt_vec_get_raw(b, i) * m + carry
+        rt_vec_set_raw(b, i, cur % 1000000000)
+        carry = cur / 1000000000
+        i += 1
+    while carry != 0:
+        rt_vec_push(b, carry % 1000000000)
+        carry = carry / 1000000000
+
+fn rt_big_add_small(b: Vec<Int>, a: Int):
+    let mut carry = a
+    let mut i = 0
+    while carry != 0:
+        if i >= rt_vec_len(b):
+            rt_vec_push(b, 0)
+        let cur = rt_vec_get_raw(b, i) + carry
+        rt_vec_set_raw(b, i, cur % 1000000000)
+        carry = cur / 1000000000
+        i += 1
+
+fn rt_big_divmod_small(b: Vec<Int>, d: Int) -> Int:
+    let mut rem = 0
+    let mut i = rt_vec_len(b) - 1
+    while i >= 0:
+        let cur = rem * 1000000000 + rt_vec_get_raw(b, i)
+        rt_vec_set_raw(b, i, cur / d)
+        rem = cur % d
+        i -= 1
+    rt_big_trim(b)
+    return rem
+
+// Exact decimal digits of b as a String (no leading zeros).
+fn rt_big_to_digits(b: Vec<Int>) -> String:
+    let mut out = rt_fmt_int(rt_vec_get_raw(b, rt_vec_len(b) - 1))
+    let mut i = rt_vec_len(b) - 2
+    while i >= 0:
+        let limb = rt_fmt_int(rt_vec_get_raw(b, i))
+        let pad = 9 - rt_str_len(limb)
+        let mut j = 0
+        while j < pad:
+            out = rt_str_concat(out, "0")
+            j += 1
+        out = rt_str_concat(out, limb)
+        i -= 1
+    return out
+
+fn rt_floor_div(a: Int, b: Int) -> Int:
+    let q = a / b
+    if (a % b != 0) and ((a < 0) != (b < 0)):
+        return q - 1
+    return q
+
+// Convert D * 10^q (digits: nd significant digits, first non-zero;
+// sticky: true value slightly larger) to nearest double bits
+// (magnitude only), ties to even. Sets overflow_out slot to 1 if
+// it rounds past the largest finite double. Port of Stage 0.
+fn rt_decimal_to_double_mag(digits: String, nd: Int, q: Int, sticky_in: Int, overflow_out: Int) -> Int:
+    __store64(overflow_out, 0)
+    let mut sticky = sticky_in
+    let e10 = nd - 1 + q
+    // Fast path: exact in double arithmetic.
+    if sticky == 0 and nd <= 15 and q >= -22 and q <= 22:
+        let mut d = 0
+        let mut i = 0
+        while i < nd:
+            d = d * 10 + (__load8(digits + 8 + i) - 48)
+            i += 1
+        let mut v = __itof(d)
+        if q > 0:
+            v = __fmul(v, rt_pow10_bits(q))
+        elif q < 0:
+            v = __fdiv(v, rt_pow10_bits(0 - q))
+        return v
+    // Build D as bignum, 9 digits at a time.
+    let t = rt_big_from_u64(0)
+    let mut i = 0
+    while i < nd:
+        let mut chunk = nd - i
+        if chunk > 9:
+            chunk = 9
+        let mut val = 0
+        let mut scale = 1
+        let mut j = 0
+        while j < chunk:
+            val = val * 10 + (__load8(digits + 8 + i + j) - 48)
+            scale = scale * 10
+            j += 1
+        rt_big_mul_small(t, scale)
+        rt_big_add_small(t, val)
+        i += chunk
+    // Scale so Q = floor(value * 2^s) has ~60-65 bits.
+    let approx_e2 = rt_floor_div(e10 * 3321928, 1000000)
+    let s = 60 - approx_e2
+    if q > 0:
+        let mut e = q
+        while e >= 9:
+            rt_big_mul_small(t, 1000000000)
+            e -= 9
+        if e > 0:
+            let mut m = 1
+            while e > 0:
+                m = m * 10
+                e -= 1
+            rt_big_mul_small(t, m)
+    if s > 0:
+        let mut e = s
+        while e >= 29:
+            rt_big_mul_small(t, 1 << 29)
+            e -= 29
+        if e > 0:
+            rt_big_mul_small(t, 1 << e)
+    elif s < 0:
+        let mut e = 0 - s
+        while e >= 29:
+            if rt_big_divmod_small(t, 1 << 29) != 0:
+                sticky = 1
+            e -= 29
+        if e > 0 and rt_big_divmod_small(t, 1 << e) != 0:
+            sticky = 1
+    if q < 0:
+        let k = 0 - q
+        let rem9 = k % 9
+        if rem9 != 0:
+            let mut d = 1
+            let mut j = 0
+            while j < rem9:
+                d = d * 10
+                j += 1
+            if rt_big_divmod_small(t, d) != 0:
+                sticky = 1
+        let drop = k / 9
+        if drop >= rt_vec_len(t):
+            __store64(t, 1)
+            rt_vec_set_raw(t, 0, 0)
+            sticky = 1
+        elif drop > 0:
+            let mut j = 0
+            while j < drop:
+                if rt_vec_get_raw(t, j) != 0:
+                    sticky = 1
+                j += 1
+            j = 0
+            while j + drop < rt_vec_len(t):
+                rt_vec_set_raw(t, j, rt_vec_get_raw(t, j + drop))
+                j += 1
+            __store64(t, rt_vec_len(t) - drop)
+            rt_big_trim(t)
+    // Extract bits of Q, least significant first.
+    let bits = rt_vec_new(128)
+    while not rt_big_is_zero(t) and rt_vec_len(bits) < 128:
+        rt_vec_push(bits, rt_big_divmod_small(t, 2))
+    let nbits = rt_vec_len(bits)
+    if nbits == 0:
+        return 0
+    let mut e = nbits - 1 - s
+    let normal = e >= -1022
+    let shift = nbits - 53 if normal else s - 1074
+    let mut mantissa = 0
+    let mut bidx = nbits - 1
+    while bidx >= shift and bidx >= 0:
+        mantissa = (mantissa << 1) | rt_vec_get_raw(bits, bidx)
+        bidx -= 1
+    if shift < 0:
+        mantissa = mantissa << (0 - shift)
+    let mut guard = 0
+    if shift - 1 >= 0 and shift - 1 < nbits:
+        guard = rt_vec_get_raw(bits, shift - 1)
+    let mut low_sticky = sticky
+    bidx = 0
+    while bidx < shift - 1 and bidx < nbits:
+        if rt_vec_get_raw(bits, bidx) != 0:
+            low_sticky = 1
+        bidx += 1
+    if guard != 0 and (low_sticky != 0 or (mantissa & 1) != 0):
+        mantissa += 1
+    if normal:
+        if mantissa >= (1 << 53):
+            mantissa = mantissa >> 1
+            e += 1
+        if e > 1023:
+            __store64(overflow_out, 1)
+            return 0x7ff0000000000000
+        return ((e + 1023) << 52) | (mantissa - (1 << 52))
+    if mantissa >= (1 << 52):
+        return 1 << 52
+    return mantissa
+
+// 10^e as float bits for 0 <= e <= 22 (exact), by squaring table.
+fn rt_pow10_bits(e: Int) -> Int:
+    // Table of exact powers via repeated multiplication by 10
+    // (each step exact up to 1e22).
+    let mut v = __itof(1)
+    let ten = __itof(10)
+    let mut i = 0
+    while i < e:
+        v = __fmul(v, ten)
+        i += 1
+    return v
+
+// Format p significant digits (byte ptr, first non-zero) with
+// decimal exponent exp10 (value = d.ddd * 10^exp10).
+fn rt_format_digits(neg: Bool, digits: Int, p: Int, exp10: Int) -> String:
+    let buf = rt_alloc(64)
+    let mut pos = 0
+    if neg:
+        __store8(buf + pos, 45)
+        pos += 1
+    if exp10 >= -4 and exp10 <= 15:
+        let point = exp10 + 1
+        if point >= p:
+            let mut i = 0
+            while i < p:
+                __store8(buf + pos, __load8(digits + i))
+                pos += 1
+                i += 1
+            i = p
+            while i < point:
+                __store8(buf + pos, 48)
+                pos += 1
+                i += 1
+        elif point > 0:
+            let mut i = 0
+            while i < point:
+                __store8(buf + pos, __load8(digits + i))
+                pos += 1
+                i += 1
+            __store8(buf + pos, 46)
+            pos += 1
+            i = point
+            while i < p:
+                __store8(buf + pos, __load8(digits + i))
+                pos += 1
+                i += 1
+        else:
+            __store8(buf + pos, 48)
+            __store8(buf + pos + 1, 46)
+            pos += 2
+            let mut i = 0
+            while i < 0 - point:
+                __store8(buf + pos, 48)
+                pos += 1
+                i += 1
+            i = 0
+            while i < p:
+                __store8(buf + pos, __load8(digits + i))
+                pos += 1
+                i += 1
+    else:
+        __store8(buf + pos, __load8(digits))
+        pos += 1
+        if p > 1:
+            __store8(buf + pos, 46)
+            pos += 1
+            let mut i = 1
+            while i < p:
+                __store8(buf + pos, __load8(digits + i))
+                pos += 1
+                i += 1
+        __store8(buf + pos, 101)
+        pos += 1
+        __store8(buf + pos, 45 if exp10 < 0 else 43)
+        pos += 1
+        let mut e = exp10
+        if e < 0:
+            e = 0 - e
+        let estr = rt_fmt_int(e)
+        if rt_str_len(estr) < 2:
+            __store8(buf + pos, 48)
+            pos += 1
+        let mut i = 0
+        while i < rt_str_len(estr):
+            __store8(buf + pos, __load8(estr + 8 + i))
+            pos += 1
+            i += 1
+    return rt_str_from_bytes(buf, pos)
+
+fn rt_fmt_float(bits: Int) -> String:
+    let raw = bits & 0x7fffffffffffffff
+    let exp_field = rt_ushr(raw, 52)
+    let frac = raw & 0xfffffffffffff
+    if exp_field == 0x7ff:
+        if frac != 0:
+            return "NaN"
+        return "-inf" if bits < 0 else "inf"
+    if raw == 0:
+        return "-0" if bits < 0 else "0"
+    let neg = bits < 0
+    let mut mantissa = frac
+    let mut e2 = 0
+    if exp_field == 0:
+        e2 = -1074
+    else:
+        mantissa = mantissa | (1 << 52)
+        e2 = exp_field - 1023 - 52
+    let big = rt_big_from_u64(mantissa)
+    let mut exp10 = 0
+    if e2 >= 0:
+        let mut e = e2
+        while e >= 29:
+            rt_big_mul_small(big, 1 << 29)
+            e -= 29
+        if e > 0:
+            rt_big_mul_small(big, 1 << e)
+    else:
+        let mut e = 0 - e2
+        while e >= 13:
+            rt_big_mul_small(big, 1220703125)
+            e -= 13
+        if e > 0:
+            let mut m = 1
+            while e > 0:
+                m = m * 5
+                e -= 1
+            rt_big_mul_small(big, m)
+        exp10 = e2
+    let digits = rt_big_to_digits(big)
+    let ndigits = rt_str_len(digits)
+    exp10 = exp10 + ndigits - 1
+    // Try precisions 1..17; first that round-trips wins.
+    let mut p = 1
+    while p <= 17:
+        let rd = rt_alloc(18)
+        let mut rexp = exp10
+        let mut i = 0
+        while i < p:
+            __store8(rd + i, __load8(digits + 8 + i) if i < ndigits else 48)
+            i += 1
+        let next_digit = __load8(digits + 8 + p) - 48 if p < ndigits else 0
+        let mut sticky = 0
+        i = p + 1
+        while i < ndigits:
+            if __load8(digits + 8 + i) != 48:
+                sticky = 1
+                break
+            i += 1
+        if next_digit > 5 or (next_digit == 5 and (sticky != 0 or ((__load8(rd + p - 1) - 48) & 1) != 0)):
+            i = p - 1
+            while i >= 0 and __load8(rd + i) == 57:
+                __store8(rd + i, 48)
+                i -= 1
+            if i < 0:
+                __store8(rd, 49)
+                let mut j = 1
+                while j < p:
+                    __store8(rd + j, 48)
+                    j += 1
+                rexp += 1
+            else:
+                __store8(rd + i, __load8(rd + i) + 1)
+        let mut tp = p
+        while tp > 1 and __load8(rd + tp - 1) == 48:
+            tp -= 1
+        if p == 17:
+            return rt_format_digits(neg, rd, tp, rexp)
+        let cand = rt_format_digits(false, rd, tp, rexp)
+        let parsed = rt_parse_float_raw(cand)
+        // parsed is [ok, bits]
+        if __load64(parsed) != 0 and __load64(parsed + 8) == raw:
+            return rt_format_digits(neg, rd, tp, rexp)
+        p += 1
+    return "0"
+
+// ---- parse ----
+
+// Strict int parse. Err("invalid integer") on any junk/overflow.
+fn rt_parse_int(s: String) -> Result<Int, String>:
+    let len = rt_str_len(s)
+    let mut i = 0
+    let mut neg = false
+    if len == 0:
+        return rt_err("invalid integer")
+    let c0 = __load8(s + 8)
+    if c0 == 43 or c0 == 45:
+        neg = c0 == 45
+        i = 1
+    if i >= len:
+        return rt_err("invalid integer")
+    // Accumulate as unsigned magnitude; limit 2^63-1 or 2^63.
+    let limit = (1 << 63) if neg else ((1 << 63) - 1)
+    let mut value = 0
+    while i < len:
+        let c = __load8(s + 8 + i)
+        if c < 48 or c > 57:
+            return rt_err("invalid integer")
+        let digit = c - 48
+        // value > (limit - digit) / 10, unsigned compare.
+        let rem_slot = rt_alloc(8)
+        let bound = rt_udivmod(limit - digit, 10, rem_slot)
+        if rt_ult(bound, value):
+            return rt_err("invalid integer")
+        value = value * 10 + digit
+        i += 1
+    if neg:
+        return rt_ok(0 - value)
+    return rt_ok(value)
+
+fn rt_ascii_lower(c: Int) -> Int:
+    if c >= 65 and c <= 90:
+        return c + 32
+    return c
+
+// Case-insensitive exact match of s[pos..] against word.
+fn rt_match_word(s: String, pos: Int, word: String) -> Bool:
+    let len = rt_str_len(s)
+    let wl = rt_str_len(word)
+    if len - pos != wl:
+        return false
+    let mut i = 0
+    while i < wl:
+        if rt_ascii_lower(__load8(s + 8 + pos + i)) != __load8(word + 8 + i):
+            return false
+        i += 1
+    return true
+
+// Raw float parse: returns slot array [ok(0/1), bits].
+// Grammar matches Stage 0 (see C runtime): optional sign, digits
+// with optional fraction/exponent, or inf/infinity/nan
+// case-insensitive. Correctly rounded; overflow of a finite
+// literal is an error; underflow to zero/subnormal is ok.
+fn rt_parse_float_raw(s: String) -> Int:
+    let out = rt_alloc(16)
+    let len = rt_str_len(s)
+    let mut i = 0
+    let mut neg = false
+    if len == 0:
+        return out
+    let c0 = __load8(s + 8)
+    if c0 == 43 or c0 == 45:
+        neg = c0 == 45
+        i = 1
+        if i >= len:
+            return out
+    if rt_match_word(s, i, "inf") or rt_match_word(s, i, "infinity"):
+        __store64(out, 1)
+        __store64(out + 8, 0x7ff0000000000000 | ((1 << 63) if neg else 0))
+        return out
+    if rt_match_word(s, i, "nan"):
+        __store64(out, 1)
+        __store64(out + 8, 0x7ff8000000000000 | ((1 << 63) if neg else 0))
+        return out
+    let digits_buf = rt_alloc(1200)
+    let mut nd_stored = 0
+    let mut nd_total = 0
+    let mut frac_digits = 0
+    let mut seen_digit = false
+    let mut seen_nonzero = false
+    let mut sticky = 0
+    while i < len and __load8(s + 8 + i) >= 48 and __load8(s + 8 + i) <= 57:
+        let digit = __load8(s + 8 + i) - 48
+        seen_digit = true
+        if digit != 0 or seen_nonzero:
+            seen_nonzero = true
+            nd_total += 1
+            if nd_stored < 1200:
+                __store8(digits_buf + nd_stored, 48 + digit)
+                nd_stored += 1
+            elif digit != 0:
+                sticky = 1
+        i += 1
+    if i < len and __load8(s + 8 + i) == 46:
+        i += 1
+        while i < len and __load8(s + 8 + i) >= 48 and __load8(s + 8 + i) <= 57:
+            let digit = __load8(s + 8 + i) - 48
+            seen_digit = true
+            frac_digits += 1
+            if digit != 0 or seen_nonzero:
+                seen_nonzero = true
+                nd_total += 1
+                if nd_stored < 1200:
+                    __store8(digits_buf + nd_stored, 48 + digit)
+                    nd_stored += 1
+                elif digit != 0:
+                    sticky = 1
+            i += 1
+    if not seen_digit:
+        return out
+    let mut exp_part = 0
+    if i < len and (__load8(s + 8 + i) == 101 or __load8(s + 8 + i) == 69):
+        i += 1
+        let mut exp_neg = false
+        if i < len and (__load8(s + 8 + i) == 43 or __load8(s + 8 + i) == 45):
+            exp_neg = __load8(s + 8 + i) == 45
+            i += 1
+        if i >= len or __load8(s + 8 + i) < 48 or __load8(s + 8 + i) > 57:
+            return out
+        let mut e = 0
+        while i < len and __load8(s + 8 + i) >= 48 and __load8(s + 8 + i) <= 57:
+            if e < 1000000:
+                e = e * 10 + (__load8(s + 8 + i) - 48)
+            i += 1
+        exp_part = 0 - e if exp_neg else e
+    if i != len:
+        return out
+    if not seen_nonzero:
+        __store64(out, 1)
+        __store64(out + 8, (1 << 63) if neg else 0)
+        return out
+    let q = exp_part - frac_digits + (nd_total - nd_stored)
+    let e10 = nd_total - 1 + (exp_part - frac_digits)
+    if e10 >= 309:
+        return out
+    if e10 <= -325:
+        __store64(out, 1)
+        __store64(out + 8, (1 << 63) if neg else 0)
+        return out
+    let digits = rt_str_from_bytes(digits_buf, nd_stored)
+    let overflow = rt_alloc(8)
+    let mag = rt_decimal_to_double_mag(digits, nd_stored, q, sticky, overflow)
+    if __load64(overflow) != 0:
+        return out
+    __store64(out, 1)
+    __store64(out + 8, mag | ((1 << 63) if neg else 0))
+    return out
+
+fn rt_parse_float(s: String) -> Result<Float, String>:
+    let r = rt_parse_float_raw(s)
+    if __load64(r) == 0:
+        return rt_err("invalid float")
+    return rt_ok(__load64(r + 8))
+
+fn rt_str_to_int(s: String) -> Result<Int, String>:
+    return rt_parse_int(s)
+
+fn rt_str_to_float(s: String) -> Result<Float, String>:
+    return rt_parse_float(s)
+
+// ------------------------------------------------------------------
+// Files. Errors match Stage 0 messages (probed): "cannot read
+// file", "cannot write file", "cannot delete file". Empty path or
+// embedded NUL is an error (exists -> false).
+// ------------------------------------------------------------------
+
+fn rt_path_ok(path: String) -> Bool:
+    let len = rt_str_len(path)
+    if len == 0:
+        return false
+    let mut i = 0
+    while i < len:
+        if __load8(path + 8 + i) == 0:
+            return false
+        i += 1
+    return true
+
+fn rt_file_read(path: String) -> Result<String, String>:
+    if not rt_path_ok(path):
+        return rt_err("cannot read file")
+    // open(path, O_RDONLY=0, 0) = syscall 2
+    let fd = __syscall(2, path + 8, 0, 0, 0, 0, 0)
+    if fd < 0:
+        return rt_err("cannot read file")
+    let mut cap = 8192
+    let mut buf = rt_alloc(cap)
+    let mut len = 0
+    while true:
+        if len == cap:
+            let nbuf = rt_alloc(cap * 2)
+            __memcpy(nbuf, buf, len)
+            buf = nbuf
+            cap = cap * 2
+        let n = __syscall(0, fd, buf + len, cap - len, 0, 0, 0)
+        if n == -4:
+            continue
+        if n < 0:
+            __syscall(3, fd, 0, 0, 0, 0, 0)
+            return rt_err("cannot read file")
+        if n == 0:
+            break
+        len += n
+    __syscall(3, fd, 0, 0, 0, 0, 0)
+    return rt_ok(rt_str_from_bytes(buf, len))
+
+fn rt_file_write(path: String, data: String, append: Bool) -> Result<Int, String>:
+    if not rt_path_ok(path):
+        return rt_err("cannot write file")
+    // O_WRONLY|O_CREAT|(O_APPEND 0x400 | O_TRUNC 0x200), mode 0644
+    let flags = 1 | 64 | (1024 if append else 512)
+    let fd = __syscall(2, path + 8, flags, 420, 0, 0, 0)
+    if fd < 0:
+        return rt_err("cannot write file")
+    let len = rt_str_len(data)
+    let mut pos = 0
+    while pos < len:
+        let n = __syscall(1, fd, data + 8 + pos, len - pos, 0, 0, 0)
+        if n == -4:
+            continue
+        if n <= 0:
+            __syscall(3, fd, 0, 0, 0, 0, 0)
+            return rt_err("cannot write file")
+        pos += n
+    if __syscall(3, fd, 0, 0, 0, 0, 0) < 0:
+        return rt_err("cannot write file")
+    return rt_ok(0)
+
+fn rt_file_exists(path: String) -> Bool:
+    if not rt_path_ok(path):
+        return false
+    let fd = __syscall(2, path + 8, 0, 0, 0, 0, 0)
+    if fd < 0:
+        return false
+    __syscall(3, fd, 0, 0, 0, 0, 0)
+    return true
+
+fn rt_file_delete(path: String) -> Result<Int, String>:
+    if not rt_path_ok(path):
+        return rt_err("cannot delete file")
+    if __syscall(87, path + 8, 0, 0, 0, 0, 0) < 0:
+        return rt_err("cannot delete file")
+    return rt_ok(0)
+
+// ------------------------------------------------------------------
+// Time / random / sys
+// ------------------------------------------------------------------
+
+fn rt_now_ms() -> Int:
+    let ts = rt_alloc(16)
+    __syscall(228, 0, ts, 0, 0, 0, 0)
+    return __load64(ts) * 1000 + __load64(ts + 8) / 1000000
+
+fn rt_sleep_ms(ms: Int):
+    if ms <= 0:
+        return
+    let req = rt_alloc(16)
+    let rem = rt_alloc(16)
+    __store64(req, ms / 1000)
+    __store64(req + 8, (ms % 1000) * 1000000)
+    while true:
+        let r = __syscall(35, req, rem, 0, 0, 0, 0)
+        if r == 0:
+            return
+        if r != -4:
+            return
+        __store64(req, __load64(rem))
+        __store64(req + 8, __load64(rem + 8))
+
+fn rt_pad2(v: Int) -> String:
+    let s = rt_fmt_int(v)
+    if rt_str_len(s) < 2:
+        return rt_str_concat("0", s)
+    return s
+
+// "YYYY-MM-DD HH:MM:SS" in UTC (Stage 0 format, probed:
+// format(0) = "1970-01-01 00:00:00").
+fn rt_time_format(ms: Int) -> String:
+    let mut days = rt_floor_div(ms, 86400000)
+    let rem = ms - days * 86400000
+    let hour = rem / 3600000
+    let minute = (rem % 3600000) / 60000
+    let second = (rem % 60000) / 1000
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days + 719468
+    let era = rt_floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let mut y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = mp + 3 if mp < 10 else mp - 9
+    if month <= 2:
+        y += 1
+    let mut year_str = ""
+    if y < 0:
+        year_str = "-"
+        y = 0 - y
+    let ys = rt_fmt_int(y)
+    let mut pad = 4 - rt_str_len(ys)
+    while pad > 0:
+        year_str = rt_str_concat(year_str, "0")
+        pad -= 1
+    year_str = rt_str_concat(year_str, ys)
+    let mut out = rt_str_concat3(year_str, "-", rt_pad2(month))
+    out = rt_str_concat3(out, "-", rt_pad2(day))
+    out = rt_str_concat3(out, " ", rt_pad2(hour))
+    out = rt_str_concat3(out, ":", rt_pad2(minute))
+    out = rt_str_concat3(out, ":", rt_pad2(second))
+    return out
+
+// xorshift64* (Stage 0 algorithm; seed(0) reseeds from OS,
+// state 0 = unseeded). Not cryptographically secure.
+fn rt_rng_system_seed() -> Int:
+    let slot = rt_alloc(8)
+    let r = __syscall(318, slot, 8, 0, 0, 0, 0)
+    let mut seed = __load64(slot)
+    if r != 8 or seed == 0:
+        let pid = __syscall(39, 0, 0, 0, 0, 0, 0)
+        seed = rt_now_ms() * ((0x9e3779b9 << 32) | 0x7f4a7c15) ^ (pid << 32) ^ slot
+    if seed == 0:
+        seed = 0x2545f4914f6cdd1d
+    return seed
+
+fn rt_random_seed(seed: Int):
+    rt_bss_lock(7)
+    __bss_store(6, seed)
+    rt_bss_unlock(7)
+
+fn rt_random_next() -> Int:
+    rt_bss_lock(7)
+    let mut x = __bss_load(6)
+    if x == 0:
+        x = rt_rng_system_seed()
+    x = x ^ rt_ushr(x, 12)
+    x = x ^ (x << 25)
+    x = x ^ rt_ushr(x, 27)
+    __bss_store(6, x)
+    rt_bss_unlock(7)
+    return x * 2685821657736338717
+
+// Uniform in [lo, hi). Panics "random range is empty" (Stage 0).
+fn rt_random_range(lo: Int, hi: Int) -> Int:
+    if hi <= lo:
+        rt_panic_cstr("random range is empty")
+    let span = hi - lo
+    // threshold = (2^64 - span) mod span, unsigned.
+    let rem_slot = rt_alloc(8)
+    rt_udivmod(0 - span, span, rem_slot)
+    let threshold = __load64(rem_slot)
+    let mut r = rt_random_next()
+    while rt_ult(r, threshold):
+        r = rt_random_next()
+    let rem2 = rt_alloc(8)
+    rt_udivmod(r, span, rem2)
+    return lo + __load64(rem2)
+
+// Float in [0, 1) as bits: top 53 bits / 2^53.
+fn rt_random_float_bits() -> Int:
+    let r = rt_ushr(rt_random_next(), 11)
+    return __fdiv(__itof(r), __itof(9007199254740992))
+
+fn rt_random_choice_idx(len: Int) -> Int:
+    if len <= 0:
+        rt_panic_cstr("random range is empty")
+    return rt_random_range(0, len)
+
+fn rt_random_shuffle(v: Vec<Int>) -> Vec<Int>:
+    let mut i = rt_vec_len(v) - 1
+    while i > 0:
+        let j = rt_random_range(0, i + 1)
+        let tmp = rt_vec_get_raw(v, i)
+        rt_vec_set_raw(v, i, rt_vec_get_raw(v, j))
+        rt_vec_set_raw(v, j, tmp)
+        i -= 1
+    return v
+
+fn rt_getenv(name: String) -> Option<String>:
+    let envp = __bss_load(5)
+    let nlen = rt_str_len(name)
+    let mut i = 0
+    while true:
+        let entry = __load64(envp + i * 8)
+        if entry == 0:
+            return rt_none()
+        // Match "name=" prefix.
+        let mut ok = true
+        let mut j = 0
+        while j < nlen:
+            if __load8(entry + j) != __load8(name + 8 + j):
+                ok = false
+                break
+            j += 1
+        if ok and __load8(entry + nlen) == 61:
+            let val = entry + nlen + 1
+            return rt_some(rt_str_from_bytes(val, rt_cstr_len(val)))
+        i += 1
+    return rt_none()
+
+fn rt_platform() -> String:
+    return "linux"
+
+fn rt_arch() -> String:
+    return "x86_64"
+
+// ------------------------------------------------------------------
+// Math (float bits in/out). Series implementations; accuracy
+// ~1e-12 relative for ordinary arguments, like Stage 0.
+// ------------------------------------------------------------------
+
+fn rt_f_one() -> Int:
+    return __itof(1)
+
+fn rt_f_is_nan(bits: Int) -> Bool:
+    return __fcmp(bits, bits) == 2
+
+fn rt_f_is_inf(bits: Int) -> Bool:
+    return (bits & 0x7fffffffffffffff) == 0x7ff0000000000000
+
+fn rt_f_is_zero(bits: Int) -> Bool:
+    return (bits & 0x7fffffffffffffff) == 0
+
+fn rt_math_abs_int(x: Int) -> Int:
+    // Stage 0 wraps for INT_MIN (unchecked negation).
+    return 0 - x if x < 0 else x
+
+fn rt_math_abs_float(bits: Int) -> Int:
+    return __fabs_bits(bits)
+
+fn rt_math_sqrt(bits: Int) -> Int:
+    return __fsqrt(bits)
+
+fn rt_math_sin(bits: Int) -> Int:
+    return __fsin(bits)
+
+fn rt_math_cos(bits: Int) -> Int:
+    return __fcos(bits)
+
+fn rt_math_tan(bits: Int) -> Int:
+    return __fdiv(__fsin(bits), __fcos(bits))
+
+fn rt_math_floor(bits: Int) -> Int:
+    if rt_f_is_nan(bits) or rt_f_is_inf(bits) or rt_f_is_zero(bits):
+        return bits
+    if __fcmp(__fabs_bits(bits), __itof(4503599627370496)) >= 0:
+        return bits
+    let d = __itof(__ftoi(bits))
+    if bits < 0 and __fcmp(d, bits) != 0:
+        return __fsub(d, rt_f_one())
+    return d
+
+fn rt_math_ceil(bits: Int) -> Int:
+    if rt_f_is_nan(bits) or rt_f_is_inf(bits) or rt_f_is_zero(bits):
+        return bits
+    if __fcmp(__fabs_bits(bits), __itof(4503599627370496)) >= 0:
+        return bits
+    let d = __itof(__ftoi(bits))
+    if bits > 0 and __fcmp(d, bits) != 0:
+        return __fadd(d, rt_f_one())
+    return d
+
+// Half away from zero (Stage 0 / Rust f64::round).
+fn rt_math_round(bits: Int) -> Int:
+    if rt_f_is_nan(bits) or rt_f_is_inf(bits) or rt_f_is_zero(bits):
+        return bits
+    let half = __fdiv(rt_f_one(), __itof(2))
+    let mut r = 0
+    if bits >= 0:
+        r = rt_math_floor(__fadd(bits, half))
+    else:
+        r = rt_math_ceil(__fsub(bits, half))
+    if rt_f_is_zero(r) and bits < 0:
+        return 1 << 63
+    return r
+
+// exp via range reduction k = round(x/ln2), Taylor on r, scale 2^k.
+fn rt_math_exp(bits: Int) -> Int:
+    if rt_f_is_nan(bits):
+        return bits
+    if rt_f_is_inf(bits):
+        return bits if bits > 0 else 0
+    // ln2 hi/lo split (Stage 0 constants).
+    let ln2_hi = 0x3fe62e42fee00000
+    let ln2_lo = 0x3dea39ef35793c76
+    let inv_ln2 = 0x3ff71547652b82fe
+    let k_bits = rt_math_round(__fmul(bits, inv_ln2))
+    let k = __ftoi(k_bits)
+    if k > 1024:
+        return 0x7ff0000000000000
+    if k < -1075:
+        return 0
+    let mut r = __fsub(bits, __fmul(k_bits, ln2_hi))
+    r = __fsub(r, __fmul(k_bits, ln2_lo))
+    let mut sum = rt_f_one()
+    let mut term = rt_f_one()
+    let mut i = 1
+    while i <= 13:
+        term = __fmul(term, __fdiv(r, __itof(i)))
+        sum = __fadd(sum, term)
+        i += 1
+    // Scale by 2^k by adjusting exponent field (sum in [0.7, 1.42]).
+    return rt_ldexp(sum, k)
+
+fn rt_ldexp(bits: Int, k: Int) -> Int:
+    if rt_f_is_zero(bits) or rt_f_is_nan(bits) or rt_f_is_inf(bits):
+        return bits
+    let sign = bits & (1 << 63)
+    let mut exp_field = rt_ushr(bits & 0x7fffffffffffffff, 52)
+    let mut frac = bits & 0xfffffffffffff
+    if exp_field == 0:
+        // Subnormal: normalize by shifting frac left.
+        let mut shift = 0
+        while (frac & (1 << 52)) == 0:
+            frac = frac << 1
+            shift += 1
+        frac = frac & 0xfffffffffffff
+        exp_field = 1 - shift
+    let new_exp = exp_field + k
+    if new_exp >= 0x7ff:
+        return sign | 0x7ff0000000000000
+    if new_exp <= 0:
+        // Subnormal result or zero.
+        let shift = 1 - new_exp
+        if shift > 54:
+            return sign
+        let mant = frac | (1 << 52)
+        // Round to nearest even on the shifted-out bits.
+        let mut result = rt_ushr(mant, shift)
+        let rem_mask = (1 << shift) - 1
+        let rem = mant & rem_mask
+        let half = 1 << (shift - 1)
+        if rem > half or (rem == half and (result & 1) != 0):
+            result += 1
+        return sign | result
+    return sign | (new_exp << 52) | frac
+
+// log via frexp + atanh series. log(x<0) = NaN, log(0) = -inf.
+fn rt_math_log(bits: Int) -> Int:
+    if rt_f_is_nan(bits):
+        return bits
+    if bits < 0:
+        return 0x7ff8000000000000
+    if rt_f_is_zero(bits):
+        return (1 << 63) | 0x7ff0000000000000
+    if rt_f_is_inf(bits):
+        return bits
+    // x = m * 2^e, m in [1, 2); fold m into [sqrt(1/2), sqrt(2))
+    // for faster convergence.
+    let mut exp_field = rt_ushr(bits, 52)
+    let mut frac = bits & 0xfffffffffffff
+    let mut e = 0
+    if exp_field == 0:
+        let mut shift = 0
+        while (frac & (1 << 52)) == 0:
+            frac = frac << 1
+            shift += 1
+        frac = frac & 0xfffffffffffff
+        exp_field = 1 - shift
+    e = exp_field - 1023
+    let mut m = (1023 << 52) | frac
+    let sqrt2 = 0x3ff6a09e667f3bcd
+    if __fcmp(m, sqrt2) > 0:
+        m = __fdiv(m, __itof(2))
+        e += 1
+    // z = (m-1)/(m+1), log(m) = 2*(z + z^3/3 + z^5/5 + ...)
+    let z = __fdiv(__fsub(m, rt_f_one()), __fadd(m, rt_f_one()))
+    let z2 = __fmul(z, z)
+    let mut sum = z
+    let mut term = z
+    let mut i = 3
+    while i <= 25:
+        term = __fmul(term, z2)
+        sum = __fadd(sum, __fdiv(term, __itof(i)))
+        i += 2
+    let ln2 = 0x3fe62e42fefa39ef
+    return __fadd(__fmul(__itof(e), ln2), __fmul(__itof(2), sum))
+
+fn rt_math_pow(a: Int, b: Int) -> Int:
+    if rt_f_is_zero(b):
+        return rt_f_one()
+    if __fcmp(a, rt_f_one()) == 0:
+        return rt_f_one()
+    if rt_f_is_nan(a) or rt_f_is_nan(b):
+        return 0x7ff8000000000000
+    // Integer exponent: binary exponentiation.
+    if __fcmp(__fabs_bits(b), __itof(9007199254740992)) <= 0 and __fcmp(rt_math_floor(b), b) == 0:
+        let mut n = __ftoi(b)
+        let neg = n < 0
+        if neg:
+            n = 0 - n
+        let mut result = rt_f_one()
+        let mut base = a
+        while n > 0:
+            if (n & 1) != 0:
+                result = __fmul(result, base)
+            n = n >> 1
+            if n > 0:
+                base = __fmul(base, base)
+        if neg:
+            return __fdiv(rt_f_one(), result)
+        return result
+    if a < 0:
+        return 0x7ff8000000000000
+    if rt_f_is_zero(a):
+        return 0x7ff0000000000000 if b < 0 else 0
+    return rt_math_exp(__fmul(b, rt_math_log(a)))
+
+// ------------------------------------------------------------------
+// JSON. Node layout [kind, i, fbits, p]; kinds match Stage 0:
+// 0 null, 1 bool (i), 2 int (i), 3 float (fbits),
+// 4 string (p=String), 5 array (p=Vec of nodes),
+// 6 object (p=Map<String,node>). Parse errors: Err("invalid JSON")
+// (probed). Nesting over 256 is an error / stringify panic.
+// ------------------------------------------------------------------
+
+fn rt_json_node(kind: Int, i: Int, fbits: Int, p: Int) -> Int:
+    let n = rt_alloc(32)
+    __store64(n, kind)
+    __store64(n + 8, i)
+    __store64(n + 16, fbits)
+    __store64(n + 24, p)
+    return n
+
+fn rt_json_null() -> Int:
+    return rt_json_node(0, 0, 0, 0)
+
+fn rt_json_bool(b: Bool) -> Int:
+    return rt_json_node(1, 1 if b else 0, 0, 0)
+
+fn rt_json_int(i: Int) -> Int:
+    return rt_json_node(2, i, 0, 0)
+
+fn rt_json_float(bits: Int) -> Int:
+    return rt_json_node(3, 0, bits, 0)
+
+fn rt_json_string(s: String) -> Int:
+    return rt_json_node(4, 0, 0, s)
+
+fn rt_json_array(v: Vec<Int>) -> Int:
+    return rt_json_node(5, 0, 0, v)
+
+fn rt_json_object(m: Int) -> Int:
+    return rt_json_node(6, 0, 0, m)
+
+fn rt_json_kind(node: Int) -> Int:
+    if node == 0:
+        return 0
+    return __load64(node)
+
+fn rt_json_len(node: Int) -> Int:
+    if node == 0:
+        return -1
+    let kind = __load64(node)
+    if kind == 5:
+        return rt_vec_len(__load64(node + 24))
+    if kind == 6:
+        return rt_map_len(__load64(node + 24))
+    if kind == 4:
+        return rt_str_len(__load64(node + 24))
+    return -1
+
+fn rt_json_get(node: Int, key: String) -> Option<Int>:
+    if node == 0 or __load64(node) != 6:
+        return rt_none()
+    return rt_map_get(__load64(node + 24), key)
+
+fn rt_json_at(node: Int, idx: Int) -> Option<Int>:
+    if node == 0 or __load64(node) != 5:
+        return rt_none()
+    return rt_vec_get_opt(__load64(node + 24), idx)
+
+fn rt_json_as_int(node: Int) -> Option<Int>:
+    if node == 0:
+        return rt_none()
+    if __load64(node) == 2:
+        return rt_some(__load64(node + 8))
+    if __load64(node) == 3:
+        let bits = __load64(node + 16)
+        // Integral float in i64 range converts (Stage 0).
+        if __fcmp(bits, __itof(0 - 9223372036854775807 - 1)) >= 0 and __fcmp(bits, 0x43e0000000000000) < 0:
+            let v = __ftoi(bits)
+            if __fcmp(__itof(v), bits) == 0:
+                return rt_some(v)
+    return rt_none()
+
+fn rt_json_as_float(node: Int) -> Option<Int>:
+    if node == 0:
+        return rt_none()
+    if __load64(node) == 3:
+        return rt_some(__load64(node + 16))
+    if __load64(node) == 2:
+        return rt_some(__itof(__load64(node + 8)))
+    return rt_none()
+
+fn rt_json_as_bool(node: Int) -> Option<Int>:
+    if node != 0 and __load64(node) == 1:
+        return rt_some(__load64(node + 8))
+    return rt_none()
+
+fn rt_json_as_string(node: Int) -> Option<String>:
+    if node != 0 and __load64(node) == 4:
+        return rt_some(__load64(node + 24))
+    return rt_none()
+
+// Parser state slot array: [s, pos, len, depth, err]
+fn rt_json_peek(st: Int) -> Int:
+    if __load64(st + 8) >= __load64(st + 16):
+        return -1
+    return __load8(__load64(st) + 8 + __load64(st + 8))
+
+fn rt_json_skip_ws(st: Int):
+    while true:
+        let c = rt_json_peek(st)
+        if c == 32 or c == 9 or c == 10 or c == 13:
+            __store64(st + 8, __load64(st + 8) + 1)
+        else:
+            return
+
+fn rt_json_expect_word(st: Int, word: String) -> Bool:
+    let wl = rt_str_len(word)
+    let pos = __load64(st + 8)
+    if pos + wl > __load64(st + 16):
+        return false
+    if __memcmp(__load64(st) + 8 + pos, word + 8, wl) != 0:
+        return false
+    __store64(st + 8, pos + wl)
+    return true
+
+fn rt_json_hex4(st: Int) -> Int:
+    // 4 hex digits at pos; -1 on error. Advances pos on success.
+    let pos = __load64(st + 8)
+    if pos + 4 > __load64(st + 16):
+        return -1
+    let mut v = 0
+    let mut i = 0
+    while i < 4:
+        let c = __load8(__load64(st) + 8 + pos + i)
+        let mut d = -1
+        if c >= 48 and c <= 57:
+            d = c - 48
+        elif c >= 97 and c <= 102:
+            d = c - 87
+        elif c >= 65 and c <= 70:
+            d = c - 55
+        if d < 0:
+            return -1
+        v = v * 16 + d
+        i += 1
+    __store64(st + 8, pos + 4)
+    return v
+
+// Parse a JSON string; returns String ptr or 0 on error.
+// Assumes peek == '"'.
+fn rt_json_parse_string(st: Int) -> Int:
+    __store64(st + 8, __load64(st + 8) + 1)
+    let mut out = rt_str_from_bytes(0, 0)
+    while true:
+        let c = rt_json_peek(st)
+        if c < 0:
+            return 0
+        if c == 34:
+            __store64(st + 8, __load64(st + 8) + 1)
+            return out
+        if c < 32:
+            return 0
+        if c == 92:
+            __store64(st + 8, __load64(st + 8) + 1)
+            let e = rt_json_peek(st)
+            if e < 0:
+                return 0
+            __store64(st + 8, __load64(st + 8) + 1)
+            if e == 34:
+                out = rt_str_concat(out, "\"")
+            elif e == 92:
+                out = rt_str_concat(out, "\\")
+            elif e == 47:
+                out = rt_str_concat(out, "/")
+            elif e == 98:
+                out = rt_str_concat(out, rt_utf8_encode(8))
+            elif e == 102:
+                out = rt_str_concat(out, rt_utf8_encode(12))
+            elif e == 110:
+                out = rt_str_concat(out, "\n")
+            elif e == 114:
+                out = rt_str_concat(out, "\r")
+            elif e == 116:
+                out = rt_str_concat(out, "\t")
+            elif e == 117:
+                let mut cp = rt_json_hex4(st)
+                if cp < 0:
+                    return 0
+                if cp >= 0xd800 and cp <= 0xdbff:
+                    // High surrogate: need \uXXXX low.
+                    if rt_json_peek(st) == 92:
+                        let save = __load64(st + 8)
+                        __store64(st + 8, save + 1)
+                        if rt_json_peek(st) == 117:
+                            __store64(st + 8, save + 2)
+                            let lo = rt_json_hex4(st)
+                            if lo >= 0xdc00 and lo <= 0xdfff:
+                                cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00)
+                            else:
+                                return 0
+                        else:
+                            return 0
+                    else:
+                        return 0
+                elif cp >= 0xdc00 and cp <= 0xdfff:
+                    return 0
+                out = rt_str_concat(out, rt_utf8_encode(cp))
+            else:
+                return 0
+        else:
+            // Copy one UTF-8 codepoint (bytes as-is).
+            let s = __load64(st)
+            let adv = rt_utf8_decode(s, __load64(st + 8)) & 7
+            out = rt_str_concat(out, rt_str_slice(s, __load64(st + 8), __load64(st + 8) + adv))
+            __store64(st + 8, __load64(st + 8) + adv)
+    return 0
+
+fn rt_json_parse_number(st: Int) -> Int:
+    let s = __load64(st)
+    let start = __load64(st + 8)
+    let mut pos = start
+    let len = __load64(st + 16)
+    if pos < len and __load8(s + 8 + pos) == 45:
+        pos += 1
+    if pos >= len:
+        return 0
+    let c = __load8(s + 8 + pos)
+    if c == 48:
+        pos += 1
+    elif c >= 49 and c <= 57:
+        while pos < len and __load8(s + 8 + pos) >= 48 and __load8(s + 8 + pos) <= 57:
+            pos += 1
+    else:
+        return 0
+    let mut is_float = false
+    if pos < len and __load8(s + 8 + pos) == 46:
+        is_float = true
+        pos += 1
+        if pos >= len or __load8(s + 8 + pos) < 48 or __load8(s + 8 + pos) > 57:
+            return 0
+        while pos < len and __load8(s + 8 + pos) >= 48 and __load8(s + 8 + pos) <= 57:
+            pos += 1
+    if pos < len and (__load8(s + 8 + pos) == 101 or __load8(s + 8 + pos) == 69):
+        is_float = true
+        pos += 1
+        if pos < len and (__load8(s + 8 + pos) == 43 or __load8(s + 8 + pos) == 45):
+            pos += 1
+        if pos >= len or __load8(s + 8 + pos) < 48 or __load8(s + 8 + pos) > 57:
+            return 0
+        while pos < len and __load8(s + 8 + pos) >= 48 and __load8(s + 8 + pos) <= 57:
+            pos += 1
+    let text = rt_str_slice(s, start, pos)
+    __store64(st + 8, pos)
+    if not is_float:
+        let r = rt_parse_int(text)
+        if __load64(r) != 0:
+            return rt_json_int(__load64(r + 8))
+        // Overflow: fall through to float (Stage 0 behavior:
+        // big integers become floats).
+    let fr = rt_parse_float_raw(text)
+    if __load64(fr) == 0:
+        return 0
+    return rt_json_float(__load64(fr + 8))
+
+fn rt_json_parse_value(st: Int) -> Int:
+    rt_json_skip_ws(st)
+    let c = rt_json_peek(st)
+    if c < 0:
+        return 0
+    if c == 123:
+        // object
+        __store64(st + 24, __load64(st + 24) + 1)
+        if __load64(st + 24) > 256:
+            return 0
+        __store64(st + 8, __load64(st + 8) + 1)
+        let m = rt_map_new(1)
+        rt_json_skip_ws(st)
+        if rt_json_peek(st) == 125:
+            __store64(st + 8, __load64(st + 8) + 1)
+            __store64(st + 24, __load64(st + 24) - 1)
+            return rt_json_object(m)
+        while true:
+            rt_json_skip_ws(st)
+            if rt_json_peek(st) != 34:
+                return 0
+            let key = rt_json_parse_string(st)
+            if key == 0:
+                return 0
+            rt_json_skip_ws(st)
+            if rt_json_peek(st) != 58:
+                return 0
+            __store64(st + 8, __load64(st + 8) + 1)
+            let val = rt_json_parse_value(st)
+            if val == 0:
+                return 0
+            rt_map_set(m, key, val)
+            rt_json_skip_ws(st)
+            let d = rt_json_peek(st)
+            if d == 44:
+                __store64(st + 8, __load64(st + 8) + 1)
+                continue
+            if d == 125:
+                __store64(st + 8, __load64(st + 8) + 1)
+                break
+            return 0
+        __store64(st + 24, __load64(st + 24) - 1)
+        return rt_json_object(m)
+    if c == 91:
+        __store64(st + 24, __load64(st + 24) + 1)
+        if __load64(st + 24) > 256:
+            return 0
+        __store64(st + 8, __load64(st + 8) + 1)
+        let v = rt_vec_new(8)
+        rt_json_skip_ws(st)
+        if rt_json_peek(st) == 93:
+            __store64(st + 8, __load64(st + 8) + 1)
+            __store64(st + 24, __load64(st + 24) - 1)
+            return rt_json_array(v)
+        while true:
+            let val = rt_json_parse_value(st)
+            if val == 0:
+                return 0
+            rt_vec_push(v, val)
+            rt_json_skip_ws(st)
+            let d = rt_json_peek(st)
+            if d == 44:
+                __store64(st + 8, __load64(st + 8) + 1)
+                continue
+            if d == 93:
+                __store64(st + 8, __load64(st + 8) + 1)
+                break
+            return 0
+        __store64(st + 24, __load64(st + 24) - 1)
+        return rt_json_array(v)
+    if c == 34:
+        let s = rt_json_parse_string(st)
+        if s == 0:
+            return 0
+        return rt_json_string(s)
+    if c == 116:
+        if rt_json_expect_word(st, "true"):
+            return rt_json_bool(true)
+        return 0
+    if c == 102:
+        if rt_json_expect_word(st, "false"):
+            return rt_json_bool(false)
+        return 0
+    if c == 110:
+        if rt_json_expect_word(st, "null"):
+            return rt_json_null()
+        return 0
+    return rt_json_parse_number(st)
+
+fn rt_json_parse(s: String) -> Result<Int, String>:
+    let st = rt_alloc(40)
+    __store64(st, s)
+    __store64(st + 8, 0)
+    __store64(st + 16, rt_str_len(s))
+    let node = rt_json_parse_value(st)
+    if node == 0:
+        return rt_err("invalid JSON")
+    rt_json_skip_ws(st)
+    if __load64(st + 8) != __load64(st + 16):
+        return rt_err("invalid JSON")
+    return rt_ok(node)
+
+fn rt_json_escape(s: String) -> String:
+    let mut out = "\""
+    let len = rt_str_len(s)
+    let mut i = 0
+    while i < len:
+        let c = __load8(s + 8 + i)
+        if c == 34:
+            out = rt_str_concat(out, "\\\"")
+        elif c == 92:
+            out = rt_str_concat(out, "\\\\")
+        elif c == 8:
+            out = rt_str_concat(out, "\\b")
+        elif c == 12:
+            out = rt_str_concat(out, "\\f")
+        elif c == 10:
+            out = rt_str_concat(out, "\\n")
+        elif c == 13:
+            out = rt_str_concat(out, "\\r")
+        elif c == 9:
+            out = rt_str_concat(out, "\\t")
+        elif c < 32:
+            let hex = "0123456789abcdef"
+            out = rt_str_concat(out, "\\u00")
+            out = rt_str_concat(out, rt_str_slice(hex, c / 16, c / 16 + 1))
+            out = rt_str_concat(out, rt_str_slice(hex, c % 16, c % 16 + 1))
+        else:
+            out = rt_str_concat(out, rt_str_slice(s, i, i + 1))
+        i += 1
+    return rt_str_concat(out, "\"")
+
+fn rt_json_stringify_depth(node: Int, depth: Int) -> String:
+    if depth > 256:
+        rt_panic_cstr("json nesting too deep to stringify")
+    if node == 0:
+        return "null"
+    let kind = __load64(node)
+    if kind == 1:
+        return "true" if __load64(node + 8) != 0 else "false"
+    if kind == 2:
+        return rt_fmt_int(__load64(node + 8))
+    if kind == 3:
+        let bits = __load64(node + 16)
+        if rt_f_is_nan(bits) or rt_f_is_inf(bits):
+            return "null"
+        return rt_fmt_float(bits)
+    if kind == 4:
+        return rt_json_escape(__load64(node + 24))
+    if kind == 5:
+        let v = __load64(node + 24)
+        let mut out = "["
+        let mut i = 0
+        while i < rt_vec_len(v):
+            if i > 0:
+                out = rt_str_concat(out, ",")
+            out = rt_str_concat(out, rt_json_stringify_depth(rt_vec_get_raw(v, i), depth + 1))
+            i += 1
+        return rt_str_concat(out, "]")
+    if kind == 6:
+        let m = __load64(node + 24)
+        let keys = rt_map_keys(m)
+        let mut out = "\{"
+        let mut i = 0
+        while i < rt_vec_len(keys):
+            if i > 0:
+                out = rt_str_concat(out, ",")
+            let key = rt_vec_get_raw(keys, i)
+            out = rt_str_concat(out, rt_json_escape(key))
+            out = rt_str_concat(out, ":")
+            let val = rt_map_get(m, key)
+            out = rt_str_concat(out, rt_json_stringify_depth(__load64(val + 8), depth + 1))
+            i += 1
+        return rt_str_concat(out, "\}")
+    return "null"
+
+fn rt_json_stringify(node: Int) -> String:
+    return rt_json_stringify_depth(node, 0)
+
+// ------------------------------------------------------------------
+// Threads / channels / mutexes / atomics / futures.
+//
+// Thread/future handle layout: [tid, done, result, kind, deadline]
+// kind 0 = OS thread, 1 = sleep future (deadline in ms; no thread,
+// waiters sleep until the deadline themselves). done is a futex
+// word (low 4 bytes at offset 8).
+//
+// __spawn_task(env, handle) -> tid is a codegen intrinsic: it
+// stores the tid into handle[0] BEFORE the thread can run (so
+// self-join detection has no race), starts a thread that calls
+// result = env.fnptr(env), then calls
+// rt_task_finish(handle, result), then exits the thread.
+// Live-task cap 511 (Stage 0), counted atomically; the counter
+// word address is kept in BSS slot 14 (see rt_bss_lock_addr).
+// ------------------------------------------------------------------
+
+fn rt_live_word() -> Int:
+    return rt_bss_lock_addr(14)
+
+fn rt_task_finish(handle: Int, result: Int):
+    __store64(handle + 16, result)
+    __atomic_store(handle + 8, 1)
+    rt_futex_wake(handle + 8, 2147483647)
+    __atomic_add(rt_live_word(), -1)
+
+fn rt_thread_spawn(env: Int) -> Int:
+    if env == 0:
+        rt_panic_cstr("thread.spawn needs a function")
+    let old = __atomic_add(rt_live_word(), 1)
+    if old >= 511:
+        __atomic_add(rt_live_word(), -1)
+        rt_panic_cstr("thread.spawn: too many live threads (max 511)")
+    let handle = rt_alloc(40)
+    let tid = __spawn_task(env, handle)
+    if tid < 0:
+        __atomic_add(rt_live_word(), -1)
+        rt_panic_cstr("thread.spawn failed (clone error)")
+    __store64(handle, tid)
+    return handle
+
+fn rt_future_spawn(env: Int) -> Int:
+    return rt_thread_spawn(env)
+
+fn rt_sleep_future(ms: Int) -> Int:
+    let handle = rt_alloc(40)
+    __store64(handle + 24, 1)
+    let wait = ms if ms > 0 else 0
+    __store64(handle + 32, rt_now_ms() + wait)
+    return handle
+
+// Mark a sleep future done if its deadline passed; returns done.
+fn rt_future_poll(handle: Int) -> Bool:
+    if __atomic_load(handle + 8) != 0:
+        return true
+    if __load64(handle + 24) == 1 and rt_now_ms() >= __load64(handle + 32):
+        __atomic_store(handle + 8, 1)
+        rt_futex_wake(handle + 8, 2147483647)
+        return true
+    return false
+
+fn rt_thread_join(handle: Int) -> Int:
+    if handle == 0:
+        rt_panic_cstr("thread.join needs a Thread from thread.spawn")
+    let self_tid = __syscall(186, 0, 0, 0, 0, 0, 0)
+    if __load64(handle + 24) == 0 and __load64(handle) == self_tid and __atomic_load(handle + 8) == 0:
+        rt_panic_cstr("a thread cannot join itself")
+    while not rt_future_poll(handle):
+        if __load64(handle + 24) == 1:
+            let remain = __load64(handle + 32) - rt_now_ms()
+            if remain > 0:
+                rt_sleep_ms(remain)
+        else:
+            rt_futex_wait(handle + 8, 0, -1)
+    return __load64(handle + 16)
+
+fn rt_future_wait(f: Int) -> Int:
+    return rt_thread_join(f)
+
+fn rt_future_try(f: Int) -> Option<Int>:
+    if rt_future_poll(f):
+        return rt_some(__load64(f + 16))
+    return rt_none()
+
+fn rt_future_timeout(f: Int, ms: Int) -> Option<Int>:
+    if rt_future_poll(f):
+        return rt_some(__load64(f + 16))
+    if ms <= 0:
+        return rt_none()
+    if __load64(f + 24) == 1:
+        let remain = __load64(f + 32) - rt_now_ms()
+        rt_sleep_ms(rt_min_i(ms, remain) if remain > 0 else 0)
+    else:
+        rt_futex_wait(f + 8, 0, ms)
+    if rt_future_poll(f):
+        return rt_some(__load64(f + 16))
+    return rt_none()
+
+fn rt_thread_yield():
+    __syscall(24, 0, 0, 0, 0, 0, 0)
+
+// Channel layout: [mutex word, seq, head, len, cap, items, closed]
+// offsets 0,8,16,24,32,40,48. Unbounded ring buffer.
+fn rt_channel_new() -> Int:
+    let ch = rt_alloc(56)
+    __store64(ch + 32, 16)
+    __store64(ch + 40, rt_alloc_slots(16))
+    return ch
+
+fn rt_channel_send(ch: Int, v: Int):
+    rt_lock_word(ch)
+    if __load64(ch + 48) != 0:
+        rt_unlock_word(ch)
+        rt_panic_cstr("send on closed channel")
+    let len = __load64(ch + 24)
+    let mut cap = __load64(ch + 32)
+    if len == cap:
+        let items = rt_alloc_slots(cap * 2)
+        let head = __load64(ch + 16)
+        let mut i = 0
+        while i < len:
+            __store64(items + i * 8, __load64(__load64(ch + 40) + ((head + i) % cap) * 8))
+            i += 1
+        __store64(ch + 40, items)
+        __store64(ch + 32, cap * 2)
+        __store64(ch + 16, 0)
+        cap = cap * 2
+    let tail = (__load64(ch + 16) + len) % cap
+    __store64(__load64(ch + 40) + tail * 8, v)
+    __store64(ch + 24, len + 1)
+    __atomic_add(ch + 8, 1)
+    rt_unlock_word(ch)
+    rt_futex_wake(ch + 8, 1)
+
+fn rt_channel_pop_locked(ch: Int) -> Int:
+    let head = __load64(ch + 16)
+    let cap = __load64(ch + 32)
+    let v = __load64(__load64(ch + 40) + head * 8)
+    __store64(ch + 16, (head + 1) % cap)
+    __store64(ch + 24, __load64(ch + 24) - 1)
+    return v
+
+fn rt_channel_recv(ch: Int) -> Int:
+    while true:
+        rt_lock_word(ch)
+        if __load64(ch + 24) > 0:
+            let v = rt_channel_pop_locked(ch)
+            rt_unlock_word(ch)
+            return v
+        if __load64(ch + 48) != 0:
+            rt_unlock_word(ch)
+            rt_panic_cstr("recv on closed channel (closed and drained)")
+            return 0
+        let seq = __atomic_load(ch + 8)
+        rt_unlock_word(ch)
+        rt_futex_wait(ch + 8, seq, -1)
+    return 0
+
+fn rt_channel_try_recv(ch: Int) -> Option<Int>:
+    rt_lock_word(ch)
+    if __load64(ch + 24) > 0:
+        let v = rt_channel_pop_locked(ch)
+        rt_unlock_word(ch)
+        return rt_some(v)
+    rt_unlock_word(ch)
+    return rt_none()
+
+fn rt_channel_close(ch: Int):
+    rt_lock_word(ch)
+    __store64(ch + 48, 1)
+    __atomic_add(ch + 8, 1)
+    rt_unlock_word(ch)
+    rt_futex_wake(ch + 8, 2147483647)
+
+// Mutex layout: [lock word, owner tid]
+fn rt_mutex_new() -> Int:
+    return rt_alloc(16)
+
+fn rt_mutex_lock(m: Int):
+    let self_tid = __syscall(186, 0, 0, 0, 0, 0, 0)
+    if __atomic_load(m + 8) == self_tid:
+        rt_panic_cstr("mutex locked twice by the same thread (Mutex is not recursive)")
+    rt_lock_word(m)
+    __atomic_store(m + 8, self_tid)
+
+fn rt_mutex_unlock(m: Int):
+    let self_tid = __syscall(186, 0, 0, 0, 0, 0, 0)
+    if __atomic_load(m + 8) != self_tid:
+        rt_panic_cstr("mutex_unlock by a thread that does not hold it")
+    __atomic_store(m + 8, 0)
+    rt_unlock_word(m)
+
+// Atomic layout: [value]
+fn rt_atomic_new(v: Int) -> Int:
+    let a = rt_alloc(8)
+    __store64(a, v)
+    return a
+
+fn rt_atomic_load(a: Int) -> Int:
+    return __atomic_load(a)
+
+fn rt_atomic_store(a: Int, v: Int):
+    __atomic_store(a, v)
+
+// Returns the NEW value (Stage 0 thread.atomic_add semantics).
+fn rt_atomic_add(a: Int, delta: Int) -> Int:
+    return __atomic_add(a, delta) + delta
+
+fn rt_atomic_cas(a: Int, expected: Int, v: Int) -> Bool:
+    return __atomic_cas(a, expected, v) != 0
+
+// ------------------------------------------------------------------
+// Net: plain IPv4 TCP/UDP/DNS/HTTP. https is an Err (no TLS in
+// Stage 2; see header). Socket handle layout:
+// [kind, fd, closed, port] kind 1=TcpStream 2=TcpListener
+// 3=UdpSocket. Error strings follow Stage 0: "ctx: detail".
+// ------------------------------------------------------------------
+
+fn rt_net_err(ctx: String, detail: String) -> Int:
+    return rt_err(rt_str_concat3(ctx, ": ", detail))
+
+fn rt_errno_detail(errno: Int) -> String:
+    if errno == 111:
+        return "connection refused"
+    if errno == 110:
+        return "connection timed out"
+    if errno == 11:
+        return "timed out"
+    if errno == 104:
+        return "connection reset by peer"
+    if errno == 103:
+        return "connection aborted"
+    if errno == 32:
+        return "broken pipe (peer closed)"
+    if errno == 98:
+        return "address already in use"
+    if errno == 99:
+        return "cannot assign requested address"
+    if errno == 101:
+        return "network unreachable"
+    if errno == 113:
+        return "host unreachable"
+    if errno == 107:
+        return "not connected"
+    if errno == 9:
+        return "invalid socket"
+    if errno == 22:
+        return "invalid argument"
+    if errno == 13:
+        return "permission denied"
+    if errno == 1:
+        return "operation not permitted"
+    if errno == 24:
+        return "too many open sockets"
+    if errno == 90:
+        return "message too large"
+    return rt_str_concat("socket error ", rt_fmt_int(errno))
+
+fn rt_net_err_os(ctx: String, errno: Int) -> Int:
+    return rt_net_err(ctx, rt_errno_detail(errno))
+
+// Parse dotted quad into packed ip (a<<24|b<<16|c<<8|d) or -1.
+fn rt_parse_ipv4(s: String) -> Int:
+    let len = rt_str_len(s)
+    let mut ip = 0
+    let mut part = 0
+    let mut digits = 0
+    let mut parts = 0
+    let mut i = 0
+    while i <= len:
+        let c = __load8(s + 8 + i) if i < len else 46
+        if c == 46:
+            if digits == 0 or part > 255:
+                return -1
+            ip = (ip << 8) | part
+            parts += 1
+            part = 0
+            digits = 0
+        elif c >= 48 and c <= 57:
+            part = part * 10 + (c - 48)
+            digits += 1
+            if digits > 3:
+                return -1
+        else:
+            return -1
+        i += 1
+    if parts != 4:
+        return -1
+    return ip
+
+fn rt_format_ipv4(ip: Int) -> String:
+    let mut out = rt_fmt_int((ip >> 24) & 255)
+    out = rt_str_concat3(out, ".", rt_fmt_int((ip >> 16) & 255))
+    out = rt_str_concat3(out, ".", rt_fmt_int((ip >> 8) & 255))
+    out = rt_str_concat3(out, ".", rt_fmt_int(ip & 255))
+    return out
+
+fn rt_is_ipv4_literal(host: String) -> Bool:
+    let len = rt_str_len(host)
+    let mut i = 0
+    let mut has_digit = false
+    while i < len:
+        let c = __load8(host + 8 + i)
+        if c >= 48 and c <= 57:
+            has_digit = true
+        elif c != 46:
+            return false
+        i += 1
+    return has_digit
+
+// Look up host in /etc/hosts; packed ip or -1.
+fn rt_hosts_lookup(host: String) -> Int:
+    let r = rt_file_read("/etc/hosts")
+    if __load64(r) == 0:
+        return -1
+    let content = __load64(r + 8)
+    let lines = rt_str_split(content, "\n")
+    let mut li = 0
+    while li < rt_vec_len(lines):
+        let mut line = rt_vec_get_raw(lines, li)
+        let hash = rt_str_index_of(line, "#")
+        if hash >= 0:
+            line = rt_str_slice(line, 0, hash)
+        // Split on whitespace runs manually.
+        let fields = rt_vec_new(4)
+        let mut i = 0
+        let llen = rt_str_len(line)
+        while i < llen:
+            while i < llen and rt_is_space_byte(__load8(line + 8 + i)):
+                i += 1
+            if i >= llen:
+                break
+            let start = i
+            while i < llen and not rt_is_space_byte(__load8(line + 8 + i)):
+                i += 1
+            rt_vec_push(fields, rt_str_slice(line, start, i))
+        if rt_vec_len(fields) >= 2:
+            let ip = rt_parse_ipv4(rt_vec_get_raw(fields, 0))
+            if ip >= 0:
+                let mut fi = 1
+                while fi < rt_vec_len(fields):
+                    if rt_str_eq(rt_str_lower(rt_vec_get_raw(fields, fi)), rt_str_lower(host)):
+                        return ip
+                    fi += 1
+        li += 1
+    return -1
+
+// First nameserver in /etc/resolv.conf as packed ip, or 8.8.8.8.
+fn rt_dns_server() -> Int:
+    let r = rt_file_read("/etc/resolv.conf")
+    if __load64(r) != 0:
+        let lines = rt_str_split(__load64(r + 8), "\n")
+        let mut li = 0
+        while li < rt_vec_len(lines):
+            let line = rt_str_trim(rt_vec_get_raw(lines, li))
+            if rt_str_starts_with(line, "nameserver"):
+                let rest = rt_str_trim(rt_str_slice(line, 10, rt_str_len(line)))
+                // First field only.
+                let mut end = 0
+                while end < rt_str_len(rest) and not rt_is_space_byte(__load8(rest + 8 + end)):
+                    end += 1
+                let ip = rt_parse_ipv4(rt_str_slice(rest, 0, end))
+                if ip >= 0:
+                    return ip
+            li += 1
+    return (8 << 24) | (8 << 16) | (8 << 8) | 8
+
+fn rt_sockaddr(ip: Int, port: Int) -> Int:
+    let addr = rt_alloc(16)
+    __store16(addr, 2)
+    __store8(addr + 2, (port >> 8) & 255)
+    __store8(addr + 3, port & 255)
+    __store8(addr + 4, (ip >> 24) & 255)
+    __store8(addr + 5, (ip >> 16) & 255)
+    __store8(addr + 6, (ip >> 8) & 255)
+    __store8(addr + 7, ip & 255)
+    return addr
+
+// DNS A query; packed ip or -1.
+fn rt_dns_lookup(host: String) -> Int:
+    let server = rt_dns_server()
+    let fd = __syscall(41, 2, 2, 0, 0, 0, 0)
+    if fd < 0:
+        return -1
+    let id = (__bss_load(16) + 1) & 0xffff
+    __bss_store(16, id)
+    let q = rt_alloc(512)
+    __store8(q, (id >> 8) & 255)
+    __store8(q + 1, id & 255)
+    __store8(q + 2, 1)
+    __store8(q + 3, 0)
+    __store8(q + 5, 1)
+    let mut pos = 12
+    let labels = rt_str_split(host, ".")
+    let mut li = 0
+    while li < rt_vec_len(labels):
+        let label = rt_vec_get_raw(labels, li)
+        let llen = rt_str_len(label)
+        if llen == 0 or llen > 63 or pos + llen + 6 > 512:
+            __syscall(3, fd, 0, 0, 0, 0, 0)
+            return -1
+        __store8(q + pos, llen)
+        __memcpy(q + pos + 1, label + 8, llen)
+        pos += 1 + llen
+        li += 1
+    __store8(q + pos, 0)
+    __store8(q + pos + 3, 1)
+    __store8(q + pos + 5, 1)
+    let qlen = pos + 6
+    let addr = rt_sockaddr(server, 53)
+    let mut attempt = 0
+    let mut result = -1
+    while attempt < 2 and result < 0:
+        __syscall(44, fd, q, qlen, 0, addr, 16)
+        // poll(fd, POLLIN, 5000ms)
+        let pfd = rt_alloc(8)
+        __store32(pfd, fd)
+        __store16(pfd + 4, 1)
+        let pr = __syscall(7, pfd, 1, 5000, 0, 0, 0)
+        if pr > 0:
+            let resp = rt_alloc(2048)
+            let n = __syscall(45, fd, resp, 2048, 0, 0, 0)
+            if n >= 12:
+                let ancount = (__load8(resp + 6) << 8) | __load8(resp + 7)
+                let mut p = 12
+                // Skip question(s).
+                let qdcount = (__load8(resp + 4) << 8) | __load8(resp + 5)
+                let mut qi = 0
+                while qi < qdcount and p < n:
+                    while p < n and __load8(resp + p) != 0:
+                        if (__load8(resp + p) & 0xc0) == 0xc0:
+                            p += 1
+                            break
+                        p += 1 + __load8(resp + p)
+                    p += 5
+                    qi += 1
+                let mut ai = 0
+                while ai < ancount and p + 12 <= n and result < 0:
+                    // Skip name (label or compression pointer).
+                    while p < n and __load8(resp + p) != 0:
+                        if (__load8(resp + p) & 0xc0) == 0xc0:
+                            p += 1
+                            break
+                        p += 1 + __load8(resp + p)
+                    p += 1
+                    if p + 10 > n:
+                        break
+                    let rtype = (__load8(resp + p) << 8) | __load8(resp + p + 1)
+                    let rdlen = (__load8(resp + p + 8) << 8) | __load8(resp + p + 9)
+                    p += 10
+                    if rtype == 1 and rdlen == 4 and p + 4 <= n:
+                        result = (__load8(resp + p) << 24) | (__load8(resp + p + 1) << 16) | (__load8(resp + p + 2) << 8) | __load8(resp + p + 3)
+                    p += rdlen
+                    ai += 1
+        attempt += 1
+    __syscall(3, fd, 0, 0, 0, 0, 0)
+    return result
+
+// Resolve host to packed ip. On error returns -1 and stores an
+// Err Result in err_out slot.
+fn rt_resolve_ipv4(host: String, ctx: String, err_out: Int) -> Int:
+    let len = rt_str_len(host)
+    if len == 0:
+        __store64(err_out, rt_net_err(ctx, "host is empty"))
+        return -1
+    if len > 253:
+        __store64(err_out, rt_net_err(ctx, "host name is too long"))
+        return -1
+    let mut i = 0
+    while i < len:
+        let c = __load8(host + 8 + i)
+        if c == 0:
+            __store64(err_out, rt_net_err(ctx, "host contains a NUL byte"))
+            return -1
+        if c == 58:
+            __store64(err_out, rt_net_err(ctx, "IPv6 is not supported yet"))
+            return -1
+        let ok = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 45 or c == 46 or c == 95
+        if not ok:
+            __store64(err_out, rt_net_err(ctx, "invalid character in host name"))
+            return -1
+        i += 1
+    if rt_str_eq(rt_str_lower(host), "localhost"):
+        return (127 << 24) | 1
+    if rt_is_ipv4_literal(host):
+        let ip = rt_parse_ipv4(host)
+        if ip < 0:
+            __store64(err_out, rt_net_err(ctx, "invalid IPv4 address"))
+            return -1
+        return ip
+    let from_hosts = rt_hosts_lookup(host)
+    if from_hosts >= 0:
+        return from_hosts
+    let from_dns = rt_dns_lookup(host)
+    if from_dns >= 0:
+        return from_dns
+    __store64(err_out, rt_net_err(ctx, "host not found"))
+    return -1
+
+fn rt_net_resolve(host: String) -> Result<String, String>:
+    let err = rt_alloc(8)
+    let ip = rt_resolve_ipv4(host, "net.resolve", err)
+    if ip < 0:
+        return __load64(err)
+    return rt_ok(rt_format_ipv4(ip))
+
+fn rt_check_port(port: Int, allow_zero: Bool, ctx: String, err_out: Int) -> Bool:
+    let lo = 0 if allow_zero else 1
+    if port < lo or port > 65535:
+        let detail = "port must be between 0 and 65535" if allow_zero else "port must be between 1 and 65535"
+        __store64(err_out, rt_net_err(ctx, detail))
+        return false
+    return true
+
+fn rt_sock_new(kind: Int, fd: Int, port: Int) -> Int:
+    let s = rt_alloc(32)
+    __store64(s, kind)
+    __store64(s + 8, fd)
+    __store64(s + 24, port)
+    return s
+
+// Returns fd or -1 with Err in err_out.
+fn rt_sock_check(s: Int, kind: Int, ctx: String, type_name: String, err_out: Int) -> Int:
+    if s == 0 or __load64(s) != kind:
+        __store64(err_out, rt_net_err(ctx, rt_str_concat("invalid ", type_name)))
+        return -1
+    if __atomic_load(s + 16) != 0:
+        __store64(err_out, rt_net_err(ctx, rt_str_concat(type_name, " is closed")))
+        return -1
+    return __load64(s + 8)
+
+fn rt_sock_close(s: Int, kind: Int):
+    if s == 0 or __load64(s) != kind:
+        return
+    if __atomic_cas(s + 16, 0, 1) != 0:
+        __syscall(3, __load64(s + 8), 0, 0, 0, 0, 0)
+
+fn rt_bound_port(fd: Int) -> Int:
+    let addr = rt_alloc(16)
+    let len_slot = rt_alloc(8)
+    __store32(len_slot, 16)
+    if __syscall(51, fd, addr, len_slot, 0, 0, 0) < 0:
+        return 0
+    return (__load8(addr + 2) << 8) | __load8(addr + 3)
+
+fn rt_tcp_connect(host: String, port: Int) -> Result<Int, String>:
+    let ctx = "net.tcp_connect"
+    let err = rt_alloc(8)
+    if not rt_check_port(port, false, ctx, err):
+        return __load64(err)
+    let ip = rt_resolve_ipv4(host, ctx, err)
+    if ip < 0:
+        return __load64(err)
+    let fd = __syscall(41, 2, 1, 0, 0, 0, 0)
+    if fd < 0:
+        return rt_net_err_os(ctx, 0 - fd)
+    let addr = rt_sockaddr(ip, port)
+    let r = __syscall(42, fd, addr, 16, 0, 0, 0)
+    if r < 0:
+        __syscall(3, fd, 0, 0, 0, 0, 0)
+        return rt_net_err_os(ctx, 0 - r)
+    // TCP_NODELAY (IPPROTO_TCP=6, opt=1)
+    let one = rt_alloc(4)
+    __store32(one, 1)
+    __syscall(54, fd, 6, 1, one, 4, 0)
+    return rt_ok(rt_sock_new(1, fd, 0))
+
+fn rt_tcp_listen(port: Int) -> Result<Int, String>:
+    let ctx = "net.tcp_listen"
+    let err = rt_alloc(8)
+    if not rt_check_port(port, true, ctx, err):
+        return __load64(err)
+    let fd = __syscall(41, 2, 1, 0, 0, 0, 0)
+    if fd < 0:
+        return rt_net_err_os(ctx, 0 - fd)
+    let one = rt_alloc(4)
+    __store32(one, 1)
+    __syscall(54, fd, 1, 2, one, 4, 0)
+    let addr = rt_sockaddr(0, port)
+    let mut r = __syscall(49, fd, addr, 16, 0, 0, 0)
+    if r >= 0:
+        r = __syscall(50, fd, 128, 0, 0, 0, 0)
+    if r < 0:
+        __syscall(3, fd, 0, 0, 0, 0, 0)
+        return rt_net_err_os(ctx, 0 - r)
+    return rt_ok(rt_sock_new(2, fd, rt_bound_port(fd)))
+
+fn rt_listener_port(listener: Int) -> Int:
+    if listener == 0 or __load64(listener) != 2:
+        return 0
+    return __load64(listener + 24)
+
+fn rt_tcp_accept(listener: Int) -> Result<Int, String>:
+    let ctx = "net.tcp_accept"
+    let err = rt_alloc(8)
+    let fd = rt_sock_check(listener, 2, ctx, "TcpListener", err)
+    if fd < 0:
+        return __load64(err)
+    let mut cfd = __syscall(43, fd, 0, 0, 0, 0, 0)
+    while cfd == -4:
+        cfd = __syscall(43, fd, 0, 0, 0, 0, 0)
+    if cfd < 0:
+        return rt_net_err_os(ctx, 0 - cfd)
+    let one = rt_alloc(4)
+    __store32(one, 1)
+    __syscall(54, cfd, 6, 1, one, 4, 0)
+    return rt_ok(rt_sock_new(1, cfd, 0))
+
+fn rt_tcp_read(stream: Int, max: Int) -> Result<String, String>:
+    let ctx = "net.tcp_read"
+    let err = rt_alloc(8)
+    let fd = rt_sock_check(stream, 1, ctx, "TcpStream", err)
+    if fd < 0:
+        return __load64(err)
+    if max <= 0:
+        return rt_net_err(ctx, "max must be positive")
+    let want = rt_min_i(max, 1048576)
+    let buf = rt_alloc(want)
+    let mut n = __syscall(0, fd, buf, want, 0, 0, 0)
+    while n == -4:
+        n = __syscall(0, fd, buf, want, 0, 0, 0)
+    if n < 0:
+        return rt_net_err_os(ctx, 0 - n)
+    return rt_ok(rt_str_from_bytes(buf, n))
+
+fn rt_tcp_write(stream: Int, data: String) -> Result<Int, String>:
+    let ctx = "net.tcp_write"
+    let err = rt_alloc(8)
+    let fd = rt_sock_check(stream, 1, ctx, "TcpStream", err)
+    if fd < 0:
+        return __load64(err)
+    let len = rt_str_len(data)
+    let mut sent = 0
+    while sent < len:
+        // sendto with MSG_NOSIGNAL (0x4000) to avoid SIGPIPE death.
+        let n = __syscall(44, fd, data + 8 + sent, len - sent, 16384, 0, 0)
+        if n == -4:
+            continue
+        if n < 0:
+            return rt_net_err_os(ctx, 0 - n)
+        if n == 0:
+            return rt_net_err(ctx, "connection closed")
+        sent += n
+    return rt_ok(sent)
+
+fn rt_tcp_close(stream: Int):
+    rt_sock_close(stream, 1)
+
+fn rt_listener_close(listener: Int):
+    rt_sock_close(listener, 2)
+
+fn rt_tcp_set_timeout(stream: Int, ms: Int) -> Result<Int, String>:
+    let ctx = "net.tcp_set_timeout"
+    let err = rt_alloc(8)
+    let fd = rt_sock_check(stream, 1, ctx, "TcpStream", err)
+    if fd < 0:
+        return __load64(err)
+    let tv = rt_alloc(16)
+    if ms > 0:
+        __store64(tv, ms / 1000)
+        __store64(tv + 8, (ms % 1000) * 1000)
+    // SO_RCVTIMEO=20, SO_SNDTIMEO=21, SOL_SOCKET=1
+    let r1 = __syscall(54, fd, 1, 20, tv, 16, 0)
+    let r2 = __syscall(54, fd, 1, 21, tv, 16, 0)
+    if r1 < 0:
+        return rt_net_err_os(ctx, 0 - r1)
+    if r2 < 0:
+        return rt_net_err_os(ctx, 0 - r2)
+    return rt_ok(0)
+
+fn rt_udp_bind(port: Int) -> Result<Int, String>:
+    let ctx = "net.udp_bind"
+    let err = rt_alloc(8)
+    if not rt_check_port(port, true, ctx, err):
+        return __load64(err)
+    let fd = __syscall(41, 2, 2, 0, 0, 0, 0)
+    if fd < 0:
+        return rt_net_err_os(ctx, 0 - fd)
+    let addr = rt_sockaddr(0, port)
+    let r = __syscall(49, fd, addr, 16, 0, 0, 0)
+    if r < 0:
+        __syscall(3, fd, 0, 0, 0, 0, 0)
+        return rt_net_err_os(ctx, 0 - r)
+    return rt_ok(rt_sock_new(3, fd, rt_bound_port(fd)))
+
+fn rt_udp_port(socket: Int) -> Int:
+    if socket == 0 or __load64(socket) != 3:
+        return 0
+    return __load64(socket + 24)
+
+fn rt_udp_send(socket: Int, host: String, port: Int, data: String) -> Result<Int, String>:
+    let ctx = "net.udp_send"
+    let err = rt_alloc(8)
+    let fd = rt_sock_check(socket, 3, ctx, "UdpSocket", err)
+    if fd < 0:
+        return __load64(err)
+    if not rt_check_port(port, false, ctx, err):
+        return __load64(err)
+    let ip = rt_resolve_ipv4(host, ctx, err)
+    if ip < 0:
+        return __load64(err)
+    let len = rt_str_len(data)
+    if len > 65507:
+        return rt_net_err(ctx, "datagram too large (max 65507 bytes)")
+    let addr = rt_sockaddr(ip, port)
+    let mut n = __syscall(44, fd, data + 8, len, 0, addr, 16)
+    while n == -4:
+        n = __syscall(44, fd, data + 8, len, 0, addr, 16)
+    if n < 0:
+        return rt_net_err_os(ctx, 0 - n)
+    return rt_ok(n)
+
+fn rt_udp_recv(socket: Int, max: Int) -> Result<String, String>:
+    let ctx = "net.udp_recv"
+    let err = rt_alloc(8)
+    let fd = rt_sock_check(socket, 3, ctx, "UdpSocket", err)
+    if fd < 0:
+        return __load64(err)
+    if max <= 0:
+        return rt_net_err(ctx, "max must be positive")
+    let want = rt_min_i(max, 65536)
+    let buf = rt_alloc(want)
+    let mut n = __syscall(45, fd, buf, want, 0, 0, 0)
+    while n == -4:
+        n = __syscall(45, fd, buf, want, 0, 0, 0)
+    if n < 0:
+        return rt_net_err_os(ctx, 0 - n)
+    return rt_ok(rt_str_from_bytes(buf, n))
+
+fn rt_udp_close(socket: Int):
+    rt_sock_close(socket, 3)
+
+// ------------------------------------------------------------------
+// HTTP client (plain http only). Redirects up to 5, chunked
+// decoding, non-2xx is Err("HTTP {status} {phrase}"), response
+// cap 64 MiB. https returns the documented Stage 2 Err.
+// ------------------------------------------------------------------
+
+fn rt_ci_starts_with(s: String, prefix: String) -> Bool:
+    let pl = rt_str_len(prefix)
+    if rt_str_len(s) < pl:
+        return false
+    let mut i = 0
+    while i < pl:
+        if rt_ascii_lower(__load8(s + 8 + i)) != rt_ascii_lower(__load8(prefix + 8 + i)):
+            return false
+        i += 1
+    return true
+
+// Parse URL into slot array [host, port, path, is_https] or 0 with
+// Err in err_out. Path always starts with "/".
+fn rt_parse_url(url: String, ctx: String, err_out: Int) -> Int:
+    let mut rest = ""
+    let mut is_https = 0
+    if rt_ci_starts_with(url, "https://"):
+        is_https = 1
+        rest = rt_str_slice(url, 8, rt_str_len(url))
+    elif rt_ci_starts_with(url, "http://"):
+        rest = rt_str_slice(url, 7, rt_str_len(url))
+    else:
+        __store64(err_out, rt_net_err(ctx, "URL must start with http:// or https://"))
+        return 0
+    let mut i = 0
+    while i < rt_str_len(url):
+        let c = __load8(url + 8 + i)
+        if c <= 32 or c == 127:
+            __store64(err_out, rt_net_err(ctx, "invalid character in URL"))
+            return 0
+        i += 1
+    // Authority ends at first / ? or #.
+    let rlen = rt_str_len(rest)
+    let mut auth_end = rlen
+    i = 0
+    while i < rlen:
+        let c = __load8(rest + 8 + i)
+        if c == 47 or c == 63 or c == 35:
+            auth_end = i
+            break
+        i += 1
+    let authority = rt_str_slice(rest, 0, auth_end)
+    let mut path = "/"
+    if auth_end < rlen and __load8(rest + 8 + auth_end) == 47:
+        path = rt_str_slice(rest, auth_end, rlen)
+    elif auth_end < rlen and __load8(rest + 8 + auth_end) == 63:
+        path = rt_str_concat("/", rt_str_slice(rest, auth_end, rlen))
+    // Strip fragment from path.
+    let hash = rt_str_index_of(path, "#")
+    if hash >= 0:
+        path = rt_str_slice(path, 0, hash)
+        if rt_str_len(path) == 0:
+            path = "/"
+    if rt_str_contains(authority, "["):
+        __store64(err_out, rt_net_err(ctx, "IPv6 is not supported yet"))
+        return 0
+    // Userinfo (user@host) is not supported; treat last @ as sep.
+    let mut hostport = authority
+    let at = rt_str_index_of(authority, "@")
+    if at >= 0:
+        hostport = rt_str_slice(authority, at + 1, rt_str_len(authority))
+    let colon = rt_str_index_of(hostport, ":")
+    let mut host = hostport
+    let mut port = 443 if is_https != 0 else 80
+    if colon >= 0:
+        host = rt_str_slice(hostport, 0, colon)
+        let port_str = rt_str_slice(hostport, colon + 1, rt_str_len(hostport))
+        if rt_str_len(port_str) == 0:
+            __store64(err_out, rt_net_err(ctx, "URL has an empty port"))
+            return 0
+        let pr = rt_parse_int(port_str)
+        if __load64(pr) == 0:
+            __store64(err_out, rt_net_err(ctx, "URL has an invalid port"))
+            return 0
+        port = __load64(pr + 8)
+        if port < 1 or port > 65535:
+            __store64(err_out, rt_net_err(ctx, "URL port out of range"))
+            return 0
+    if rt_str_len(host) == 0:
+        __store64(err_out, rt_net_err(ctx, "URL has no valid host"))
+        return 0
+    let out = rt_alloc(32)
+    __store64(out, host)
+    __store64(out + 8, port)
+    __store64(out + 16, path)
+    __store64(out + 24, is_https)
+    return out
+
+// Find header value (case-insensitive name) in header block.
+// Returns String or 0.
+fn rt_http_header(headers: String, name: String) -> Int:
+    let lines = rt_str_split(headers, "\n")
+    let mut i = 1
+    while i < rt_vec_len(lines):
+        let mut line = rt_vec_get_raw(lines, i)
+        if rt_str_len(line) > 0 and __load8(line + 8 + rt_str_len(line) - 1) == 13:
+            line = rt_str_slice(line, 0, rt_str_len(line) - 1)
+        let colon = rt_str_index_of(line, ":")
+        if colon > 0:
+            let hname = rt_str_trim(rt_str_slice(line, 0, colon))
+            if rt_str_eq(rt_str_lower(hname), rt_str_lower(name)):
+                return rt_str_trim(rt_str_slice(line, colon + 1, rt_str_len(line)))
+        i += 1
+    return 0
+
+fn rt_http_decode_chunked(body: String, ctx: String, err_out: Int) -> Int:
+    let len = rt_str_len(body)
+    let mut pos = 0
+    let mut out = rt_str_from_bytes(0, 0)
+    while true:
+        // Chunk size line.
+        let line_end = rt_str_find_from(body, "\n", pos)
+        if line_end < 0:
+            __store64(err_out, rt_net_err(ctx, "incomplete chunked response body"))
+            return 0
+        let mut size_str = rt_str_trim(rt_str_slice(body, pos, line_end))
+        let semi = rt_str_index_of(size_str, ";")
+        if semi >= 0:
+            size_str = rt_str_trim(rt_str_slice(size_str, 0, semi))
+        let mut size = 0
+        let mut ok = rt_str_len(size_str) > 0
+        let mut i = 0
+        while i < rt_str_len(size_str):
+            let c = __load8(size_str + 8 + i)
+            let mut d = -1
+            if c >= 48 and c <= 57:
+                d = c - 48
+            elif c >= 97 and c <= 102:
+                d = c - 87
+            elif c >= 65 and c <= 70:
+                d = c - 55
+            if d < 0:
+                ok = false
+                break
+            size = size * 16 + d
+            i += 1
+        if not ok:
+            __store64(err_out, rt_net_err(ctx, "malformed chunked response body"))
+            return 0
+        pos = line_end + 1
+        if size == 0:
+            return out
+        if pos + size > len:
+            __store64(err_out, rt_net_err(ctx, "incomplete chunked response body"))
+            return 0
+        out = rt_str_concat(out, rt_str_slice(body, pos, pos + size))
+        pos += size
+        // Trailing CRLF after chunk data.
+        if pos + 1 < len and __load8(body + 8 + pos) == 13 and __load8(body + 8 + pos + 1) == 10:
+            pos += 2
+        elif pos < len and __load8(body + 8 + pos) == 10:
+            pos += 1
+        else:
+            __store64(err_out, rt_net_err(ctx, "malformed chunked response body"))
+            return 0
+    return 0
+
+// One HTTP request (no redirects). Returns slot array
+// [status, headers, body] or 0 with Err in err_out.
+fn rt_http_once(method: String, url_parts: Int, body: String, content_type: String, ctx: String, err_out: Int) -> Int:
+    let host = __load64(url_parts)
+    let port = __load64(url_parts + 8)
+    let path = __load64(url_parts + 16)
+    let conn = rt_tcp_connect(host, port)
+    if __load64(conn) == 0:
+        __store64(err_out, conn)
+        return 0
+    let stream = __load64(conn + 8)
+    rt_tcp_set_timeout(stream, 30000)
+    let mut req = rt_str_concat3(method, " ", path)
+    req = rt_str_concat(req, " HTTP/1.1\r\nHost: ")
+    req = rt_str_concat(req, host)
+    if port != 80:
+        req = rt_str_concat3(req, ":", rt_fmt_int(port))
+    req = rt_str_concat(req, "\r\nUser-Agent: Bone\r\nAccept: */*\r\nConnection: close\r\n")
+    if rt_str_eq(method, "POST"):
+        req = rt_str_concat3(req, "Content-Type: ", content_type)
+        req = rt_str_concat3(req, "\r\nContent-Length: ", rt_fmt_int(rt_str_len(body)))
+        req = rt_str_concat(req, "\r\n")
+    req = rt_str_concat(req, "\r\n")
+    if rt_str_eq(method, "POST"):
+        req = rt_str_concat(req, body)
+    let wr = rt_tcp_write(stream, req)
+    if __load64(wr) == 0:
+        rt_tcp_close(stream)
+        __store64(err_out, wr)
+        return 0
+    let mut response = rt_str_from_bytes(0, 0)
+    while true:
+        let chunk = rt_tcp_read(stream, 65536)
+        if __load64(chunk) == 0:
+            rt_tcp_close(stream)
+            __store64(err_out, chunk)
+            return 0
+        let data = __load64(chunk + 8)
+        if rt_str_len(data) == 0:
+            break
+        response = rt_str_concat(response, data)
+        if rt_str_len(response) > 67108864:
+            rt_tcp_close(stream)
+            __store64(err_out, rt_net_err(ctx, "response too large (over 64 MiB)"))
+            return 0
+    rt_tcp_close(stream)
+    // Split headers/body.
+    let mut header_end = rt_str_index_of(response, "\r\n\r\n")
+    let mut sep_len = 4
+    if header_end < 0:
+        header_end = rt_str_index_of(response, "\n\n")
+        sep_len = 2
+    if header_end < 0:
+        __store64(err_out, rt_net_err(ctx, "invalid HTTP response (no headers)"))
+        return 0
+    let headers = rt_str_slice(response, 0, header_end)
+    let resp_body = rt_str_slice(response, header_end + sep_len, rt_str_len(response))
+    // Status line: HTTP/x.y NNN ...
+    let line_end = rt_str_index_of(headers, "\n")
+    let status_line = rt_str_slice(headers, 0, line_end if line_end >= 0 else rt_str_len(headers))
+    if not rt_str_starts_with(status_line, "HTTP/"):
+        __store64(err_out, rt_net_err(ctx, "invalid HTTP response (bad status line)"))
+        return 0
+    let sp = rt_str_index_of(status_line, " ")
+    if sp < 0 or sp + 4 > rt_str_len(status_line):
+        __store64(err_out, rt_net_err(ctx, "invalid HTTP response (bad status code)"))
+        return 0
+    let code_str = rt_str_slice(status_line, sp + 1, sp + 4)
+    let code_r = rt_parse_int(code_str)
+    if __load64(code_r) == 0:
+        __store64(err_out, rt_net_err(ctx, "invalid HTTP response (bad status code)"))
+        return 0
+    let out = rt_alloc(24)
+    __store64(out, __load64(code_r + 8))
+    __store64(out + 8, headers)
+    __store64(out + 16, resp_body)
+    return out
+
+fn rt_http_request(method_in: String, url_in: String, body: String, content_type: String, ctx: String) -> Result<String, String>:
+    let mut method = method_in
+    let mut url = url_in
+    let mut send_body = body
+    let mut redirect = 0
+    while true:
+        let err = rt_alloc(8)
+        let parts = rt_parse_url(url, ctx, err)
+        if parts == 0:
+            return __load64(err)
+        if __load64(parts + 24) != 0:
+            return rt_err("https not supported in Stage 2 backend (no TLS)")
+        let resp = rt_http_once(method, parts, send_body, content_type, ctx, err)
+        if resp == 0:
+            return __load64(err)
+        let status = __load64(resp)
+        let headers = __load64(resp + 8)
+        let resp_body = __load64(resp + 16)
+        let is_redirect = status == 301 or status == 302 or status == 303 or status == 307 or status == 308
+        if is_redirect:
+            let location = rt_http_header(headers, "Location")
+            if location != 0:
+                if redirect >= 5:
+                    return rt_net_err(ctx, "too many redirects (over 5)")
+                // Resolve Location against current URL.
+                if rt_ci_starts_with(location, "http://") or rt_ci_starts_with(location, "https://"):
+                    url = location
+                elif rt_str_starts_with(location, "//"):
+                    url = rt_str_concat("http:", location)
+                elif rt_str_starts_with(location, "/"):
+                    let mut base = rt_str_concat("http://", __load64(parts))
+                    if __load64(parts + 8) != 80:
+                        base = rt_str_concat3(base, ":", rt_fmt_int(__load64(parts + 8)))
+                    url = rt_str_concat(base, location)
+                else:
+                    // Relative to current path's directory.
+                    let cur_path = __load64(parts + 16)
+                    let mut slash = rt_str_len(cur_path) - 1
+                    while slash > 0 and __load8(cur_path + 8 + slash) != 47:
+                        slash -= 1
+                    let mut base = rt_str_concat("http://", __load64(parts))
+                    if __load64(parts + 8) != 80:
+                        base = rt_str_concat3(base, ":", rt_fmt_int(__load64(parts + 8)))
+                    url = rt_str_concat3(base, rt_str_slice(cur_path, 0, slash + 1), location)
+                if status == 303 or ((status == 301 or status == 302) and rt_str_eq(method, "POST")):
+                    method = "GET"
+                    send_body = ""
+                redirect += 1
+                continue
+        if status < 200 or status > 299:
+            let line_end = rt_str_index_of(headers, "\n")
+            let mut status_line = rt_str_slice(headers, 0, line_end if line_end >= 0 else rt_str_len(headers))
+            if rt_str_len(status_line) > 0 and __load8(status_line + 8 + rt_str_len(status_line) - 1) == 13:
+                status_line = rt_str_slice(status_line, 0, rt_str_len(status_line) - 1)
+            let sp = rt_str_index_of(status_line, " ")
+            let phrase = rt_str_slice(status_line, sp + 1, rt_str_len(status_line)) if sp >= 0 else rt_fmt_int(status)
+            return rt_err(rt_str_concat("HTTP ", phrase))
+        // Body framing.
+        let te = rt_http_header(headers, "Transfer-Encoding")
+        if te != 0 and rt_str_contains(rt_str_lower(te), "chunked"):
+            let err2 = rt_alloc(8)
+            let decoded = rt_http_decode_chunked(resp_body, ctx, err2)
+            if decoded == 0:
+                return __load64(err2)
+            return rt_ok(decoded)
+        let cl = rt_http_header(headers, "Content-Length")
+        if cl != 0:
+            let cl_r = rt_parse_int(cl)
+            if __load64(cl_r) == 0:
+                return rt_net_err(ctx, "invalid Content-Length")
+            let want = __load64(cl_r + 8)
+            if want > rt_str_len(resp_body):
+                return rt_net_err(ctx, "incomplete response body")
+            return rt_ok(rt_str_slice(resp_body, 0, want))
+        return rt_ok(resp_body)
+    return rt_err("unreachable")
+
+fn rt_http_get(url: String) -> Result<String, String>:
+    return rt_http_request("GET", url, "", "", "net.http_get")
+
+fn rt_http_post(url: String, body: String, content_type: String) -> Result<String, String>:
+    let ctx = "net.http_post"
+    if rt_str_len(content_type) == 0 or rt_str_contains(content_type, "\r") or rt_str_contains(content_type, "\n"):
+        return rt_net_err(ctx, "invalid content type")
+    return rt_http_request("POST", url, body, content_type, ctx)

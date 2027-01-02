@@ -1,4 +1,4 @@
-# The Bone Language — v0.3.0 (alpha)
+# The Bone Language — v0.4.0 (alpha)
 
 Every example in this file is runnable with `bone run file.bone` unless noted.
 Honest limits are at the end; see also `FEATURES.md`.
@@ -525,12 +525,14 @@ Run with `bone test file.bone`.
   hardware, and GitHub CI is implemented locally only — not committed
   to GitHub and never executed there. See the verification matrix in
   `README.md` ("Platform support and verification").
-- Self-hosting: Stage 0 compiler is Rust; Stage 1 frontend (lexer,
-  parser, checker) is written in Bone under `selfhost/` and passes
-  168/168 comparisons against Stage 0 across the documented test
-  corpus (56 files) — a finite corpus, not proof of complete compiler
-  equivalence; the checker is a documented subset, not yet a
-  replacement for the complete Stage 0 compiler (see
-  `selfhost/README.md`). Codegen is still Rust + Cranelift. Stage 2
-  self-compiles with fixed-point check, Stage 3 retires Rust to a
-  frozen seed.
+- Self-hosting: Stage 0 compiler is Rust + Cranelift (reference +
+  bootstrap seed). Stage 2 is done: the compiler under `selfhost/`
+  (frontend, codegen, x86_64 encoder/ELF writer, runtime) is written
+  in Bone and compiles itself to a byte-identical fixed point on
+  Linux x86_64; parity 180/180 comparisons across the documented
+  test corpus (60 files) — a finite corpus, not proof of complete
+  compiler equivalence; the checker is a documented subset (see
+  `selfhost/README.md`). Stage 2 limits: Linux x86_64 only, https
+  `Err`, small extern shim set, path deps only, never-freeing
+  allocator, insertion-order maps. Stage 3 retires Rust to a frozen
+  seed.

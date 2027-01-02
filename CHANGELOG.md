@@ -2,6 +2,57 @@
 
 All notable changes to Bone are documented here.
 
+## v0.4.0-alpha
+
+Stage 2 self-hosting: codegen written in Bone, and the Bone-written
+compiler compiles itself to a byte-identical fixed point. Still early
+alpha, not production-ready.
+
+- **Bone-written codegen** (`selfhost/codegen.bone`, 7,690 lines):
+  stack-machine lowering to x86_64, with its own encoder + ELF writer
+  (`selfhost/emit.bone`, 278 lines) and a runtime written in Bone
+  (`selfhost/runtime_src.bone`, 3,974 lines, embedded via
+  `selfhost/runtime_embed.bone`). The Bone-written path shells out to
+  nothing: no Rust `bone`, no Cranelift, no clang, no linker. It
+  writes a static Linux x86_64 ELF directly (output needs `chmod +x`;
+  Bone `std.file` has no permission API yet).
+- **Fixed point verified**: Stage 0 builds `selfhost/main.bone` ->
+  `bone2`; `bone2` builds `selfhost/main.bone` -> `bone-frontend2`;
+  `bone-frontend2` builds `selfhost/main.bone` -> `bone-stage3`.
+  `bone-frontend2` and `bone-stage3` are byte-identical
+  (993,797 bytes, SHA-256
+  `09cafbd18d1a88f4908ca18163fbc41755214c553aee53b89014708fabe5c250`).
+  A regression test (`tests/stage2.rs`) repeats this chain.
+- **Coverage**: structs/enums/match/generics (erased to one slot
+  layout)/closures/strings/Vec/Map/Option/Result/modules, path
+  package dependencies, `std.file/json/time/random/sys/net/thread/
+  async`, safety panics (overflow/division/index/depth/unwrap,
+  exit 101). The examples suite matches Stage 0 stdout + exit code
+  11/11 (`selfhost/stage2_test.py`); `http_server` + `http_client`,
+  `async_server`, and `package_demo` also verified against Stage 0.
+- **Honest Stage 2 limits**: Linux x86_64 only (no Windows/ARM64 in
+  the Bone-written backend yet; Stage 0 still cross-compiles those);
+  `https://` in Stage 2-compiled programs returns
+  `Err("https not supported in Stage 2 backend (no TLS)")` — never a
+  silent downgrade; `extern "C"` supports a small shim set only
+  (strlen/strcmp/memcpy/memset/memcmp/puts/putchar/exit/abs/malloc/
+  free), anything else is a clear compile error; no `run` mode in the
+  Bone CLI (no process-exec API in stdlib yet); git package
+  dependencies are not resolved by the Bone loader (path deps are);
+  the Stage 2 runtime allocator is a never-freeing bump arena
+  (16 GiB virtual, lazily committed), so long-running allocation-heavy
+  programs use more memory than Stage 0 builds; Stage 2 map iteration
+  is insertion order where Stage 0 is hash order (documented
+  deviation; JSON document order is preserved).
+- **Parity**: 180/180 comparisons across 60 files
+  (`python3 selfhost/parity.py`, frontend binary = the self-compiled
+  Stage 2 compiler). Checker remains a documented subset; a finite
+  corpus is not proof of complete compiler equivalence.
+- Stage 0 (Rust + Cranelift) remains the reference compiler and the
+  bootstrap seed. Retiring it (Stage 3) is future work, as are the
+  borrow checker, package registry, Windows TLS, and CI/hardware
+  verification.
+
 ## v0.3.1-alpha
 
 Audit fix pass after the external v0.3.0 audit (7.6/10, static) plus

@@ -4,14 +4,20 @@
 //   bone-frontend ast <file.bone>      print AST S-expression
 //   bone-frontend check <file.bone> [--json]
 //   bone-frontend <file.bone> [--json] same as check
+//   bone-frontend build <file.bone> [-o out]  native ELF (Stage 2)
+//   bone-frontend test <file.bone> [-o out]   build test runner
 //
 // Output formats match Stage 0 `bone dump-tokens` / `bone dump-ast` /
 // `bone check --json` so selfhost/parity.py can diff them directly.
-// This is a frontend only: no codegen yet (Stage 1), so it cannot
-// compile programs to executables — that is still the Rust compiler.
+// Stage 2: build/test use the Bone-written codegen (codegen.bone +
+// emit.bone + embedded Bone runtime) to write a static Linux x86_64
+// ELF directly. No Rust compiler, Cranelift, clang, or linker runs
+// on that path. The output file needs chmod +x before running
+// (Bone std.file has no permission API yet).
 
 import ast
 import checker
+import codegen
 import diag
 import lexer
 import loader
@@ -24,22 +30,60 @@ fn report_error(d: diag.Diag, json: Bool) -> Int:
         eprintln(diag.display(d))
     return 1
 
+struct SBox:
+    s: String
+
+fn bytes_to_string(bytes: Vec<Int>) -> String:
+    // Build a String with arbitrary bytes (incl. NUL) via unsafe
+    // header construction; std.file.write then writes it verbatim.
+    let mut buf: Vec<Int> = []
+    let words = (bytes.len() + 16) / 8 + 1
+    let mut i = 0
+    while i < words:
+        buf.push(0)
+        i += 1
+    let mut result = ""
+    unsafe:
+        let base = ptr_mut_of(buf[0]) as *mut Byte
+        let len_ptr = base as *mut Int
+        *len_ptr = bytes.len()
+        let mut j = 0
+        while j < bytes.len():
+            let p = (base as Int + 8 + j) as *mut Byte
+            *p = (bytes[j] & 255) as Byte
+            j += 1
+        let addr = base as Int
+        let sp = ptr_of(addr) as *String
+        let box = SBox(s="")
+        let slot = ptr_mut_of(box.s)
+        *slot = *sp
+        result = box.s
+    return result
+
 fn main(args: Vec<String>) -> Int:
     let mut mode = "check"
     let mut path = ""
+    let mut out_path = ""
     let mut json = false
-    for arg in args:
+    let mut i = 0
+    while i < args.len():
+        let arg = args[i]
         if arg == "--json":
             json = true
-        elif arg == "tokens" or arg == "ast" or arg == "check":
+        elif arg == "-o":
+            i += 1
+            if i < args.len():
+                out_path = args[i]
+        elif arg == "tokens" or arg == "ast" or arg == "check" or arg == "build" or arg == "test":
             mode = arg
         elif path == "":
             path = arg
         else:
-            eprintln("usage: bone-frontend [tokens|ast|check] <file.bone> [--json]")
+            eprintln("usage: bone-frontend [tokens|ast|check|build|test] <file.bone> [-o out] [--json]")
             return 1
+        i += 1
     if path == "":
-        eprintln("usage: bone-frontend [tokens|ast|check] <file.bone> [--json]")
+        eprintln("usage: bone-frontend [tokens|ast|check|build|test] <file.bone> [-o out] [--json]")
         return 1
     if mode == "tokens":
         let src_result = file.read(path)
@@ -60,6 +104,20 @@ fn main(args: Vec<String>) -> Int:
     let d = checker.check(loaded.arena, loaded.root)
     if not diag.is_ok(d):
         return report_error(d, json)
+    if mode == "build" or mode == "test":
+        let result = codegen.compile(loaded.arena, loaded.root, mode == "test")
+        if not diag.is_ok(result.diag):
+            return report_error(result.diag, json)
+        if out_path == "":
+            out_path = path.replace(".bone", "")
+            if out_path == path:
+                out_path = path + ".out"
+        let written = file.write(out_path, bytes_to_string(result.bytes))
+        if written.is_err():
+            eprintln("error: cannot write {out_path}")
+            return 1
+        println("built {out_path} ({result.bytes.len()} bytes, chmod +x to run)")
+        return 0
     if json:
         println("\{\"ok\":true,\"diagnostics\":[]\}")
     else:
