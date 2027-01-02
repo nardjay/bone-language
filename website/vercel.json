@@ -50,5 +50,10 @@
             "source": "/favicon.svg"
         }
     ],
-    "trailingSlash": false
+    "trailingSlash": false,
+    "functions": {
+        "api/run.js": {
+            "maxDuration": 15
+        }
+    }
 }

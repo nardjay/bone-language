@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Playground — Bone</title>
+<meta name="description" content="Write Bone in your browser and run it. The real Bone-written compiler compiles your code to native machine code on the server — no interpreter, no fake.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/style.css?v=10"></head>
+<body><a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header"><div class="header-inner">
+<a class="brand" href="/" aria-label="Bone — home"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone <span class="brand-version">v0.4.0 alpha</span></a>
+<button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav"><span class="nav-toggle-icon" aria-hidden="true"></span> Menu</button>
+<nav class="site-nav" id="site-nav" aria-label="Main"><ul class="nav-list"><li><a class="nav-link" href="/">Home</a></li><li><a class="nav-link" href="/playground" aria-current="page">Playground</a></li><li><a class="nav-link" href="/download">Download</a></li><li><a class="nav-link" href="/learn">Learn</a></li><li><a class="nav-link" href="/docs">Docs</a></li><li><a class="nav-link" href="/examples">Examples</a></li><li><a class="nav-link" href="https://github.com/nardjay/bone-language">GitHub</a></li></ul></nav>
+</div></header><main id="main">
+<section class="section"><div class="container">
+<h1 class="section-title">Playground</h1>
+<p class="section-lede">Write Bone, press Run. Your code is compiled to <strong>native machine code</strong> by the real Bone-written compiler on the server, then executed. No JavaScript interpreter, no transpiler, no fake output.</p>
+
+<div class="pg-presets" role="group" aria-label="Example programs">
+<button class="btn btn-secondary btn-small" type="button" data-preset="hello">Hello</button>
+<button class="btn btn-secondary btn-small" type="button" data-preset="player">Player</button>
+<button class="btn btn-secondary btn-small" type="button" data-preset="sorting">Sorting</button>
+<button class="btn btn-secondary btn-small" type="button" data-preset="fibonacci">Fibonacci</button>
+</div>
+
+<label class="pg-label" for="pg-code">main.bone</label>
+<textarea id="pg-code" class="pg-editor" rows="16" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" aria-label="Bone code editor"></textarea>
+
+<div class="pg-actions">
+<button id="pg-run" class="btn btn-primary" type="button">Run</button>
+<p id="pg-status" class="pg-status" role="status" aria-live="polite"></p>
+</div>
+
+<label class="pg-label" for="pg-output">Output</label>
+<pre id="pg-output" class="pg-output" aria-label="Program output"></pre>
+
+<p class="hero-note">Honest limits: runs on Linux x86_64, 5-second compile and run timeouts, 32 KB code limit, output capped. <code>std.net</code> is disabled here so the playground cannot be used as a network proxy — <a href="/download">download Bone</a> for networking and Windows/ARM64 targets. Early alpha: syntax and stdlib may still change.</p>
+</div></section>
+</main><footer class="site-footer"><div class="footer-inner">
+<div><p class="footer-brand"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><g fill="#d9b36c"><polygon points="13.12,23.12 23.12,13.12 18.88,8.88 8.88,18.88"/><circle cx="13.26" cy="23.26" r="4.6"/><circle cx="8.74" cy="18.74" r="4.6"/><circle cx="23.26" cy="13.26" r="4.6"/><circle cx="18.74" cy="8.74" r="4.6"/></g></svg> Bone</p>
+<p class="footer-note">A statically typed language that compiles straight to native machine code. Currently v0.4.0 alpha — experimental, not production-ready.</p></div>
+<nav aria-label="Footer"><ul class="footer-links"><li><a href="/">Home</a></li><li><a href="/playground">Playground</a></li><li><a href="/download">Download</a></li><li><a href="/learn">Learn</a></li><li><a href="/docs">Docs</a></li><li><a href="/examples">Examples</a></li><li><a href="https://github.com/nardjay/bone-language">GitHub</a></li></ul></nav></div>
+<div class="container"><p class="footer-legal">Bone is an independent open-source project. MIT, as declared in Cargo.toml. Note: an older “Bone Lisp” exists, so publishing or selling as just “Bone” may conflict; personal use is fine.</p></div></footer>
+<script src="/assets/app.js?v=10" defer></script>
+<script src="/assets/playground.js?v=10" defer></script>
+</body></html>

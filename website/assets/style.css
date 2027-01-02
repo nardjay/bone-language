@@ -911,3 +911,19 @@ pre, .code-block, table { max-width: 100%; }
   .code-block pre { font-size: 0.82rem; padding: 0.85rem; }
   body { font-size: 0.98rem; }
 }
+
+/* ---------- Playground ---------- */
+.pg-presets { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-4); }
+.pg-label { display: block; font-family: var(--font-mono); font-size: 0.85rem; color: var(--text-muted); margin-bottom: var(--space-2); }
+.pg-editor, .pg-output {
+  width: 100%; max-width: 100%; box-sizing: border-box;
+  background: var(--bg-code); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--radius-lg);
+  font-family: var(--font-mono); font-size: 0.92rem; line-height: 1.55;
+  padding: var(--space-4);
+}
+.pg-editor { resize: vertical; min-height: 16rem; white-space: pre; overflow-x: auto; }
+.pg-editor:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.pg-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); margin-block: var(--space-4); }
+.pg-status { color: var(--text-muted); font-size: 0.9rem; margin: 0; min-width: 0; overflow-wrap: break-word; }
+.pg-output { min-height: 6rem; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: hidden; margin: 0 0 var(--space-4); }
